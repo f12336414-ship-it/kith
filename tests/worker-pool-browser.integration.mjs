@@ -412,7 +412,7 @@ test('real office layout maps four persisted Worker identities and real capacity
         queueProfile:'workspace',status:'queued',idempotencyKey:'fixture-unmounted-worker-run',sideEffect:false,payloadJson:JSON.stringify({_model:pin}),createdAt:at,updatedAt:at};
       e.store.tasks.create(orphan);
       assert.ok(e.store.locks.acquireBatch(orphan.id,['worker:'+nora.id+':0'],60_000).acquired);
-      assert.equal(e.store.tasks.claim(orphan,{workerId:nora.id,workerName:nora.name,workerRole:nora.role,workerRevision:nora.revision,slot:0,assignedAt:at,model:pin}),true);
+      assert.equal(e.lifecycle.claim(orphan,{assignment:{workerId:nora.id,workerName:nora.name,workerRole:nora.role,workerRevision:nora.revision,slot:0,assignedAt:at,model:pin}}).claimed,true);
       assert.equal(e.taskLane.activeTaskIds().has(orphan.id),false);
       ui=await serve(h,ws);
       browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM||undefined,headless:true,args:['--disable-dev-shm-usage','--disable-gpu']});

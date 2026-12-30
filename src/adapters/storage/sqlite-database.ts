@@ -190,9 +190,11 @@ function pruneOldSystemSandboxTasks(db: DatabaseSync, retentionHours = 24): numb
     let deleted = 0;
     if (ids.length > 0) {
       const delRun = db.prepare('DELETE FROM workstream_runs WHERE task_id = ?');
+      const delAttempt = db.prepare('DELETE FROM worker_runs WHERE task_id = ?');
       const delTask = db.prepare('DELETE FROM tasks WHERE id = ?');
       for (const { id } of ids) {
         delRun.run(id);
+        delAttempt.run(id);
         deleted += Number(delTask.run(id).changes);
       }
     }

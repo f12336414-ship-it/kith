@@ -11,6 +11,7 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -65,8 +66,9 @@ function makeHarness(wsDir) {
     deliverFallback: () => {},
   });
   coordinator.start();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, tasks, workstreams, runtime, coordinator,
+    bus, store, lifecycle, mem, tasks, workstreams, runtime, coordinator,
     close() {
       coordinator.dispose();
       runtime.dispose();
@@ -109,14 +111,14 @@ test('WorkstreamService projects all 4 authoritative mood states and frontend mi
 
       // 3. working: active + running task
       const { task } = h.runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'Run alpha' });
-      h.store.tasks.claim(task);
+      const tClaim = h.lifecycle.claim(task);
       ws = h.workstreams.getWorkstream('alpha');
       assert.equal(ws.mood, 'working');
       assert.equal(classifyWorkerMood(ws), 'working');
 
       // 4. sick: failed run, circuit_open, or login:*
       const failReceipt = { taskId: task.id, scopeId: 'ws:alpha', status: 'failed', summary: 'fatal', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(failReceipt);
+      h.lifecycle.complete(task.id, tClaim.attempt.id, failReceipt);
       ws = h.workstreams.updateWorkstream('alpha', { waitFor: 'login:douyin', waitReason: '需要登录' });
       assert.equal(ws.mood, 'sick');
       assert.equal(classifyWorkerMood(ws), 'sick');
@@ -145,16 +147,17 @@ test('State matrix: cross-session 1-line bridge delivers ONCE to main on live co
         kind: 'research', title: 'Day1-3归因分析', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
         originScopeId: 'main', sideEffect: true, payload: { project: 'douyin-ops' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(tMainInterrupted.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const mClaim = h.lifecycle.claim(tMainInterrupted);
+      h.lifecycle.pauseForReview(tMainInterrupted.id, 'crash_interrupted', { attemptId: mClaim.attempt.id, recovery: true });
       await delay(10);
 
       const tWsSuccess = h.tasks.dispatchTask({
         kind: 'research', title: '补全归因报告', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
         sideEffect: false, payload: { project: 'douyin-ops', supersedesTaskId: tMainInterrupted.id },
       }, undefined, { origin: 'user_workstream' }).task;
-      h.store.tasks.claim(tWsSuccess);
+      const wsClaim = h.lifecycle.claim(tWsSuccess);
       const doneReceipt = { taskId: tWsSuccess.id, scopeId: 'ws:douyin-ops', status: 'done', summary: '归因报告已完成', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(doneReceipt);
+      h.lifecycle.complete(tWsSuccess.id, wsClaim.attempt.id, doneReceipt);
       h.bus.emit('task.completed', { receipt: doneReceipt, rawOutput: 'done' });
       await delay(25);
 
@@ -177,14 +180,15 @@ test('State matrix: cross-session 1-line bridge delivers ONCE to main on live co
         kind: 'research', title: '旧博客复盘', project: 'blog-ops', scopeId: 'ws:blog-ops',
         originScopeId: 'main', sideEffect: true, payload: { project: 'blog-ops' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(tOldBlog.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const obClaim = h.lifecycle.claim(tOldBlog);
+      h.lifecycle.pauseForReview(tOldBlog.id, 'crash_interrupted', { attemptId: obClaim.attempt.id, recovery: true });
       await delay(10);
       const tNewBlog = h.tasks.dispatchTask({
         kind: 'research', title: '新博客复盘', project: 'blog-ops', scopeId: 'ws:blog-ops',
         sideEffect: false, payload: { project: 'blog-ops', supersedesTaskId: tOldBlog.id },
       }, undefined, { origin: 'user_workstream' }).task;
-      h.store.tasks.claim(tNewBlog);
-      h.store.tasks.finish({ taskId: tNewBlog.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
+      const nbClaim = h.lifecycle.claim(tNewBlog);
+      h.lifecycle.complete(tNewBlog.id, nbClaim.attempt.id, { taskId: tNewBlog.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
 
       h.runtime.recoverInterruptedOnStartup();
       h.runtime.recoverInterruptedOnStartup();
@@ -212,8 +216,8 @@ test('SSOT projection: live reserved lock stays working/running, concurrent sibl
         kind: 'media-render', title: '制作模板 2', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
         queueProfile: 'heavy', sideEffect: false, payload: { project: 'douyin-ops' },
       }).task;
-      h.store.tasks.claim(taskA);
-      h.store.tasks.claim(taskB);
+      const claimA = h.lifecycle.claim(taskA);
+      const claimB = h.lifecycle.claim(taskB);
 
       // Live reserved action owned by running taskA
       h.store.actions.reserve({
@@ -233,7 +237,7 @@ test('SSOT projection: live reserved lock stays working/running, concurrent sibl
       assert.equal(wsLive.platformHealth[0].uncertainActionId, undefined);
 
       // Sibling taskB finishes while taskA still holds healthy reserved lock -> pendingScopeActions ignores taskA's live lock
-      h.store.tasks.finish({ taskId: taskB.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'render done', finishedAt: new Date().toISOString() });
+      h.lifecycle.complete(taskB.id, claimB.attempt.id, { taskId: taskB.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'render done', finishedAt: new Date().toISOString() });
       const activeTasks = h.store.tasks.listActive();
       assert.deepEqual(pendingScopeActions(h.store.actions, 'douyin-ops', activeTasks, taskB.id), []);
 
@@ -242,12 +246,13 @@ test('SSOT projection: live reserved lock stays working/running, concurrent sibl
         kind: 'workstream-step', title: '待审批外发', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
         queueProfile: 'fast', sideEffect: true, payload: { project: 'douyin-ops' },
       }).task;
-      h.store.tasks.updateStatus(taskC.id, 'waiting_approval');
+      const claimC = h.lifecycle.claim(taskC);
+      h.lifecycle.requestApproval(taskC.id, claimC.attempt.id);
       const wsApproval = h.workstreams.getWorkstream('douyin-ops');
       assert.equal(wsApproval.mood, 'attention');
       assert.equal(wsApproval.statusLabel, '待审批');
       assert.equal(wsApproval.diagnosis?.code, 'approval_pending');
-      h.store.tasks.updateStatus(taskC.id, 'cancelled');
+      h.lifecycle.cancel(taskC.id);
 
       // Even if an older orphaned uncertain action exists while taskA is actively running, mood stays 'working'
       h.store.actions.reserve({
@@ -267,7 +272,7 @@ test('SSOT projection: live reserved lock stays working/running, concurrent sibl
 
       // Once taskA finishes and only real uncertain action remains -> attention with unified label '待核实'
       h.store.actions.finish({ actionId: 'act_live_dy', status: 'confirmed', note: 'published' }, { taskId: taskA.id, scopeId: 'ws:douyin-ops' }, 'reserved', 'adapter');
-      h.store.tasks.finish({ taskId: taskA.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'published', finishedAt: new Date().toISOString() });
+      h.lifecycle.complete(taskA.id, claimA.attempt.id, { taskId: taskA.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'published', finishedAt: new Date().toISOString() });
       const wsIdleUncertain = h.workstreams.getWorkstream('douyin-ops');
       assert.equal(wsIdleUncertain.mood, 'attention');
       assert.equal(wsIdleUncertain.statusLabel, '待核实');

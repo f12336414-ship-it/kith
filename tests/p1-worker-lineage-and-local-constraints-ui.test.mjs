@@ -24,6 +24,7 @@ import { PermissionSession } from '../dist/runtime/permissions/permission-sessio
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { executeWorkerTask } from '../dist/runtime/tasks/task-executors.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { until } from './wait-for.mjs';
 
@@ -137,7 +138,8 @@ test('P1 #9: SQLite v24 migration persists sanitized Worker execution lineage ac
     undefined,
     { origin: 'user_chat', originMessageId: 'msg_sup_1', memoryLineage: chatLease.lineage },
   );
-  assert.equal(store.tasks.claim(task), true);
+  const claimed = new TaskLifecycleService(store.tasks).claim(task);
+  assert.equal(claimed.claimed, true);
 
   const workerServices = {
     workspaceDir: dir,
@@ -166,7 +168,7 @@ test('P1 #9: SQLite v24 migration persists sanitized Worker execution lineage ac
   // Attempt 1 executes -> persists inv_worker_1.
   const outcome1 = await executeWorkerTask(
     workerServices,
-    { task, servers: [], resourceKeys: [], traceEvents: [], controller: new AbortController(), onLocksReleased: () => {} },
+    { task: claimed.task, attemptId: claimed.attempt.id, servers: [], resourceKeys: [], traceEvents: [], controller: new AbortController(), onLocksReleased: () => {} },
     { objective: 'attempt 1', project: 'alpha' },
   );
   assert.equal(outcome1.ok, true);
@@ -175,7 +177,7 @@ test('P1 #9: SQLite v24 migration persists sanitized Worker execution lineage ac
   // Attempt 2 (retry) executes -> updates persisted executionLineage to inv_worker_2 while keeping originator parentInvocationId = inv_sup_root!
   const outcome2 = await executeWorkerTask(
     workerServices,
-    { task, servers: [], resourceKeys: [], traceEvents: [], controller: new AbortController(), onLocksReleased: () => {} },
+    { task: claimed.task, attemptId: claimed.attempt.id, servers: [], resourceKeys: [], traceEvents: [], controller: new AbortController(), onLocksReleased: () => {} },
     { objective: 'attempt 2 retry', project: 'alpha' },
   );
   assert.equal(outcome2.ok, true);
@@ -220,7 +222,7 @@ test('P1 #9: SQLite v24 migration persists sanitized Worker execution lineage ac
   });
 
   // 4. Finish task on reopened store -> receipt outbox event carries Worker's actual invocationId & captureRole='delegate' distinct from Supervisor!
-  reopened.tasks.finish({
+  new TaskLifecycleService(reopened.tasks).complete(task.id, reloadedTask.activeAttemptId, {
     taskId: task.id, scopeId: 'ws:alpha', status: 'done',
     summary: 'Completed step cleanly', finishedAt: new Date().toISOString(),
   }, 'Completed step cleanly');
@@ -452,8 +454,8 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   );
   t.after(() => defaultGate.dispose());
   const mainTask = tasks.dispatchTask({ kind: 'agent-job', scopeId: 'main', title: 'main-juejin', payload: {} }).task;
-  store.tasks.claim(mainTask);
-  const activeMain = { task: mainTask, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
+  const mainClaim = new TaskLifecycleService(store.tasks).claim(mainTask);
+  const activeMain = { task: mainClaim.task, attemptId: mainClaim.attempt.id, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
   defaultGate.bindActiveTaskLookup((id) => (id === mainTask.id ? activeMain : undefined));
   const juejinReq = toolReq('kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'publish', content: 'hi' });
   const vBefore = permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir });

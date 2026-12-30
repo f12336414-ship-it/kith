@@ -13,6 +13,7 @@ import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/sto
 import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-types.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import {
   formatReconciliationWarning,
@@ -486,19 +487,22 @@ test('P1 #8-3: Same-dataset restore detects gap_detected, exposes GET/POST /api/
       content: m.content, turnId: `turn_${m.id}`, createdAt: m.createdAt,
     });
   }
-  store.tasks.create({
+  const taskRec = {
     id: 'task_rec_1', scopeId: 'main', kind: 'agent-job', title: 'Generate summary',
-    queueProfile: 'workspace', status: 'running', idempotencyKey: 'idem_rec_1',
+    queueProfile: 'workspace', status: 'queued', idempotencyKey: 'idem_rec_1',
     sideEffect: false, payloadJson: '{}', originMessageId: 'm2_recover',
     createdAt: '2026-12-21T09:01:00.000Z', updatedAt: '2026-12-21T09:01:00.000Z',
-  });
-  store.tasks.finish({
+  };
+  store.tasks.create(taskRec);
+  const lifecycle = new TaskLifecycleService(store.tasks);
+  const recClaim = lifecycle.claim(taskRec);
+  lifecycle.complete('task_rec_1', recClaim.attempt.id, {
     taskId: 'task_rec_1', status: 'done', summary: 'Summary generated and verified',
     finishedAt: '2026-12-21T09:05:00.000Z',
   });
 
   const drained = await wiring.syncWorker.drainOnce();
-  assert.equal(drained.acked, 7); // 5 messages + task:created + task:receipt
+  assert.equal(drained.acked, 8); // 5 messages + task:created + task:v2:status:running + task:receipt
   await wiring.syncWorker.pollChangesOnce();
 
   // Simulate m4_unrec having been pruned/archived out of hot messages table (while acked outbox row remains).
@@ -539,8 +543,8 @@ test('P1 #8-3: Same-dataset restore detects gap_detected, exposes GET/POST /api/
   assert.equal(status.outboundPaused, true);
   assert.equal(status.pauseReason, 'gap_detected');
   assert.equal(status.reconciliation.status, 'gap_detected');
-  assert.equal(status.reconciliation.missingCount, 5); // m2, m4, m5, task:created, task:receipt
-  assert.equal(status.reconciliation.recoverableCount, 4); // m2, m5, task:created, task:receipt
+  assert.equal(status.reconciliation.missingCount, 6); // m2, m4, m5, task:created, task:v2:status:running, task:receipt
+  assert.equal(status.reconciliation.recoverableCount, 5); // m2, m5, task:created, task:v2:status:running, task:receipt
   assert.deepEqual(status.reconciliation.unrecoverableEventIds, ['message:m4_unrec']);
   assert.deepEqual(status.reconciliation.tombstonedEventIds, ['message:m3_tomb']);
   assert.equal(fake.calls.syncEvents.length, 0, 'must NOT silently auto-replay before operator choice');
@@ -548,7 +552,7 @@ test('P1 #8-3: Same-dataset restore detects gap_detected, exposes GET/POST /api/
   // stack-doctor helper detects and formats warning from kith.db!
   const docState = readMemoryReconciliationState(dir);
   assert.equal(docState?.status, 'gap_detected');
-  assert.equal(docState?.missingCount, 5);
+  assert.equal(docState?.missingCount, 6);
   const warning = formatReconciliationWarning(docState);
   assert.ok(warning && /gap_detected/.test(warning) && /\/api\/memory\/reconcile/.test(warning));
 
@@ -561,8 +565,8 @@ test('P1 #8-3: Same-dataset restore detects gap_detected, exposes GET/POST /api/
   const getRec = await (await fetch(`${webBase}/api/memory/reconcile`, { headers: authHeaders })).json();
   assert.equal(getRec.ok, true);
   assert.equal(getRec.status, 'gap_detected');
-  assert.equal(getRec.missingCount, 5);
-  assert.equal(getRec.recoverableCount, 4);
+  assert.equal(getRec.missingCount, 6);
+  assert.equal(getRec.recoverableCount, 5);
   assert.equal(getRec.unrecoverableCount, 1);
   assert.equal(getRec.tombstonedCount, 1);
   assert.deepEqual(getRec.unrecoverableEventIds, ['message:m4_unrec']);
@@ -586,7 +590,7 @@ test('P1 #8-3: Same-dataset restore detects gap_detected, exposes GET/POST /api/
   })).json();
   assert.equal(catchupRes.ok, true);
   assert.equal(catchupRes.action, 'catchup');
-  assert.equal(catchupRes.replayedCount, 3); // m2_recover, task_rec_1:created, task_rec_1:receipt
+  assert.equal(catchupRes.replayedCount, 4); // m2_recover, task_rec_1:created, task_rec_1:v2:status:running, task_rec_1:receipt
   assert.equal(catchupRes.tombstonedCount, 1); // m5_replay_tomb rejected by server tombstone!
   assert.equal(catchupRes.failedCount, 0);
   assert.deepEqual(catchupRes.unrecoverableEventIds, ['message:m4_unrec']);
@@ -603,8 +607,9 @@ test('P1 #8-3: Same-dataset restore detects gap_detected, exposes GET/POST /api/
   const sentById = new Map(sentBatch.events.map((e) => [e.sourceEventId, e]));
   assert.deepEqual(
     new Set(sentById.keys()),
-    new Set(['message:m2_recover', 'message:m5_replay_tomb', 'task:task_rec_1:created', 'task:task_rec_1:receipt']),
+    new Set(['message:m2_recover', 'message:m5_replay_tomb', 'task:task_rec_1:created', 'task:task_rec_1:v2:status:running', 'task:task_rec_1:receipt']),
   );
+  assert.equal(sentById.get('task:task_rec_1:v2:status:running')?.metadata?.status, 'running');
   assert.equal(sentById.has('message:m1_kept'), false);
   assert.equal(sentById.has('message:m3_tomb'), false);
   assert.equal(sentById.has('message:m4_unrec'), false);

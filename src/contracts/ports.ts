@@ -20,6 +20,7 @@ export * from './discovery-repo.js';
 export * from './mission-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
+export * from './task-lifecycle.js';
 
 export interface AgentSessionOptions {
   scopeId?: string;
@@ -27,6 +28,7 @@ export interface AgentSessionOptions {
   signal?: AbortSignal;
   lane?: 'chat' | 'task';
   taskId?: string;
+  attemptId?: string;
   cwd: string;
   mcpServers: AcpMcpServerConfig[];
   /** Task Lane least-privilege credential env only (never passed to Chat Lane). */
@@ -235,8 +237,8 @@ export interface InternalToolHandlers extends MemoryProxyToolHandlers {
 export interface CapabilityServerPort {
   start(): Promise<void>;
   stop(): Promise<void>;
-  getMcpServerConfig(lane?: 'chat' | 'task', scope?: { taskId?: string }): AcpMcpServerConfig;
-  releaseTaskToken?(taskId: string): void;
+  getMcpServerConfig(lane?: 'chat' | 'task', scope?: { taskId?: string; attemptId?: string }): AcpMcpServerConfig;
+  releaseTaskToken?(taskId: string, attemptId?: string): void;
 }
 
 export interface SkillLoaderPort {

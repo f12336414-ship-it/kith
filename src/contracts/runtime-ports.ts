@@ -43,6 +43,7 @@ export interface ToolExecutionContext {
   signal?: AbortSignal;
   lane: 'chat' | 'task';
   taskId?: string;
+  attemptId?: string;
 }
 
 export type DefineToolFn = (

@@ -52,6 +52,7 @@ export interface TaskReceipt {
   execution?: ModelPin;
   platformIssues?: PlatformStep[];
   scopeId?: string;
+  attemptId?: string;
   taskId: string;
   status: TaskStatus;
   summary: string;
@@ -68,6 +69,9 @@ export interface TaskRecord {
   title: string;
   queueProfile: TaskQueueProfile;
   status: TaskStatus;
+  stateVersion?: number;
+  activeAttemptId?: string;
+  attemptSeq?: number;
   humanCheckReason?: TaskHumanCheckReason;
   idempotencyKey: string;
   sideEffect: boolean;

@@ -11,10 +11,10 @@ import { resolveSafeWorkerCwd, samePath } from '../permissions/permission-paths.
 import type { ActiveTaskContext, TaskApprovalGate } from '../permissions/task-approval-gate.js';
 import type { EventBusPort } from '../../contracts/events.js';
 import type {
-  AgentEnginePort, AgentPromptCallbacks, AgentPromptResult, SandboxExecResult,
-  ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
-  ObservabilityPort, ProjectMemoryPort, SkillLoaderPort, TaskRepo,
+  AgentEnginePort, AgentPromptCallbacks, AgentPromptResult, SandboxExecResult, ExternalActionRecord,
+  BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort, ObservabilityPort, ProjectMemoryPort, SkillLoaderPort, TaskRepo,
 } from '../../contracts/ports.js';
+import type { TaskLifecycleService } from './task-lifecycle-service.js';
 import { recoveryPromptForTrace, formatUnresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from '../model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
@@ -28,6 +28,7 @@ export interface ExecutionServices {
   workspaceDir: string; billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
   taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById' | 'updateExecutionLineage' | 'listActive'>>;
+  lifecycle?: Pick<TaskLifecycleService, 'updateCheckpoint'>;
   eventBus: EventBusPort; observability?: ObservabilityPort;
 }
 export interface WorkerServices extends ExecutionServices, Omit<StepContextDeps, 'taskRepo'> {
@@ -60,12 +61,8 @@ export type TaskAttempt = ActiveTaskContext & Mounts & { controller: AbortContro
 
 export function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string, filename: string, output: string): string | undefined {
   if (!shouldOffloadArtifact(output)) return undefined;
-  try {
-    return deps.maintenance.offloadArtifact(taskId, filename, output);
-  } catch (err) {
-    console.warn('[kith] Could not store task output artifact:', taskId, redactSecrets(String(err)));
-    return undefined;
-  }
+  try { return deps.maintenance.offloadArtifact(taskId, filename, output); }
+  catch (err) { console.warn('[kith] Could not store task output artifact:', taskId, redactSecrets(String(err))); return undefined; }
 }
 
 export async function executeWorkerTask(
@@ -94,7 +91,8 @@ export async function executeWorkerTask(
   let releaseDelegation: (() => Promise<void>) | undefined;
   try {
   const pin = taskPin(task);
-  const delegation = await attachTaskMemoryDelegation(deps, task, payload, [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }), ...attempt.servers], pin?.name, signal);
+  const checkpoint = (id: string, json: string) => (deps.lifecycle ?? deps.taskRepo).updateCheckpoint(id, json, attempt.attemptId);
+  const delegation = await attachTaskMemoryDelegation(deps, task, payload, [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id, attemptId: attempt.attemptId }), ...attempt.servers], pin?.name, signal);
   releaseDelegation = delegation.release;
   attempt.trustedMemoryTools = new Set(delegation.lease?.active && delegation.lease.mcpServer ? (delegation.lease.allowedTools ?? []).map(tool => delegation.lease!.mcpServer!.name.toLowerCase() + ':' + tool.toLowerCase()) : []);
   if (delegation.executionLineage) {
@@ -102,7 +100,7 @@ export async function executeWorkerTask(
     deps.taskRepo.updateExecutionLineage?.(task.id, delegation.executionLineage);
   }
   delete payload._model;
-  const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [], deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
+  const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [], deps.eventBus, { updateCheckpoint: checkpoint }, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
   attempt.platforms = platforms;
   let touchWatchdog = () => {};
   const budget = new TaskToolBudget(payload.maxToolSteps, async (used, extra) => {
@@ -110,12 +108,12 @@ export async function executeWorkerTask(
     touchWatchdog(); return ok;
   }, traceEvents, () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
-    lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers: delegation.mcpServers, extraEnv, signal,
-    isExecutionActive: () => !signal.aborted && (!deps.gate.getTaskSignal || Boolean(deps.gate.getTaskSignal(task.id))),
+    lane: 'task', taskId: task.id, attemptId: attempt.attemptId, scopeId: task.scopeId, pin, cwd, mcpServers: delegation.mcpServers, extraEnv, signal,
+    isExecutionActive: () => !signal.aborted && (!deps.gate.getTaskSignal || Boolean(deps.gate.getTaskSignal(task.id, attempt.attemptId))),
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
-      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots, providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd, { trustedBrowserServers: attempt.trustedBrowserServers, trustedMemoryTools: attempt.trustedMemoryTools });
+      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots, providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd, { trustedBrowserServers: attempt.trustedBrowserServers, trustedMemoryTools: attempt.trustedMemoryTools, attemptId: attempt.attemptId });
     },
   });
   const engine = session.engine ?? deps.engine.name;
@@ -196,7 +194,7 @@ export async function executeWorkerTask(
           traceEvents.push({ step: 'tool', id: callId, at: now, title: platforms.prefix() + redactSecrets(title), status });
           toolCalls.push({ id: callId, title: redactSecrets(title), status, timestamp: now });
         }
-        deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: now }));
+        checkpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: now }));
         deps.eventBus.emit('task.progress', { taskId: task.id, scopeId: task.scopeId, stage: 'tool', detail });
       },
       onThoughtDelta: (delta) => {

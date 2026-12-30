@@ -63,7 +63,7 @@ import { ProactiveEngine } from './runtime/proactive.js'; import { ResourceLockM
 import { TaskApprovalGate } from './runtime/permissions/task-approval-gate.js';
 import { createChatNoticeRecorder, createImApprovalHandler } from './runtime/permissions/im-approval-reply.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from './runtime/tasks/task-completion-coordinator.js';
-import { TaskLaneManager } from './runtime/tasks/task-lane.js';
+import { TaskLaneManager } from './runtime/tasks/task-lane.js'; import { TaskLifecycleService } from './runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from './runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from './runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from './runtime/workstreams/workstream-runtime.js';
@@ -89,7 +89,8 @@ async function bootstrap(): Promise<void> {
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox, { onImageActivated: (image) => settings.update({ sandbox: { ...settings.get().sandbox, image } }) }), locks = new ResourceLockManager(storage.locks);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
   const isSchedulerStopped = () => storage.schedulerControl.getControlState().state === 'stopped';
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s,p,o,r) => pinTaskForWorkerPool(settings.get().models,storage.workers,models.pinTask.bind(models),s,p,o,r,id=>models.canOfferWorkerModel(id)), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl, locks });
+  const taskLifecycle = new TaskLifecycleService(storage.tasks);
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s,p,o,r) => pinTaskForWorkerPool(settings.get().models,storage.workers,models.pinTask.bind(models),s,p,o,r,id=>models.canOfferWorkerModel(id)), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl, locks, lifecycle: taskLifecycle });
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus, undefined, undefined, isSchedulerStopped);
   const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });
@@ -98,7 +99,7 @@ async function bootstrap(): Promise<void> {
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({
-    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions, verifications: storage.verifications,
+    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, taskLifecycle, actionRepo: storage.actions, verifications: storage.verifications,
     monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, schedulerControl: storage.schedulerControl,
     readToolScript: createMonitorScriptReader(WORKSPACE_DIR), proactive, messageRepo: storage.messages,
     schedule: storage.schedule, proactiveRepo: storage.proactive, email: emailService, eventBus,
@@ -147,6 +148,7 @@ async function bootstrap(): Promise<void> {
       isTaskPlanActive: (task): boolean => task.kind === 'workstream-step'
         ? isLiveWorkstreamSlice(task, workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId) ?? '')) && scheduledTaskState(task,{events:storage.events,monitors:storage.monitors})==='active'
         : missions.isActiveTask(task) },
+    taskLifecycle,
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });
@@ -168,16 +170,16 @@ async function bootstrap(): Promise<void> {
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       siteCredentialProbe: createSiteCredentialProbe({ settings, secrets, redact: redactSecrets, getProxyUrl: () => settings.get().network.proxyUrl }),
-      cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
+      cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step, attemptId) => taskLane.reportPlatform(id, step, attemptId),
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, onPlanChanged:s=>{taskLane.kick();workstreamRuntime.flushEvents(s);},
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatLane.getActiveWorkstreamSlug(), isVerifiedCoordinatorTurn: () => chatLane.isVerifiedCoordinatorTurn(),
       memoryServiceClient: memoryService.client, memoryDelegation: memoryService.delegationManager, resolveWorkId,
       getActiveTurnMessageId: () => getActiveTurnMessageId(), getActiveTurnMemoryLineage: () => chatLane.getActiveTurnMemoryLineage(), isMemoryServiceEnabled: () => memoryService.enabled,
       missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : chatLane.getActiveWorkstreamSlug() ? `ws:${chatLane.getActiveWorkstreamSlug()}` : 'main', () => chatLane.isVerifiedCoordinatorTurn()),
-      checkCoordinatorPolicy: i => localPolicy.checkAction(i), authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
+      checkCoordinatorPolicy: i => localPolicy.checkAction(i), authorizeToolCall: (id, name, input, attemptId) => approvalGate.authorizeToolCall(id, name, input, attemptId), getTaskSignal: (id, attemptId) => approvalGate.getTaskSignal(id, attemptId),
     }),
-    { workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier, proxyUrl: () => settings.get().network.proxyUrl, run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn) },
+    { workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier, proxyUrl: () => settings.get().network.proxyUrl, run: (id, tool, input, fn, attemptId?: string) => approvalGate.runTaskTool(id, tool, input, fn, attemptId) },
   );
   const mcpServer = new KithMcpServer(internalToolSpecs);
   await mcpServer.start();
@@ -239,7 +241,7 @@ async function bootstrap(): Promise<void> {
     onSecretChanged: (key) => { if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload(); loginPrompts.syncSecretSaved(key); },
   });
   const taskLane: TaskLaneManager = new TaskLaneManager({
-    workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks, workerProfiles: storage.workers,
+    workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, lifecycle: taskLifecycle, approvalRepo: storage.approvals, locks, workerProfiles: storage.workers,
     actionRepo: storage.actions, scheduleRepo: storage.schedule,
     scheduledTaskState:task=>scheduledTaskState(task,{events:storage.events,monitors:storage.monitors}), schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); try { missions.reconcileOnStartup(); } catch {} },
     launchProfile: async name => {

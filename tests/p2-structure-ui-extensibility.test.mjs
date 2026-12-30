@@ -19,6 +19,7 @@ import { PermissionSession } from '../dist/runtime/permissions/permission-sessio
 import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { recoverInterruptedWorkstreams } from '../dist/runtime/workstreams/workstream-startup-recovery.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
@@ -292,10 +293,12 @@ test('T24: Brand-new forum RSS source integrates E2E without core edits; single 
       assert.equal(decideTaskPermission(sandboxCall, { scopeId: 'ws:policy-ws' }).decision, 'ask');
 
       // Interrupted task reconciled + recovered on startup also hits same deny policy!
+      const lifecycle = new TaskLifecycleService(store.tasks);
       for (const tid of [created.taskId, tChat.id, tChild.id]) {
-        store.tasks.updateStatus(tid, 'done', JSON.stringify({ taskId: tid, status: 'done', summary: 'done', finishedAt: new Date().toISOString() }));
+        const c = lifecycle.claim(store.tasks.getById(tid));
+        lifecycle.complete(tid, c.attempt.id, { taskId: tid, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
       }
-      store.tasks.claim(tStep);
+      lifecycle.claim(tStep);
       tasks.reconcileOnStartup();
       const recSlugs = recoverInterruptedWorkstreams({
         taskRepo: store.tasks, workstreams, schedule: store.schedule, actionRepo: store.actions,

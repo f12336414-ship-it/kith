@@ -10,6 +10,7 @@ import {PermissionSession} from '../dist/runtime/permissions/permission-session.
 import {TaskApprovalGate} from '../dist/runtime/permissions/task-approval-gate.js';
 import {EventBus} from '../dist/kernel/event-bus.js';
 import {ResourceLockManager} from '../dist/runtime/tasks/resource-lock.js';
+import {TaskLifecycleService} from '../dist/runtime/tasks/task-lifecycle-service.js';
 import {TaskStoreService} from '../dist/runtime/tasks/task-store-service.js';
 import {ExternalMcpManager} from '../dist/adapters/capabilities/mcp-manager.js';
 import {decideTaskPermission,isL0ChatPermissionAllowed} from '../dist/runtime/permissions/permission-policy.js';
@@ -34,10 +35,10 @@ test('an open external action cannot use one-off approval to bypass a possibly m
   const session=new PermissionSession(services);
   const tasks=new TaskStoreService(store.tasks,bus);
   const task=tasks.dispatchTask({kind:'agent-job',scopeId:'main',title:'synthetic review',sideEffect:true}).task;
-  store.tasks.claim(task);
+  const claimed=new TaskLifecycleService(store.tasks).claim(task);
   let notices=0;
   const gate=new TaskApprovalGate(store.tasks,store.approvals,new ResourceLockManager(store.locks),{notify:async()=>{notices++}},bus,ws,undefined,services);
-  const active={task,resourceKeys:[],traceEvents:[],signal:new AbortController().signal,onLocksReleased(){}};
+  const active={task:claimed.task,attemptId:claimed.attempt.id,resourceKeys:[],traceEvents:[],signal:new AbortController().signal,onLocksReleased(){}};
   gate.bindActiveTaskLookup(id=>id===task.id?active:undefined);t.after(()=>gate.dispose());
   for(const op of [req('mcp__kith-browser__browser_click',{index:8}),req('mcp__opaque__read',{value:'unknown'},'read'),
     req('kith_sandbox_exec',{command:'synthetic',allowNetwork:true})]){

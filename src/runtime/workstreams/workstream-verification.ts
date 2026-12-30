@@ -7,6 +7,7 @@ import {
 } from '../../contracts/external-action-types.js';
 import type { ExternalActionRepo, TaskRepo, TaskVerificationRepo } from '../../contracts/ports.js';
 import type { TaskRecord } from '../../contracts/types.js';
+import { TaskLifecycleService } from '../tasks/task-lifecycle-service.js';
 import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { assessWorkstreamSafety, needsReadOnlyReconcileForTask, parseWorkstreamTaskMeta, resolveRootHumanCheckTarget } from './workstream-human-check.js';
 import { collectLiveTaskIds, listScopeUnverifiedActions, partitionPendingActions, transitionWorkstreamWait } from './workstream-state-machine.js';
@@ -160,7 +161,7 @@ export function canClearEffectCircuit(input: {
 }
 
 export function confirmWorkstreamVerification(
-  deps: Pick<WorkstreamRuntimeDeps, 'workstreams' | 'schedule' | 'taskRepo' | 'actionRepo' | 'verifications' | 'events'>,
+  deps: Pick<WorkstreamRuntimeDeps, 'workstreams' | 'schedule' | 'taskRepo' | 'taskLifecycle' | 'actionRepo' | 'verifications' | 'events'>,
   slug: string,
   input: ConfirmWorkstreamVerificationInput,
 ) {
@@ -223,12 +224,9 @@ export function confirmWorkstreamVerification(
     taskVerifications: targetId && deps.verifications ? deps.verifications.listByTask(targetId) : [],
     circuit,
   });
-  if (ver.canSettleRoot && targetTask && targetTask.status === 'needs_human_check' && deps.taskRepo) {
-    deps.taskRepo.updateStatus(
-      targetTask.id,
-      'cancelled',
-      JSON.stringify({ taskId: targetTask.id, status: 'cancelled', summary: `人工核验确认：${input.outcome}`, finishedAt: new Date().toISOString() }),
-    );
+  if (ver.canSettleRoot && targetTask && targetTask.status === 'needs_human_check') {
+    const lifecycle = TaskLifecycleService.from(deps.taskLifecycle, deps.taskRepo);
+    lifecycle?.settleHumanCheck(targetTask.id, `人工核验确认：${input.outcome}`);
     if (ver.status === 'failed_safe') deps.events?.resolveByTask(targetTask.id, 'queued', '人工确认未生效，释放事件占用');
   }
   if (circuit?.reason === 'effect_started' && canClearEffectCircuit({

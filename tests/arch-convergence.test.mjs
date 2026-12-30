@@ -24,6 +24,7 @@ import { ModelService } from '../dist/runtime/model-service.js';
 import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { buildBusinessHealth } from '../dist/runtime/workstreams/service-health.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ApprovalTickets } from '../dist/runtime/permissions/approval-tickets.js';
 import { reserveRule } from '../dist/runtime/permissions/permission-target.js';
@@ -132,8 +133,9 @@ test('01 & 02: system-sandbox does not mark workstream busy; busy flush consolid
       assert.equal(env.store.tasks.listActive().filter((t) => t.kind === 'workstream-step').length, 1);
 
       // Once task 1 settles, A+B+C flush into ONE single consolidated batch task
+      const lifecycle = new TaskLifecycleService(env.store.tasks);
       const t1 = env.store.tasks.listActive().find((t) => t.kind === 'workstream-step');
-      env.store.tasks.claim(t1);
+      const t1Claim = lifecycle.claim(t1);
       // Synthetic adapter receipt for the first event, not a model claim of external success.
       const guard = new ExternalActionGuard({ repo: env.store.actions });
       const owner = { taskId: t1.id, scopeId: 'ws:blog-ops' };
@@ -141,7 +143,7 @@ test('01 & 02: system-sandbox does not mark workstream busy; busy flush consolid
       assert.equal(reserved.allowed, true);
       guard.finish({ actionId: reserved.actionId, status: 'confirmed', externalId: 'c1-reply' }, owner, 'reserved', 'adapter');
       const receipt = { ...owner, status: 'done', summary: 'done 1', finishedAt: new Date().toISOString(), reportedOutcome: { status: 'completed', summary: 'First event handled; adapter confirmed reply' } };
-      env.store.tasks.finish(receipt);
+      lifecycle.complete(t1.id, t1Claim.attempt.id, receipt);
       env.runtime.onTaskCompleted(t1, receipt, 'Replied to c1');
       assert.equal(env.store.events.listBySlug('blog-ops').find(e => e.id === first.routed[0].id)?.status, 'verified');
       const batchTask = env.store.tasks.listActive().find((t) => t.kind === 'workstream-step');
@@ -339,7 +341,8 @@ test('07, 08, 09 & P2 runIndex: atomic tx rollback, startup recovery preserving 
       assert.equal(env.store.events.listBySlug('blog-ops')[0].status, 'dispatched');
 
       // Crash recovery preserves draft autonomy ceiling, runIndex=1, and carry eventIds
-      env.store.tasks.claim(task);
+      const lifecycle = new TaskLifecycleService(env.store.tasks);
+      lifecycle.claim(task);
       env.tasks.reconcileOnStartup();
       env.runtime.recoverInterruptedOnStartup();
       const recTask = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops' && t.status === 'queued');
@@ -357,7 +360,7 @@ test('07, 08, 09 & P2 runIndex: atomic tx rollback, startup recovery preserving 
         kind: 'workstream-step', title: 'Ask human', project: 'manual-ops',
         payload: { project: 'manual-ops', autonomy: 'full', trigger: { source: 'user', summary: 's' } },
       }).task;
-      env.store.tasks.claim(tStep);
+      lifecycle.claim(tStep);
       const out = '```kith-result\n{"status":"blocked","blocker":"user","summary":"请确认文案"}\n```';
       env.runtime.onTaskCompleted(tStep, { taskId: tStep.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'wait', finishedAt: new Date().toISOString() }, out);
       assert.equal(env.notices.length, 1);

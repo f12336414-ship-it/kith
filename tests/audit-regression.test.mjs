@@ -19,6 +19,7 @@ import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -69,8 +70,9 @@ function makeWorkstreamEnv(ws, extra = {}) {
     sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: JSON.stringify({ ok: true, changed: false, events: [] }), stderr: '', timedOut: false }; } },
     eventBus: bus, retryBaseMs: extra.retryBaseMs ?? 15,
   });
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, notices, tasks, proactive, activity, workstreams, runtime,
+    bus, store, lifecycle, mem, notices, tasks, proactive, activity, workstreams, runtime,
     close() {
       runtime.dispose();
       activity.dispose();
@@ -102,8 +104,8 @@ test('Bug 1a & 1d: ask_user (0 tools) and uncertain external action settle dispa
       assert.ok(dispatched);
       const askRaw = '请老板确认后再决定是否回复。\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请老板确认是否回复这两条评论"}\n```';
       const receipt = { taskId: dispatched.id, scopeId: 'ws:blog-ops', status: 'done', summary: '等待用户确认', finishedAt: new Date().toISOString() };
-      env.store.tasks.claim(dispatched);
-      env.store.tasks.finish(receipt, askRaw);
+      const c = env.lifecycle.claim(dispatched);
+      env.lifecycle.complete(dispatched.id, c.attempt.id, receipt, askRaw);
       env.runtime.onTaskCompleted(dispatched, receipt, askRaw);
 
       assert.equal(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');
@@ -168,8 +170,8 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
         return origCommit(...args);
       };
       const failReceipt = { taskId: task1.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-      env.store.tasks.claim(task1);
-      env.store.tasks.finish(failReceipt, 'ECONNRESET');
+      const c1 = env.lifecycle.claim(task1);
+      env.lifecycle.complete(task1.id, c1.attempt.id, failReceipt, 'ECONNRESET');
       env.bus.emit('task.completed', { receipt: failReceipt, rawOutput: 'ECONNRESET' });
 
       assert.equal(env.store.tasks.listPendingDeliveries().some((d) => d.receipt.taskId === task1.id), true);
@@ -192,8 +194,8 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
       env.store.actions.finish({ actionId: actRetry.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1#c_retry_1' }, { taskId: task2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const okReceipt = { taskId: task2.id, scopeId: 'ws:blog-ops', status: 'done', summary: '已回复', finishedAt: new Date().toISOString() };
       const okRaw = '已回复\n```kith-result\n{"status":"blocked","blocker":"monitor","summary":"done"}\n```';
-      env.store.tasks.claim(task2);
-      env.store.tasks.finish(okReceipt, okRaw);
+      const c2 = env.lifecycle.claim(task2);
+      env.lifecycle.complete(task2.id, c2.attempt.id, okReceipt, okRaw);
       env.bus.emit('task.completed', { receipt: okReceipt, rawOutput: okRaw });
       await until(() => env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status === 'verified', 'event verified');
 
@@ -429,8 +431,8 @@ test('Finding 1: Per-event settlement requires 1-to-1 confirmed evidence (A veri
 
       const raw = '只处理 A\n```kith-result\n{"status":"blocked","blocker":"monitor","summary":"已回复 A"}\n```';
       const receipt = { taskId: task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '只处理 A', finishedAt: new Date().toISOString() };
-      env.store.tasks.claim(task);
-      env.store.tasks.finish(receipt, raw);
+      const c = env.lifecycle.claim(task);
+      env.lifecycle.complete(task.id, c.attempt.id, receipt, raw);
       env.runtime.onTaskCompleted(task, receipt, raw);
 
       const list = env.store.events.listBySlug('blog-ops');
@@ -474,8 +476,8 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
         return origEnqueue(...args);
       };
       const failReceipt = { taskId: t1.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-      env.store.tasks.claim(t1);
-      env.store.tasks.finish(failReceipt, 'ECONNRESET');
+      const c1 = env.lifecycle.claim(t1);
+      env.lifecycle.complete(t1.id, c1.attempt.id, failReceipt, 'ECONNRESET');
       env.bus.emit('task.completed', { receipt: failReceipt, rawOutput: 'ECONNRESET' });
 
       // Rolled back cleanly: receipt still pending AND event_inbox NOT orphaned in queued without action
@@ -490,8 +492,8 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
       env.store.actions.finish({ actionId: actAtomic.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1#c_atomic_1' }, { taskId: t2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const okRaw = 'ok\n```kith-result\n{"status":"blocked","blocker":"monitor","summary":"done"}\n```';
       const okReceipt = { taskId: t2.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
-      env.store.tasks.claim(t2);
-      env.store.tasks.finish(okReceipt, okRaw);
+      const c2 = env.lifecycle.claim(t2);
+      env.lifecycle.complete(t2.id, c2.attempt.id, okReceipt, okRaw);
       env.bus.emit('task.completed', { receipt: okReceipt, rawOutput: okRaw });
       await until(() => env.store.events.listBySlug('blog-ops').find((e) => e.id === evt1.id).status === 'verified');
 
@@ -514,8 +516,8 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
       };
       const askRaw = '请确认\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请拍板回复内容"}\n```';
       const askReceipt = { taskId: t3.id, scopeId: 'ws:blog-ops', status: 'done', summary: '请拍板', finishedAt: new Date().toISOString() };
-      env.store.tasks.claim(t3);
-      env.store.tasks.finish(askReceipt, askRaw);
+      const c3 = env.lifecycle.claim(t3);
+      env.lifecycle.complete(t3.id, c3.attempt.id, askReceipt, askRaw);
       env.bus.emit('task.completed', { receipt: askReceipt, rawOutput: askRaw });
 
       assert.equal(env.store.tasks.listPendingDeliveries().some((d) => d.receipt.taskId === t3.id), true);

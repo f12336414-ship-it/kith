@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
@@ -16,6 +17,7 @@ import { ModelCooldownTracker } from '../dist/runtime/model-failover.js';
 import { ModelService } from '../dist/runtime/model-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { prepareTask } from '../dist/runtime/workstreams/workstream-context.js';
@@ -73,8 +75,9 @@ function makeHarness(ws, opts = {}) {
     deliverFallback: () => {},
   });
   coordinator.start();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, tasks, notices, proactive, activity, workstreams, runtime, coordinator,
+    bus, store, lifecycle, mem, tasks, notices, proactive, activity, workstreams, runtime, coordinator,
     close() {
       coordinator.dispose();
       runtime.dispose();
@@ -92,15 +95,15 @@ test('P0: uncertain external action triggers read-only reconciliation (never bli
     try {
       h.workstreams.createWorkstream({ slug: 'x-ops', title: 'X Ops', autonomy: 'full', platforms: ['X'] });
       const { task: t1 } = h.runtime.triggerStep('x-ops', { source: 'user', summary: 'Post Ep04' });
-      h.store.tasks.claim(t1);
-      h.store.tasks.markSideEffect(t1.id);
+      const c1 = h.lifecycle.claim(t1);
+      h.lifecycle.markSideEffect(t1.id, c1.attempt.id);
       h.store.actions.reserve({
         id: 'act_unc_1', platform: 'X', account: '@test', actionType: 'post', contentHash: 'h1',
         taskId: t1.id, scopeId: 'ws:x-ops',
       });
       // Finish fails while action is still reserved/uncertain.
       const receipt1 = { taskId: t1.id, scopeId: 'ws:x-ops', status: 'failed', summary: 'ETIMEDOUT', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(receipt1);
+      h.lifecycle.complete(t1.id, c1.attempt.id, receipt1);
       h.bus.emit('task.completed', { receipt: receipt1 });
 
       // Read-only reconcile scheduled at +5s in production; verify pending action in schedule and test trigger directly via due time wait or prepareTask.
@@ -120,9 +123,9 @@ test('P0: uncertain external action triggers read-only reconciliation (never bli
       assert.equal(prepared.sideEffect, false);
 
       // If the read-only reconcile itself fails, it opens circuit_open instead of looping.
-      h.store.tasks.claim(t2);
+      const c2 = h.lifecycle.claim(t2);
       const receipt2 = { taskId: t2.id, scopeId: 'ws:x-ops', status: 'failed', summary: 'still uncertain', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(receipt2);
+      h.lifecycle.complete(t2.id, c2.attempt.id, receipt2);
       h.bus.emit('task.completed', { receipt: receipt2 });
       assert.equal(h.workstreams.getWorkstream('x-ops').phase, 'circuit_open');
     } finally { h.close(); }
@@ -135,7 +138,7 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
     try {
       h.workstreams.createWorkstream({ slug: 'blog', title: 'Blog', autonomy: 'full', platforms: ['CSDN', '博客园', '稀土掘金'] });
       const { task: t1 } = h.runtime.triggerStep('blog', { source: 'user', summary: 'Publish EP04' });
-      h.store.tasks.claim(t1);
+      const c1 = h.lifecycle.claim(t1);
       const receipt1 = {
         taskId: t1.id, scopeId: 'ws:blog', status: 'done', summary: '博客园超时',
         platformIssues: [{ platform: '博客园', status: 'failed', detail: 'HTTP 502 Bad Gateway' }],
@@ -143,7 +146,7 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
       };
       const partial = 'partial\n```kith-result\n{"status":"incomplete","summary":"One assigned platform remains"}\n```';
       receipt1.reportedOutcome={status:'incomplete',summary:'One assigned platform remains'};
-      h.store.tasks.finish(receipt1, partial);
+      h.lifecycle.complete(t1.id, c1.attempt.id, receipt1, partial);
       h.bus.emit('task.completed', { receipt: receipt1, rawOutput: partial });
 
       await delay(50);
@@ -155,10 +158,10 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
       assert.deepEqual(JSON.parse(prep2.payloadJson).platforms, ['博客园']);
 
       // Worker cannot register a new schedule by reporting a time blocker.
-      h.store.tasks.claim(t2);
+      const c2 = h.lifecycle.claim(t2);
       const rawWait = '已收尾\n```kith-result\n{"status":"blocked","blocker":"time","summary":"稍后复检阅读量"}\n```';
       const receipt2 = { taskId: t2.id, scopeId: 'ws:blog', status: 'done', summary: 'done', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(receipt2, rawWait);
+      h.lifecycle.complete(t2.id, c2.attempt.id, receipt2, rawWait);
       h.bus.emit('task.completed', { receipt: receipt2, rawOutput: rawWait });
       assert.equal(h.workstreams.getWorkstream('blog').nextWakeup,null);
       assert.equal(h.workstreams.getWorkstream('blog').waitFor,'user');
@@ -166,9 +169,9 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
       // Budget exhaustion on a new workstream triggers 1 budget_split continuation.
       h.workstreams.createWorkstream({ slug: 'bsplit', title: 'BSplit', autonomy: 'full' });
       const { task: b1 } = h.runtime.triggerStep('bsplit', { source: 'user', summary: 'Long task' });
-      h.store.tasks.claim(b1);
+      const cb1 = h.lifecycle.claim(b1);
       const rBudget = { taskId: b1.id, scopeId: 'ws:bsplit', status: 'failed', summary: 'Task tool budget exhausted.', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(rBudget);
+      h.lifecycle.complete(b1.id, cb1.attempt.id, rBudget);
       h.bus.emit('task.completed', { receipt: rBudget });
       const pending = h.store.schedule.pendingActions();
       assert.equal(pending.length, 1);
@@ -241,9 +244,9 @@ test('P2: circuit_open from transient errors auto-schedules half-open probe afte
       const { task: t1 } = h.runtime.triggerStep('net-ws', { source: 'user', summary: 'Step 1' });
       for (let i = 0; i < 3; i++) {
         const cur = h.workstreams.getWorkstream('net-ws').recentRuns[0];
-        h.store.tasks.claim(cur);
+        const curClaim = h.lifecycle.claim(cur);
         const rec = { taskId: cur.id, scopeId: 'ws:net-ws', status: 'failed', summary: 'HTTP 503 Service Unavailable', finishedAt: new Date().toISOString() };
-        h.store.tasks.finish(rec);
+        h.lifecycle.complete(cur.id, curClaim.attempt.id, rec);
         h.bus.emit('task.completed', { receipt: rec });
         if (i < 2) {
           for (let w = 0; w < 50 && h.workstreams.getWorkstream('net-ws').recentRuns.length < i + 2; w++) {
@@ -263,10 +266,10 @@ test('P2: circuit_open from transient errors auto-schedules half-open probe afte
       assert.equal(JSON.parse(probeTask.payloadJson).trigger.source, 'half_open');
 
       // When the half-open probe succeeds, circuit stays clear and workstream returns healthy.
-      h.store.tasks.claim(probeTask);
+      const pClaim = h.lifecycle.claim(probeTask);
       const okRec = { taskId: probeTask.id, scopeId: 'ws:net-ws', status: 'done', summary: 'Recovered!', finishedAt: new Date().toISOString() };
       const okRaw = 'ok\n```kith-result\n{"status":"completed","summary":"All clear"}\n```';
-      h.store.tasks.finish(okRec, okRaw);
+      h.lifecycle.complete(probeTask.id, pClaim.attempt.id, okRec, okRaw);
       h.bus.emit('task.completed', { receipt: okRec, rawOutput: okRaw });
       assert.equal(h.workstreams.getWorkstream('net-ws').status, 'active');
       assert.equal(h.store.schedule.getCircuit('net-ws'), null);
@@ -281,20 +284,20 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       // 1a) Interrupted workstream with effectStarted=1 and no uncertain actions -> downgrades to reconcile_readonly
       h.workstreams.createWorkstream({ slug: 'social-ops', title: 'Social Ops', autonomy: 'full', platforms: ['X'] });
       const { task: tSoc } = h.runtime.triggerStep('social-ops', { source: 'user', summary: 'Ep04 US morning peak' });
-      h.store.tasks.claim(tSoc);
-      h.store.tasks.markSideEffect(tSoc.id);
-      h.store.tasks.updateCheckpoint(tSoc.id, JSON.stringify({ stage: 'tool', detail: 'File artifacts/x/ep03-harness-diagram.png (completed)' }));
+      const cSoc = h.lifecycle.claim(tSoc);
+      h.lifecycle.markSideEffect(tSoc.id, cSoc.attempt.id);
+      h.lifecycle.updateCheckpoint(tSoc.id, JSON.stringify({ stage: 'tool', detail: 'File artifacts/x/ep03-harness-diagram.png (completed)' }), cSoc.attempt.id);
 
       // 1b) Clean pre-effect interrupted active workstream (effectStarted=0, no uncertain actions) -> auto-resumes full on continue
       h.workstreams.createWorkstream({ slug: 'clean-ops', title: 'Clean Ops', autonomy: 'full', platforms: ['X'] });
       const { task: tClean } = h.runtime.triggerStep('clean-ops', { source: 'user', summary: 'Ep05 pre-effect' });
-      h.store.tasks.claim(tClean);
+      h.lifecycle.claim(tClean);
 
       // 2) Interrupted active workstream WITH uncertain external action -> read-only reconcile citing action ID
       h.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog Ops', autonomy: 'full', platforms: ['CSDN', '博客园'] });
       const { task: tBlog } = h.runtime.triggerStep('blog-ops', { source: 'user', summary: 'Publish blog Ep03' });
-      h.store.tasks.claim(tBlog);
-      h.store.tasks.markSideEffect(tBlog.id);
+      const cBlog = h.lifecycle.claim(tBlog);
+      h.lifecycle.markSideEffect(tBlog.id, cBlog.attempt.id);
       h.store.actions.reserve({
         id: 'act_82f24943', platform: 'csdn', account: 'default', actionType: 'publish', contentHash: 'h_csdn',
         taskId: tBlog.id, scopeId: 'ws:blog-ops',
@@ -303,22 +306,26 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       // 3) Interrupted human approval MUST remain needs_human_check on startup, but manual user click still clears & unblocks
       h.workstreams.createWorkstream({ slug: 'approval-ops', title: 'Approval Ops', autonomy: 'full' });
       const { task: tAppr } = h.runtime.triggerStep('approval-ops', { source: 'user', summary: 'Sensitive write' });
-      h.store.tasks.claim(tAppr);
-      h.store.tasks.markSideEffect(tAppr.id);
-      h.store.tasks.updateStatus(tAppr.id, 'waiting_approval');
+      const cAppr = h.lifecycle.claim(tAppr);
+      h.lifecycle.markSideEffect(tAppr.id, cAppr.attempt.id);
+      h.lifecycle.requestApproval(tAppr.id, cAppr.attempt.id);
 
       // 4) Non-crash human-check reasons (model_review, receipt_unavailable, legacy/unknown undefined) MUST fail closed
       h.workstreams.createWorkstream({ slug: 'model-ops', title: 'Model Ops', autonomy: 'full' });
       const { task: tModel } = h.runtime.triggerStep('model-ops', { source: 'user', summary: 'Model check' });
-      h.store.tasks.updateStatus(tModel.id, 'needs_human_check', undefined, 'model_review');
+      h.lifecycle.pauseForReview(tModel.id, 'model_review');
 
       h.workstreams.createWorkstream({ slug: 'receipt-ops', title: 'Receipt Ops', autonomy: 'full' });
       const { task: tReceipt } = h.runtime.triggerStep('receipt-ops', { source: 'user', summary: 'Receipt write' });
-      h.store.tasks.updateStatus(tReceipt.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const cReceipt = h.lifecycle.claim(tReceipt);
+      h.lifecycle.pauseForReview(tReceipt.id, 'receipt_unavailable', { attemptId: cReceipt.attempt.id, recovery: true });
 
       h.workstreams.createWorkstream({ slug: 'legacy-ops', title: 'Legacy Ops', autonomy: 'full' });
       const { task: tLegacy } = h.runtime.triggerStep('legacy-ops', { source: 'user', summary: 'Legacy row' });
-      h.store.tasks.updateStatus(tLegacy.id, 'needs_human_check');
+      const cLegacy = h.lifecycle.claim(tLegacy);
+      h.lifecycle.pauseForReview(tLegacy.id, 'crash_interrupted', { attemptId: cLegacy.attempt.id, recovery: true });
+      const legacyDb = new DatabaseSync(path.join(ws, 'kith.db'));
+      try { legacyDb.prepare('UPDATE tasks SET human_check_reason = NULL WHERE id = ?').run(tLegacy.id); } finally { legacyDb.close(); }
 
       // Simulate process restart reconciliation (without any manual receipt_json override)
       h.tasks.reconcileOnStartup();
@@ -383,10 +390,10 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       assert.equal(userClick.accepted, true);
       assert.equal(JSON.parse(userClick.task.payloadJson).supersedesTaskId, tAppr.id);
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
-      h.store.tasks.claim(userClick.task);
+      const ucClaim = h.lifecycle.claim(userClick.task);
       const doneAt = new Date().toISOString();
       const apprDone = { taskId: userClick.task.id, scopeId: 'ws:approval-ops', status: 'done', summary: 'ok', finishedAt: doneAt };
-      h.store.tasks.finish(apprDone);
+      h.lifecycle.complete(userClick.task.id, ucClaim.attempt.id, apprDone);
       h.runtime.onTaskCompleted(userClick.task, apprDone);
       await Promise.resolve();
       // tAppr had markSideEffect=true: unverified done keeps it needs_human_check until explicit confirmation
@@ -405,16 +412,16 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
       h.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: 稀土掘金\nwakeAt: 2026-12-13T10:55:00+08:00\nwaitFor: circuit_open\nwaitReason: 旧失败\n---\n# Blog');
       h.workstreams.syncAllFromMemory();
       const failed = h.tasks.dispatchTask({ kind: 'workstream-step', title: 'Step', project: 'blog-ops', sideEffect: true, payload: { project: 'blog-ops', autonomy: 'full' } }).task;
-      h.store.tasks.claim(failed);
-      h.store.tasks.finish({ taskId: failed.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'old fail', finishedAt: new Date().toISOString() });
+      const fClaim = h.lifecycle.claim(failed);
+      h.lifecycle.complete(failed.id, fClaim.attempt.id, { taskId: failed.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'old fail', finishedAt: new Date().toISOString() });
       h.store.schedule.openCircuit('blog-ops', failed.id, 'failed');
       h.workstreams.updateWorkstream('blog-ops', { waitFor: 'circuit_open', waitReason: '旧失败' });
 
       // 1. Non-scheduler recovery task in ws:blog-ops succeeds -> clears circuit_open and stale wakeAt without applying kith-next done
       const fixTask = h.tasks.dispatchTask({ kind: 'memory-sync', title: 'Fix sync', project: 'blog-ops', sideEffect: false, payload: {} }).task;
-      h.store.tasks.claim(fixTask);
+      const fixClaim = h.lifecycle.claim(fixTask);
       const fixDoneAt = new Date().toISOString();
-      h.store.tasks.finish({ taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt });
+      h.lifecycle.complete(fixTask.id, fixClaim.attempt.id, { taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt });
       h.bus.emit('task.completed', {
         receipt: { taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt },
         rawOutput: '```kith-result\n{"status":"completed","summary":"should not close"}\n```',
@@ -497,12 +504,12 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
       const origTask = h.tasks.dispatchTask({
         kind: 'workstream-step', title: 'CSDN publish', project: 'blog-ops', sideEffect: true, payload: { project: 'blog-ops', autonomy: 'full' },
       }).task;
-      h.store.tasks.claim(origTask);
+      h.lifecycle.claim(origTask);
       const res = guard.reserve({
         taskId: origTask.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'm0_59392335',
         actionType: 'publish', title: 'Ep06', content: 'body',
       });
-      h.store.tasks.finish({ taskId: origTask.id, scopeId: 'ws:blog-ops', status: 'cancelled', summary: 'restarted', finishedAt: new Date().toISOString() });
+      h.lifecycle.cancel(origTask.id, { receipt: { taskId: origTask.id, scopeId: 'ws:blog-ops', status: 'cancelled', summary: 'restarted', finishedAt: new Date().toISOString() } });
       guard.reconcileOnStartup();
       h.store.schedule.openCircuit('blog-ops', origTask.id, 'effect_started');
 
@@ -510,7 +517,8 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
         kind: 'workstream-reconcile', title: 'CSDN 只读核验新文章 172508267', project: 'blog-ops', sideEffect: true,
         payload: { project: 'blog-ops', readOnly: true, autonomy: 'full', actionId: res.actionId, candidateArticleUrl: 'https://blog.csdn.net/m0_59392335/article/details/172508267' },
       }).task;
-      h.store.tasks.updateStatus(interruptedReconcile.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const irClaim = h.lifecycle.claim(interruptedReconcile);
+      h.lifecycle.pauseForReview(interruptedReconcile.id, 'crash_interrupted', { attemptId: irClaim.attempt.id, recovery: true });
 
       // Startup recovery supersedes count:12, keeps non-count needs_check, and resumes reconcile_readonly WITHOUT prematurely dropping circuit_open
       const recovered = h.runtime.recoverInterruptedOnStartup();
@@ -535,10 +543,10 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
         actionId: res.actionId, status: 'confirmed', externalId: '172508267',
         externalUrl: 'https://blog.csdn.net/m0_59392335/article/details/172508267', note: 'confirmed live',
       }, { taskId: resumedTask.id, scopeId: 'ws:blog-ops' }, 'uncertain', 'verified_readonly');
-      h.store.tasks.claim(resumedTask);
+      const resClaim = h.lifecycle.claim(resumedTask);
       const doneAt = new Date().toISOString();
       const doneReceipt = { taskId: resumedTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'confirmed', finishedAt: doneAt };
-      h.store.tasks.finish(doneReceipt);
+      h.lifecycle.complete(resumedTask.id, resClaim.attempt.id, doneReceipt);
       h.runtime.onTaskCompleted(resumedTask, doneReceipt, '```kith-result\n{"status":"incomplete","summary":"继续评论处理"}\n```');
       await delay(30);
 
@@ -573,14 +581,15 @@ test('Autonomy full upgrade, non-step user task completion, and startup reconcil
       const oldStale = h.tasks.dispatchTask({
         kind: 'research', title: '旧归因任务', project: 'douyin-ops', sideEffect: false, payload: { project: 'douyin-ops' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(oldStale.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const osClaim = h.lifecycle.claim(oldStale);
+      h.lifecycle.pauseForReview(oldStale.id, 'crash_interrupted', { attemptId: osClaim.attempt.id, recovery: true });
       await delay(10);
       const unrelatedTask = h.tasks.dispatchTask({
         kind: 'research', title: '无关页面查询', project: 'douyin-ops', sideEffect: false, payload: { project: 'douyin-ops' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.claim(unrelatedTask);
+      const uClaim = h.lifecycle.claim(unrelatedTask);
       const unrelatedReceipt = { taskId: unrelatedTask.id, scopeId: 'ws:douyin-ops', status: 'done', summary: '查询完成', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(unrelatedReceipt);
+      h.lifecycle.complete(unrelatedTask.id, uClaim.attempt.id, unrelatedReceipt);
       h.bus.emit('task.completed', { receipt: unrelatedReceipt, rawOutput: 'done' });
       await delay(20);
       assert.equal(h.store.tasks.getById(oldStale.id).status, 'needs_human_check');
@@ -590,19 +599,19 @@ test('Autonomy full upgrade, non-step user task completion, and startup reconcil
         kind: 'research', title: '显式接替归因分析', project: 'douyin-ops', sideEffect: false,
         payload: { project: 'douyin-ops', supersedesTaskId: oldStale.id },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.claim(userTask);
+      const utClaim = h.lifecycle.claim(userTask);
       const userReceipt = { taskId: userTask.id, scopeId: 'ws:douyin-ops', status: 'done', summary: '归因完成', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(userReceipt);
+      h.lifecycle.complete(userTask.id, utClaim.attempt.id, userReceipt);
       h.bus.emit('task.completed', { receipt: userReceipt, rawOutput: 'done' });
       await delay(20);
       assert.equal(h.store.tasks.getById(oldStale.id).status, 'cancelled');
       assert.equal(h.workstreams.getWorkstream('douyin-ops').waitFor, 'time');
 
       const { task: askStep } = h.runtime.triggerStep('douyin-ops', { source: 'user', actor: 'user', summary: 'step ask' });
-      h.store.tasks.claim(askStep);
+      const askClaim = h.lifecycle.claim(askStep);
       const askRaw = '请确认\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请拍板发布时间"}\n```';
       const askReceipt = { taskId: askStep.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'waiting', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(askReceipt, askRaw);
+      h.lifecycle.complete(askStep.id, askClaim.attempt.id, askReceipt, askRaw);
       h.bus.emit('task.completed', { receipt: askReceipt, rawOutput: askRaw });
       await delay(20);
       assert.equal(h.workstreams.getWorkstream('douyin-ops').waitFor, 'user');
@@ -614,17 +623,19 @@ test('Autonomy full upgrade, non-step user task completion, and startup reconcil
       const legacyApproval = h.tasks.dispatchTask({
         kind: 'social-interact', title: '旧中断评论', project: legacyWsSlug, sideEffect: true, payload: { project: legacyWsSlug },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(legacyApproval.id, 'needs_human_check', undefined, 'approval_interrupted');
+      const laClaim = h.lifecycle.claim(legacyApproval);
+      h.lifecycle.pauseForReview(legacyApproval.id, 'approval_interrupted', { attemptId: laClaim.attempt.id, recovery: true });
       const legacyUnrelated = h.tasks.dispatchTask({
         kind: 'research', title: '旧中断研究', project: legacyWsSlug, sideEffect: false, payload: { project: legacyWsSlug },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(legacyUnrelated.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const luClaim = h.lifecycle.claim(legacyUnrelated);
+      h.lifecycle.pauseForReview(legacyUnrelated.id, 'crash_interrupted', { attemptId: luClaim.attempt.id, recovery: true });
       await delay(10);
       const newerDone = h.tasks.dispatchTask({
         kind: 'research', title: '后续研究已完成', project: legacyWsSlug, sideEffect: false, payload: { project: legacyWsSlug },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.claim(newerDone);
-      h.store.tasks.finish({ taskId: newerDone.id, scopeId: `ws:${legacyWsSlug}`, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
+      const ndClaim = h.lifecycle.claim(newerDone);
+      h.lifecycle.complete(newerDone.id, ndClaim.attempt.id, { taskId: newerDone.id, scopeId: `ws:${legacyWsSlug}`, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
 
       h.runtime.recoverInterruptedOnStartup();
       assert.equal(h.store.tasks.getById(legacyApproval.id).status, 'needs_human_check');

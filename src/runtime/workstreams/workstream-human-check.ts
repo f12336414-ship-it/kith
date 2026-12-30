@@ -1,8 +1,10 @@
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { ExternalActionRecord, ExternalActionRepo } from '../../contracts/external-action-types.js';
 import type { TaskRepo } from '../../contracts/ports.js';
+import { TaskTransitionError } from '../../contracts/task-lifecycle.js';
 import type { TaskRecord } from '../../contracts/types.js';
 import type { ReconcileAuthContext } from '../../contracts/workstream-types.js';
+import { TaskLifecycleService } from '../tasks/task-lifecycle-service.js';
 import { readStep } from './workstream-protocol.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { collectLiveTaskIds, listScopeUnverifiedActions, partitionPendingActions } from './workstream-state-machine.js';
@@ -154,15 +156,17 @@ export function listWorkstreamHumanCheckTasks(taskRepo: Pick<TaskRepo, 'listActi
 }
 
 export function clearSupersededHumanCheckTasks(
-  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'> & Partial<Pick<TaskRepo, 'getById'>>,
+  taskRepo: Pick<TaskRepo, 'listActive'> & Partial<TaskRepo>,
   slug: string,
   taskIds: readonly string[],
   reason: string,
   onCancelledTask?: (taskId: string) => void,
+  lifecycle?: TaskLifecycleService,
 ): number {
   const allow = new Set(taskIds.filter(Boolean));
   if (allow.size === 0) return 0;
-  const now = new Date().toISOString();
+  const svc = TaskLifecycleService.from(lifecycle, taskRepo);
+  if (!svc) return 0;
   let count = 0;
   for (const task of taskRepo.listActive()) {
     if (task.status !== 'needs_human_check' || task.receipt) continue;
@@ -173,9 +177,16 @@ export function clearSupersededHumanCheckTasks(
     if (!allow.has(task.id) && !isIntermediateReconcile) continue;
     const latest = taskRepo.getById?.(task.id) ?? task;
     if (latest.status !== 'needs_human_check' || latest.receipt) continue;
-    taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now }));
-    onCancelledTask?.(task.id);
-    count += 1;
+    try {
+      const res = svc.settleHumanCheck(task.id, reason);
+      if (res.changed) {
+        onCancelledTask?.(task.id);
+        count += 1;
+      }
+    } catch (err) {
+      if (err instanceof TaskTransitionError && (err.code === 'TERMINAL_STATE' || err.code === 'INVALID_TRANSITION' || err.code === 'RECEIPT_EXISTS')) continue;
+      throw err;
+    }
   }
   return count;
 }

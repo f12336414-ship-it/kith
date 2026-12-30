@@ -3,6 +3,7 @@ export type ExternalActionStatus = 'reserved' | 'uncertain' | 'confirmed' | 'fai
 export interface ExternalActionRecord {
   id: string;
   taskId?: string;
+  attemptId?: string;
   scopeId: string;
   platform: string;
   account: string;
@@ -62,6 +63,7 @@ export interface ExternalActionReserveInput {
   targetKey?: string;
   publishIntentId?: string;
   taskId?: string;
+  attemptId?: string;
   scopeId?: string;
 }
 

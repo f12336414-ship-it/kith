@@ -10,6 +10,7 @@ import {projectSlug} from '../dist/kernel/project-slug.js';
 import {redactSecrets} from '../dist/kernel/dlp.js';
 import {MemoryService} from '../dist/domain/memory/memory-service.js';
 import {EventBus} from '../dist/kernel/event-bus.js';
+import {TaskLifecycleService} from '../dist/runtime/tasks/task-lifecycle-service.js';
 import {TaskStoreService} from '../dist/runtime/tasks/task-store-service.js';
 import {ProactiveEngine} from '../dist/runtime/proactive.js';
 import {WorkstreamService} from '../dist/runtime/workstreams/workstream-service.js';
@@ -27,7 +28,8 @@ async function fixture(t) {
   const store=createSqliteStorage(path.join(root,'state.sqlite'),root,{projectSlug,sanitize:redactSecrets});
   const bus=new EventBus(), memory=new MemoryService(root,store.memory,bus,false);
   memory.init();
-  const tasks=new TaskStoreService(store.tasks,bus,undefined,store.approvals,undefined,{workstreams:store.workstreams,schedulerControl:store.schedulerControl});
+  const lifecycle=new TaskLifecycleService(store.tasks);
+  const tasks=new TaskStoreService(store.tasks,bus,undefined,store.approvals,undefined,{workstreams:store.workstreams,schedulerControl:store.schedulerControl,lifecycle});
   const notifier={async notify(){}};
   const proactive=new ProactiveEngine(store.proactive,memory,notifier,bus);
   const skills={listSkills:()=>[],readSkill:()=>null};
@@ -38,7 +40,7 @@ async function fixture(t) {
     schedule:store.schedule,proactiveRepo:store.proactive,messageRepo:store.messages,
     sandbox:{name:'test-no-execution',async exec(){throw new Error('No sandbox execution in this test');}},notifier,eventBus:bus});
   const missions=new MissionOrchestrator({workspaceDir:root,missionRepo:store.missions,tasks,
-    cancelTask:async taskId=>{store.tasks.updateStatus(taskId,'cancelled');return {taskId,status:'cancelled'};},
+    cancelTask:async taskId=>{lifecycle.cancel(taskId,{ignoreTerminal:true});return {taskId,status:'cancelled'};},
     workstreams:store.workstreams,messageRepo:store.messages,proactive,eventBus:bus,schedulerControl:store.schedulerControl,
     listTaskActions:id=>store.actions.listByTask(id),readArtifact:p=>store.artifacts.readArtifact(p),
     verifyArtifact:p=>store.artifacts.inspectArtifact(p)?.exists===true,ensureDir:dir=>fs.mkdirSync(dir,{recursive:true})});
@@ -57,9 +59,9 @@ async function fixture(t) {
   ]});
   function finish(taskId,status,summary) {
     const task=store.tasks.getById(taskId);
-    if(task?.status==='queued')store.tasks.claim(task);
+    const attemptId=task?.status==='queued'?lifecycle.claim(task).attempt.id:task.activeAttemptId;
     const receipt={taskId,scopeId:task.scopeId,status,summary,...(status==='done'?{reportedOutcome:{status:'completed',summary}}:{}),finishedAt:new Date().toISOString()};
-    store.tasks.finish(receipt,summary);
+    lifecycle.complete(taskId,attemptId,receipt,summary);
     missions.onTaskSettled(task,receipt,summary);
   }
   finish(fail.nodes[0].taskId,'failed','离线数据尚未准备');
@@ -87,9 +89,10 @@ async function fixture(t) {
     const run={id,scopeId:'main',kind:'agent-job',title,queueProfile:'workspace',status:'queued',sideEffect:false,idempotencyKey:id,
       payloadJson:JSON.stringify({_model:pin}),createdAt:now,updatedAt:now};
     store.tasks.create(run);assert.equal(store.locks.acquireBatch(id,[`worker:${worker.id}:${slot}`],60000).acquired,true);
-    assert.equal(store.tasks.claim(run,{workerId:worker.id,workerName:worker.name,workerRole:worker.role,workerRevision:worker.revision,slot,assignedAt:now,model:pin}),true);
-    if(status==='done')store.tasks.finish({taskId:id,scopeId:'main',status:'done',summary:'已生成本地合成回执',finishedAt:now});
-    else if(status==='waiting_approval')store.tasks.updateStatus(id,status);
+    const claim=lifecycle.claim(run,{assignment:{workerId:worker.id,workerName:worker.name,workerRole:worker.role,workerRevision:worker.revision,slot,assignedAt:now,model:pin}});
+    assert.equal(claim.claimed,true);
+    if(status==='done')lifecycle.complete(id,claim.attempt.id,{taskId:id,scopeId:'main',status:'done',summary:'已生成本地合成回执',finishedAt:now});
+    else if(status==='waiting_approval')lifecycle.requestApproval(id,claim.attempt.id);
     return store.tasks.getById(id);
   }
   const liveRun=seedRun('fixture-live-task','汇总本地研究资料',researcher,0,'running');

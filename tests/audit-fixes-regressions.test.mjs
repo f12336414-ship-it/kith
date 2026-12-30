@@ -15,6 +15,7 @@ import { MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.
 import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import { until } from './wait-for.mjs';
@@ -211,8 +212,8 @@ test('P1 #5: TaskApprovalGate enforces local constraints on provider writes and 
   });
 
   const task = tasks.dispatchTask({ kind: 'agent-job', title: 't', payload: {} }).task;
-  store.tasks.claim(task);
-  const active = { task, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
+  const claimed = new TaskLifecycleService(store.tasks).claim(task);
+  const active = { task: claimed.task, attemptId: claimed.attempt.id, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
   gate.bindActiveTaskLookup((id) => (id === task.id ? active : undefined));
   const opts = ['allow_once', 'reject_once'].map((kind) => ({ kind, name: kind, optionId: kind }));
 

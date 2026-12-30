@@ -18,6 +18,7 @@ import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import { resolveMemoryServiceDist, resolveMemoryServicePath } from './helpers/memory-service-root.mjs';
@@ -286,8 +287,10 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     assert.equal(JSON.parse(dispatched.task.payloadJson)._originMessageId, undefined);
 
     // Finish task -> receipt outbox -> sync.
-    assert.equal(storage.tasks.claim(dispatched.task), true);
-    storage.tasks.finish({
+    const lifecycle = new TaskLifecycleService(storage.tasks);
+    const dispClaim = lifecycle.claim(dispatched.task);
+    assert.equal(dispClaim.claimed, true);
+    lifecycle.complete(dispatched.task.id, dispClaim.attempt.id, {
       taskId: dispatched.task.id,
       status: 'done',
       summary: 'CSDN 草稿已完成，标出出处，未发布',
@@ -301,7 +304,8 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     // Real, independently running CSDN task with the daemon-issued, work-scoped memory grant.
     const csdnTask = taskStore.dispatchTask({ kind:'research',title:'CSDN evidence check',scopeId:'ws:csdn-ops',payload:{project:'csdn-ops'},sideEffect:false },
       undefined,{origin:'user_chat',originMessageId:chatRes.messageId,memoryLineage:liveChatLineage}).task;
-    assert.equal(storage.tasks.claim(csdnTask),true);
+    const csdnClaim = lifecycle.claim(csdnTask);
+    assert.equal(csdnClaim.claimed, true);
     const acquireMemoryLease=async(task,workId)=>{
       const lineage=task.capabilityCeiling?.memoryLineage ?? task.memoryLineage;
       assert.ok(lineage,'task must have trusted persisted memory lineage');
@@ -335,7 +339,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     const inboxRes = await toolHandlers.memorySave({ target: 'inbox', content: 'short-term draft note' }, csdnCtx);
     assert.equal(inboxRes.ok, true);
     await csdnLease.release();
-    storage.tasks.finish({taskId:csdnTask.id,status:'done',summary:'Scoped evidence check finished',finishedAt:new Date().toISOString()});
+    lifecycle.complete(csdnTask.id, csdnClaim.attempt.id, {taskId:csdnTask.id,status:'done',summary:'Scoped evidence check finished',finishedAt:new Date().toISOString()});
 
     // 2. kith_memory_correct & kith_memory_forget via KithMcpServer + TaskApprovalGate (on an active task).
     const mutTask = taskStore.dispatchTask(
@@ -343,10 +347,12 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       undefined,
       { origin: 'user_chat', originMessageId: chatRes.messageId,memoryLineage:liveChatLineage },
     );
-    assert.equal(storage.tasks.claim(mutTask.task), true);
+    const mutClaim = lifecycle.claim(mutTask.task);
+    assert.equal(mutClaim.claimed, true);
     const mutLease=await acquireMemoryLease(mutTask.task);
     const activeMap = new Map([[mutTask.task.id, {
-      task: { ...mutTask.task, status: 'running' },
+      task: mutClaim.task,
+      attemptId: mutClaim.attempt.id,
       resourceKeys: [],
       traceEvents: [],
       onLocksReleased: () => {},

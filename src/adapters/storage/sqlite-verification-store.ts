@@ -6,6 +6,9 @@ import type {
   TaskVerificationRepo,
   TaskVerificationStatus,
 } from '../../contracts/external-action-types.js';
+import type { TaskTransitionPlan } from '../../contracts/task-lifecycle.js';
+import type { TaskReceipt } from '../../contracts/types.js';
+import { applyTaskTransitionInTx } from './sqlite-task-store.js';
 
 function mapVerificationRow(r: Record<string, unknown>): TaskVerificationRecord {
   return {
@@ -89,12 +92,11 @@ export function settleHumanCheckTasksInTx(
   if (allow.size === 0) return [];
   const releaseSet = new Set(input.releaseEventTaskIds ?? []);
   const rows = db.prepare(
-    `SELECT id, kind, scope_id, payload_json, capability_json
+    `SELECT id, kind, scope_id, payload_json, capability_json, state_version, active_attempt_id, receipt_json
      FROM tasks WHERE status = 'needs_human_check'`
   ).all() as Array<Record<string, unknown>>;
-  const updTask = db.prepare(
-    `UPDATE tasks SET status = 'cancelled', receipt_json = ?, human_check_reason = NULL, updated_at = ?
-     WHERE id = ? AND status = 'needs_human_check'`
+  const findOpenAttempt = db.prepare(
+    'SELECT id FROM worker_runs WHERE task_id = ? AND finished_at IS NULL ORDER BY attempt_no DESC, rowid DESC LIMIT 1'
   );
   const releaseEv = db.prepare(
     `UPDATE event_inbox SET status = 'queued', last_error = ?, settlement_reason = NULL, task_id = NULL, updated_at = ?
@@ -103,17 +105,38 @@ export function settleHumanCheckTasksInTx(
   const cancelledIds: string[] = [];
   for (const row of rows) {
     const id = String(row.id);
+    if (typeof row.receipt_json === 'string' && row.receipt_json) continue;
     const meta = readTaskSlugAndSupersedes(row);
     if (meta.slug !== input.slug) continue;
     const isIntermediate = meta.isReadOnlyReconcile && Boolean(meta.supersedesTaskId && allow.has(meta.supersedesTaskId));
     if (!allow.has(id) && !isIntermediate) continue;
-    const receiptJson = JSON.stringify({ taskId: id, status: 'cancelled', summary: input.reason, finishedAt: now });
-    const res = updTask.run(receiptJson, now, id);
-    if (Number(res.changes) > 0) {
-      cancelledIds.push(id);
-      if (releaseSet.has(id)) {
-        releaseEv.run('核验确认未生效，释放事件占用', now, id);
-      }
+    const scopeId = typeof row.scope_id === 'string' && row.scope_id ? row.scope_id : 'main';
+    const openAttempt = findOpenAttempt.get(id) as { id?: unknown } | undefined;
+    const openAttemptId = typeof openAttempt?.id === 'string' && openAttempt.id ? openAttempt.id : undefined;
+    const receipt: TaskReceipt = {
+      taskId: id,
+      scopeId,
+      status: 'cancelled',
+      summary: input.reason,
+      finishedAt: now,
+    };
+    const plan: TaskTransitionPlan = {
+      expectedStatus: 'needs_human_check',
+      expectedVersion: Number(row.state_version ?? 1),
+      expectedActiveAttemptId: typeof row.active_attempt_id === 'string' && row.active_attempt_id ? row.active_attempt_id : null,
+      nextStatus: 'cancelled',
+      nextActiveAttemptId: null,
+      humanCheckReason: null,
+      receipt,
+      outboxKind: 'status',
+      attemptMutation: openAttemptId
+        ? { kind: 'close', attemptId: openAttemptId, status: 'cancelled', receipt, errorMessage: input.reason }
+        : { kind: 'none' },
+    };
+    applyTaskTransitionInTx(db, id, plan, now);
+    cancelledIds.push(id);
+    if (releaseSet.has(id)) {
+      releaseEv.run('核验确认未生效，释放事件占用', now, id);
     }
   }
   return cancelledIds;

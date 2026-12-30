@@ -147,6 +147,7 @@ export class ExternalActionGuard {
     return this.deps.repo.reserve({
       id: `act_${randomUUID().slice(0, 12)}`,
       taskId: input.taskId,
+      attemptId: input.attemptId,
       scopeId: input.scopeId ?? 'main',
       platform,
       account,
@@ -207,7 +208,7 @@ export class ExternalActionGuard {
     taskId: string,
     scopeId: string,
     sendFn: (input: EmailSendInput) => Promise<EmailSendResult>,
-    identity: {id: string; email: string}, permit?: MailSendPermit,
+    identity: {id: string; email: string}, permit?: MailSendPermit, attemptId?: string,
   ): Promise<EmailSendResult> {
     const store = this.deps.mailMandates;
     if (!store || !permit || permit.taskId !== taskId) throw new Error('Authenticated mail approval required');
@@ -227,6 +228,7 @@ export class ExternalActionGuard {
       mediaKeys: input.cc?.length || input.bcc?.length || input.replyTo ? [createHash('sha256').update(envelope).digest('hex')] : [],
       content: `${input.text}\n${input.html ?? ''}`,
       taskId,
+      attemptId,
       scopeId,
     }, id => store.recordReservation(id, intent, permit));
     if (!resv.allowed || !resv.actionId) {

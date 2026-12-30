@@ -10,6 +10,7 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { LoginPromptManager } from '../dist/runtime/sessions/login-prompt-manager.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { matchesLoginWait } from '../dist/runtime/workstreams/workstream-recovery.js';
 import { reserveRule } from '../dist/runtime/permissions/permission-target.js';
@@ -96,8 +97,9 @@ test('LoginPromptManager reuses workstream prompts from Settings, wakes matching
       // 3) Waiting site without pending request IS resolved & woken when verify-browser or secret save confirms it!
       // Clear active task first so triggerStep can fire again
       const firstRun = workstreams.getWorkstream('blog-ops').recentRuns[0];
-      store.tasks.claim(firstRun);
-      store.tasks.finish({ taskId: firstRun.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
+      const lifecycle = new TaskLifecycleService(store.tasks);
+      const runClaim = lifecycle.claim(firstRun);
+      lifecycle.complete(firstRun.id, runClaim.attempt.id, { taskId: firstRun.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
       workstreams.updateWorkstream('blog-ops', { waitFor: 'login:稀土掘金', waitReason: '再次等待登录' });
 
       const syncedActive = mgr.syncVerifiedSites([{ name: '掘金', url: 'https://juejin.cn/creator/home', loggedIn: true, status: 'logged_in' }]);

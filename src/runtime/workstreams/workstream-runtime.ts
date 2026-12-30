@@ -98,7 +98,7 @@ export class WorkstreamRuntime {
     this.monitorBridge.reconcileOnStartup(this.deps.taskRepo, []);
     const recovered = this.deps.taskRepo
       ? recoverInterruptedWorkstreams({
-          taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
+          taskRepo: this.deps.taskRepo, taskLifecycle: this.deps.taskLifecycle, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
           actionRepo: this.deps.actionRepo, verifications: this.deps.verifications, schedulerControl: this.deps.schedulerControl,
           messageRepo: this.deps.messageRepo, eventBus: this.deps.eventBus,
           activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),

@@ -19,7 +19,7 @@ import { createMemoryToolHandlers, executeUnifiedMemorySearch, resolveMemoryDele
 import type { MailSendPermit } from '../contracts/mail-mandates.js';
 import type { MemoryDelegationLineage } from '../contracts/memory-service-ports.js';
 export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
-  reportPlatform?: (taskId: string, step: PlatformStep) => void;
+  reportPlatform?: (taskId: string, step: PlatformStep, attemptId?: string) => void;
   workspaceDir: string;
   canonicalizePath?: (target: string) => string;
   workstreams: Pick<WorkstreamService, 'createWorkstream' | 'updateWorkstream'>;
@@ -47,9 +47,9 @@ export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   getActiveTurnMessageId?: () => string | undefined;
   getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined;
   isMemoryServiceEnabled?: () => boolean;
-  authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
+  authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>, attemptId?: string) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }>;
-  getTaskSignal?: (id?: string) => AbortSignal | undefined;
+  getTaskSignal?: (id?: string, attemptId?: string) => AbortSignal | undefined;
   checkCoordinatorPolicy?: CoordinatorPolicyCheck;
   isVerifiedCoordinatorTurn?: () => boolean;
 }
@@ -70,10 +70,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     if (!active) throw new Error('Unknown task');
     const denied = workerAuthorityDenial(name, input, isPlanWorker(active)); if (denied) throw new Error(denied);
     ctx.signal?.throwIfAborted();
-    const decision = await deps.authorizeToolCall(ctx.taskId, name, { ...input });
+    const decision = await deps.authorizeToolCall(ctx.taskId, name, { ...input }, ctx.attemptId);
     try {
       if (!decision.approved) throw new Error(decision.reason || 'Task approval denied');
-      const signal = deps.getTaskSignal?.(ctx.taskId);
+      const signal = deps.getTaskSignal?.(ctx.taskId, ctx.attemptId);
       if (deps.getTaskSignal && !signal) throw new Error('Task or plan no longer active');
       ctx.signal?.throwIfAborted();
       signal?.throwIfAborted();
@@ -91,7 +91,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
   return {
     platformStep: async (step, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task' || !deps.reportPlatform) throw new Error('Requires an active workstream task');
-      deps.reportPlatform(ctx.taskId, step); return { ok: true };
+      deps.reportPlatform(ctx.taskId, step, ctx.attemptId); return { ok: true };
     },
     memorySearch: (query, limit = 8, ctx) => executeUnifiedMemorySearch({
       memory: deps.memory, memSvcEnabled, memoryRecall: memoryTools?.memoryRecall, taskScope:taskId=>scope({lane:'task',taskId}),
@@ -251,7 +251,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           const now = deps.email!.senderIdentity(input.account);
           if (now.id !== sender.id || now.email !== sender.email) throw new Error('审批期间发件账号已变化');
           if (!deps.actionGuard) throw new Error('发信台账不可用');
-          return deps.actionGuard.guardEmailSend(input, ctx!.taskId!, scope(ctx), payload => deps.email!.sendEmail(payload), sender, permit);
+          return deps.actionGuard.guardEmailSend(input, ctx!.taskId!, scope(ctx), payload => deps.email!.sendEmail(payload), sender, permit, ctx?.attemptId);
         });
       },
     } : {}),
@@ -268,7 +268,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       },
     } : {}),
     ...(deps.actionGuard ? {
-      actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),
+      actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, attemptId: ctx?.attemptId, scopeId: scope(ctx) }),
       actionFinish: async (input, ctx) => {
         if (!ctx?.taskId) throw new Error('Task required');
         return deps.actionGuard!.finish(input, { taskId: ctx.taskId, scopeId: scope(ctx) }, 'reserved', 'model_reported');

@@ -12,6 +12,7 @@ import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
@@ -31,9 +32,9 @@ function fixture(t) {
   const store=createSqliteStorage(file,dir), bus=new EventBus(), settings=new SettingsStore(dir);
   const tasks = new TaskStoreService(store.tasks,bus);
   const task = tasks.dispatchTask({kind:'workstream-step',project:'alpha',title:'post',payload:{autonomy:'full'}}).task;
-  store.tasks.claim(task);
+  const claimed = new TaskLifecycleService(store.tasks).claim(task);
   const signal = new AbortController().signal, notifications=[], chat=[];
-  const active = {task,resourceKeys:['browser'],traceEvents:[],onLocksReleased(){},signal};
+  const active = {task:claimed.task,attemptId:claimed.attempt.id,resourceKeys:['browser'],traceEvents:[],onLocksReleased(){},signal};
   let notices=[];
   const guard=new MemoryConstraintGuard({localConstraints:store.localConstraints});
   const add=(actionKey,effect,scopeKey='global')=>store.localConstraints.upsert({scopeKey,actionKey,effect,sourceText:'owner fixture '+actionKey});

@@ -72,7 +72,7 @@ export function enqueueTaskOutboxInTx(
 ): void {
   if (!isOutboxCaptureEnabled(db)) return;
   const occurredAt = opts?.occurredAt ?? task.updatedAt ?? new Date().toISOString();
-  const suffix = eventKind === 'status' ? `status:${task.status}` : eventKind;
+  const suffix = eventKind === 'status' ? `v${task.stateVersion ?? 1}:status:${task.status}` : eventKind;
   const workId = resolveWorkIdInTx(db, task.scopeId);
   const body = eventKind === 'receipt' && task.receipt ? task.receipt.summary
     : eventKind === 'created' ? `[${task.kind}] ${task.title}`

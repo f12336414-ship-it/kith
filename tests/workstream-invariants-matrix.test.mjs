@@ -10,6 +10,7 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -53,8 +54,9 @@ function makeHarness(ws) {
   });
   rtRef = runtime;
   runtime.start();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, tasks, workstreams, runtime,
+    bus, store, lifecycle, mem, tasks, workstreams, runtime,
     close: () => { runtime.dispose(); activity.dispose(); store.close(); },
   };
 }
@@ -71,9 +73,9 @@ test('1. non-loop-only needs_human_check(effectStarted=true) forces manual trigg
         kind: 'research', title: 'External write research', project: 'nl-ops', scopeId: 'ws:nl-ops',
         sideEffect: true, payload: { project: 'nl-ops' },
       }, undefined, { origin: 'user_workstream' });
-      h.store.tasks.claim(nonLoop);
-      h.store.tasks.markSideEffect(nonLoop.id);
-      h.store.tasks.updateStatus(nonLoop.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const nlClaim = h.lifecycle.claim(nonLoop);
+      h.lifecycle.markSideEffect(nonLoop.id, nlClaim.attempt.id);
+      h.lifecycle.pauseForReview(nonLoop.id, 'crash_interrupted', { attemptId: nlClaim.attempt.id, recovery: true });
 
       const res = h.runtime.triggerStep('nl-ops', { source: 'user', actor: 'user', summary: 'Run again' });
       assert.equal(res.accepted, true);
@@ -94,16 +96,16 @@ test('2. mixed clean loop + effectStarted non-loop needs_human_check forces reco
         kind: 'research', title: 'Dirty non-loop', project: 'mix-ops', scopeId: 'ws:mix-ops',
         sideEffect: true, payload: { project: 'mix-ops' },
       }, undefined, { origin: 'user_workstream' });
-      h.store.tasks.claim(nonLoop);
-      h.store.tasks.markSideEffect(nonLoop.id);
-      h.store.tasks.updateStatus(nonLoop.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const nlClaim = h.lifecycle.claim(nonLoop);
+      h.lifecycle.markSideEffect(nonLoop.id, nlClaim.attempt.id);
+      h.lifecycle.pauseForReview(nonLoop.id, 'receipt_unavailable', { attemptId: nlClaim.attempt.id, recovery: true });
 
       const { task: cleanLoop } = h.tasks.dispatchTask({
         kind: 'workstream-step', title: 'Clean step', project: 'mix-ops', scopeId: 'ws:mix-ops',
         sideEffect: true, payload: { project: 'mix-ops', autonomy: 'full', trigger: { source: 'user', summary: 'clean' } },
       });
-      h.store.tasks.claim(cleanLoop);
-      h.store.tasks.updateStatus(cleanLoop.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const clClaim = h.lifecycle.claim(cleanLoop);
+      h.lifecycle.pauseForReview(cleanLoop.id, 'crash_interrupted', { attemptId: clClaim.attempt.id, recovery: true });
 
       const recovered = h.runtime.recoverInterruptedOnStartup();
       assert.deepEqual(recovered, ['mix-ops']);
@@ -122,9 +124,9 @@ test('3. double-crash of reconcile_readonly stays sticky readonly and never esca
     try {
       h.workstreams.createWorkstream({ slug: 'dbl-ops', title: 'Dbl Ops', autonomy: 'full' });
       const { task: t1 } = h.runtime.triggerStep('dbl-ops', { source: 'user', actor: 'user', summary: 'Publish' });
-      h.store.tasks.claim(t1);
-      h.store.tasks.markSideEffect(t1.id);
-      h.store.tasks.updateStatus(t1.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const c1 = h.lifecycle.claim(t1);
+      h.lifecycle.markSideEffect(t1.id, c1.attempt.id);
+      h.lifecycle.pauseForReview(t1.id, 'crash_interrupted', { attemptId: c1.attempt.id, recovery: true });
 
       // Restart #1: t1 -> t2 (reconcile_readonly)
       h.runtime.recoverInterruptedOnStartup();
@@ -135,8 +137,8 @@ test('3. double-crash of reconcile_readonly stays sticky readonly and never esca
       assert.equal(t2.capabilityCeiling?.readOnly, true);
 
       // Simulate t2 crashing with effectStarted=false into needs_human_check(crash_interrupted)
-      h.store.tasks.claim(t2);
-      h.store.tasks.updateStatus(t2.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const c2 = h.lifecycle.claim(t2);
+      h.lifecycle.pauseForReview(t2.id, 'crash_interrupted', { attemptId: c2.attempt.id, recovery: true });
 
       // Restart #2: t2 -> t3 MUST STILL be reconcile_readonly
       h.runtime.recoverInterruptedOnStartup();
@@ -161,8 +163,8 @@ test('4. crashed reconcile_readonly with top-level recoveryMode resumes under ci
         sideEffect: false,
         payload: { project: 'co-ops', autonomy: 'manual', recoveryMode: 'reconcile_readonly', trigger: { source: 'retry', summary: 'ro' } },
       });
-      h.store.tasks.claim(ro);
-      h.store.tasks.updateStatus(ro.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const roClaim = h.lifecycle.claim(ro);
+      h.lifecycle.pauseForReview(ro.id, 'crash_interrupted', { attemptId: roClaim.attempt.id, recovery: true });
 
       const recovered = h.runtime.recoverInterruptedOnStartup();
       assert.deepEqual(recovered, ['co-ops']);
@@ -186,9 +188,9 @@ test('5. manual reconcile_readonly under waitFor=user commits sticky retry on EC
         sideEffect: false,
         payload: { project: 'wu-ops', autonomy: 'manual', recoveryMode: 'reconcile_readonly', retryCount: 0, trigger: { source: 'user', summary: 'ro' } },
       }, undefined, { origin: 'user_workstream' });
-      h.store.tasks.claim(ro1);
+      const ro1Claim = h.lifecycle.claim(ro1);
       const r1 = { taskId: ro1.id, scopeId: 'ws:wu-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(r1);
+      h.lifecycle.complete(ro1.id, ro1Claim.attempt.id, r1);
       h.runtime.onTaskCompleted(ro1, r1);
 
       const pending = h.store.schedule.pendingActions().filter((a) => a.slug === 'wu-ops');
@@ -202,9 +204,9 @@ test('5. manual reconcile_readonly under waitFor=user commits sticky retry on EC
         sideEffect: false,
         payload: { project: 'wu-ops', autonomy: 'manual', recoveryMode: 'reconcile_readonly', retryCount: 2, trigger: { source: 'retry', summary: 'ro2' } },
       });
-      h.store.tasks.claim(ro2);
+      const ro2Claim = h.lifecycle.claim(ro2);
       const r2 = { taskId: ro2.id, scopeId: 'ws:wu-ops', status: 'failed', summary: 'permanent failure', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(r2);
+      h.lifecycle.complete(ro2.id, ro2Claim.attempt.id, r2);
       h.runtime.onTaskCompleted(ro2, r2);
 
       assert.equal(h.store.schedule.getCircuit('wu-ops')?.reason, 'effect_started');
@@ -224,8 +226,8 @@ test('6. replayed done completion via TaskCompletionCoordinator.drain settles su
         kind: 'research', title: 'Interrupted old task', project: 'rp-ops', scopeId: 'ws:rp-ops',
         sideEffect: true, payload: { project: 'rp-ops' },
       }, undefined, { origin: 'user_workstream' });
-      h.store.tasks.claim(oldTask);
-      h.store.tasks.updateStatus(oldTask.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const oldClaim = h.lifecycle.claim(oldTask);
+      h.lifecycle.pauseForReview(oldTask.id, 'receipt_unavailable', { attemptId: oldClaim.attempt.id, recovery: true });
       h.store.schedule.openCircuit('rp-ops', oldTask.id, 'effect_started');
 
       const { task: repTask } = h.tasks.dispatchTask({
@@ -233,12 +235,12 @@ test('6. replayed done completion via TaskCompletionCoordinator.drain settles su
         sideEffect: false,
         payload: { project: 'rp-ops', autonomy: 'manual', recoveryMode: 'reconcile_readonly', supersedesTaskId: oldTask.id, trigger: { source: 'user', summary: 'reconcile' } },
       }, undefined, { origin: 'user_workstream' });
-      h.store.tasks.claim(repTask);
+      const repClaim = h.lifecycle.claim(repTask);
       // Record trusted verification evidence before replaying done completion.
       h.store.verifications.upsert({ taskId: oldTask.id, operationKey: '__task__', scopeId: 'ws:rp-ops', status: 'confirmed', evidenceSource: 'verified_readonly', verifiedAt: new Date().toISOString() });
       const doneReceipt = { taskId: repTask.id, scopeId: 'ws:rp-ops', status: 'done', summary: 'reconciled', finishedAt: new Date().toISOString() };
       // Persist receipt directly without emitting task.completed to simulate crash before delivery ack.
-      h.store.tasks.finish(doneReceipt);
+      h.lifecycle.complete(repTask.id, repClaim.attempt.id, doneReceipt);
 
       coord = new TaskCompletionCoordinator({
         eventBus: h.bus,
@@ -269,16 +271,16 @@ test('7. startup recovery Loop #2 cancels superseded crash_interrupted task and 
         kind: 'workstream-step', title: 'Interrupted T1', project: 'ghost-ops', scopeId: 'ws:ghost-ops',
         sideEffect: true, payload: { project: 'ghost-ops', autonomy: 'full', trigger: { source: 'user', summary: 't1' } },
       });
-      h.store.tasks.claim(t1);
-      h.store.tasks.updateStatus(t1.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const c1 = h.lifecycle.claim(t1);
+      h.lifecycle.pauseForReview(t1.id, 'crash_interrupted', { attemptId: c1.attempt.id, recovery: true });
 
       const { task: t2 } = h.tasks.dispatchTask({
         kind: 'workstream-step', title: 'Done replacement T2', project: 'ghost-ops', scopeId: 'ws:ghost-ops',
         sideEffect: false,
         payload: { project: 'ghost-ops', autonomy: 'full', supersedesTaskId: t1.id, trigger: { source: 'continue', summary: 't2' } },
       });
-      h.store.tasks.claim(t2);
-      h.store.tasks.finish({ taskId: t2.id, scopeId: 'ws:ghost-ops', status: 'done', summary: 'done t2', finishedAt: new Date().toISOString() });
+      const c2 = h.lifecycle.claim(t2);
+      h.lifecycle.complete(t2.id, c2.attempt.id, { taskId: t2.id, scopeId: 'ws:ghost-ops', status: 'done', summary: 'done t2', finishedAt: new Date().toISOString() });
 
       h.runtime.recoverInterruptedOnStartup();
 

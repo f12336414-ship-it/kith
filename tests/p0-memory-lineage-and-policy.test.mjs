@@ -22,6 +22,7 @@ import { PermissionSession } from '../dist/runtime/permissions/permission-sessio
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import { until } from './wait-for.mjs';
@@ -250,10 +251,10 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  const lifecycle = new TaskLifecycleService(store.tasks);
   const makeTask = (slug) => {
     const task = tasks.dispatchTask({ kind: 'workstream-step', project: slug, title: `run-${slug}`, payload: { autonomy: 'full' } }).task;
-    store.tasks.claim(task);
-    return task;
+    return lifecycle.claim(task).task;
   };
   const csdnTask = makeTask('csdn-ops');
   const xTask = makeTask('x-ops');
@@ -278,7 +279,7 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   const mainCsdnTask = tasks.dispatchTask({
     kind: 'agent-job', scopeId: 'main', title: 'main-csdn', payload: {},
   }).task;
-  store.tasks.claim(mainCsdnTask);
+  lifecycle.claim(mainCsdnTask);
   permSession = new PermissionSession({
 
     checkMemoryConstraint: (i) => guard.checkAction(i),
@@ -391,7 +392,7 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   const juejinTask = tasks.dispatchTask({
     kind: 'agent-job', project: 'juejin-ops', title: 'draft-juejin', payload: { autonomy: 'draft' },
   }).task;
-  store.tasks.claim(juejinTask);
+  lifecycle.claim(juejinTask);
   const juejinReserve = toolReq('kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'publish', content: 'hi' });
   assert.equal(permSession.evaluate(juejinTask, juejinReserve, { workspaceDir: dir }).decision, 'ask');
 

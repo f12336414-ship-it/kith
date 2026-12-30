@@ -287,16 +287,32 @@ export function checkArchitecture(rootDir = process.cwd()) {
       const visit = (node) => {
         const spec = importedModule(node);
         if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
-        if (info.layer === 'runtime' && relPosix !== 'runtime/tasks/task-store-service.ts' &&
-            ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-            node.expression.name.text === 'create') {
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+          const methodName = node.expression.name.text;
           const recv = node.expression.expression;
           const propName = ts.isPropertyAccessExpression(recv) ? recv.name.text : ts.isIdentifier(recv) ? recv.text : '';
-          if (propName === 'taskRepo' || propName === 'tasksRepo') {
+          if (methodName === 'updateStatus') {
+            violations.push({
+              file: `src/${rel}`,
+              rule: 'no-task-update-status',
+              message: 'direct .updateStatus() calls are forbidden; use TaskLifecycleService / TaskStateMachine',
+            });
+          }
+          if (info.layer === 'runtime' && relPosix !== 'runtime/tasks/task-store-service.ts' &&
+              methodName === 'create' && (propName === 'taskRepo' || propName === 'tasksRepo')) {
             violations.push({
               file: `src/${rel}`,
               rule: 'no-raw-task-create',
               message: 'runtime/ must admit tasks via TaskStoreService.dispatchTask instead of raw taskRepo.create()',
+            });
+          }
+          if (info.layer === 'runtime' && relPosix !== 'runtime/tasks/task-lifecycle-service.ts' &&
+              (methodName === 'runTransitionTx' ||
+                ((methodName === 'claim' || methodName === 'finish') && (propName === 'taskRepo' || propName === 'tasksRepo')))) {
+            violations.push({
+              file: `src/${rel}`,
+              rule: 'no-direct-task-transition',
+              message: `runtime/ must mutate task lifecycle via TaskLifecycleService instead of direct .${methodName}()`,
             });
           }
         }

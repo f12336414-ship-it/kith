@@ -24,9 +24,10 @@ export class SqliteTaskTimelineStore {
       if(all.length>LIMIT){truncated=true;if(evidence)evidenceTruncated=true;}
       return all.slice(0,LIMIT);
     };
-    const runs=rows('SELECT id,worker_id,task_id,scope_id,status,assigned_at,finished_at,assignment_json FROM worker_runs WHERE task_id=? AND scope_id=? ORDER BY assigned_at DESC,rowid DESC',[taskId,scope])
+    const runs=rows('SELECT id,worker_id,task_id,scope_id,status,assigned_at,finished_at,assignment_json FROM worker_runs WHERE task_id=? AND scope_id=? AND worker_id IS NOT NULL AND assignment_json IS NOT NULL ORDER BY assigned_at DESC,rowid DESC',[taskId,scope])
       .flatMap((r):TimelineRunInput[]=>{
-        try{const a=JSON.parse(rowText(r,'assignment_json')) as WorkerAssignment;
+        if(typeof r.worker_id!=='string'||!r.worker_id||typeof r.assignment_json!=='string'||!r.assignment_json)return [];
+        try{const a=JSON.parse(r.assignment_json) as WorkerAssignment;
           if(a.workerId!==r.worker_id||typeof a.workerName!=='string'||!a.workerName||!Number.isInteger(a.workerRevision))return [];
           return [{runId:rowText(r,'id'),taskId,scopeId:scope,status:rowText(r,'status') as TimelineRunInput['status'],assignedAt:rowText(r,'assigned_at'),finishedAt:text(r,'finished_at'),assignment:a}];
         }catch{return [];}

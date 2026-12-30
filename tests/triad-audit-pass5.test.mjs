@@ -15,6 +15,7 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { deliverTaskFallback, TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -60,8 +61,9 @@ function makeWsHarness(ws, opts = {}) {
   });
   rtRef = runtime;
   runtime.start();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, tasks, workstreams, runtime,
+    bus, store, lifecycle, mem, tasks, workstreams, runtime,
     close: () => { runtime.dispose(); activity.dispose(); store.close(); },
   };
 }
@@ -77,8 +79,8 @@ test('Issue 1 (P0): startup recovery defers cancel until reconcile_readonly succ
       h.workstreams.createWorkstream({ slug: 'auto-pub', title: 'Auto Pub', autonomy: 'full' });
       const { task } = h.runtime.triggerStep('auto-pub', { source: 'user', actor: 'user', summary: 'Publish post' });
       origId = task.id;
-      h.store.tasks.claim(task);
-      h.store.tasks.markSideEffect(task.id);
+      const tClaim = h.lifecycle.claim(task);
+      h.lifecycle.markSideEffect(task.id, tClaim.attempt.id);
     } finally { h.close(); }
 
     // Session 2: startup recovery enqueues reconcile_readonly WITHOUT cancelling original.
@@ -96,9 +98,9 @@ test('Issue 1 (P0): startup recovery defers cancel until reconcile_readonly succ
       assert.equal(JSON.parse(ro.payloadJson).supersedesTaskId, origId);
 
       // Permanent failure of reconcile_readonly opens circuit_open(effect_started), original stays needs_human_check.
-      h.store.tasks.claim(ro);
+      const roClaim = h.lifecycle.claim(ro);
       const failReceipt = { taskId: ro.id, scopeId: 'ws:auto-pub', status: 'failed', summary: '模拟模型不可用', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(failReceipt);
+      h.lifecycle.complete(ro.id, roClaim.attempt.id, failReceipt);
       h.runtime.onTaskCompleted(ro, failReceipt);
       assert.equal(h.store.schedule.getCircuit('auto-pub')?.reason, 'effect_started');
       assert.equal(h.store.tasks.getById(origId).status, 'needs_human_check');
@@ -117,10 +119,10 @@ test('Issue 1 (P0): startup recovery defers cancel until reconcile_readonly succ
       assert.equal(h.store.tasks.getById(origId).status, 'needs_human_check');
 
       // Without trusted verification evidence, done MUST NOT cancel original or clear circuit; after user confirmation it settles cleanly.
-      h.store.tasks.claim(manual.task);
+      const mClaim = h.lifecycle.claim(manual.task);
       const doneAt = new Date().toISOString();
       const doneReceipt = { taskId: manual.task.id, scopeId: 'ws:auto-pub', status: 'done', summary: 'reconciled ok', finishedAt: doneAt };
-      h.store.tasks.finish(doneReceipt);
+      h.lifecycle.complete(manual.task.id, mClaim.attempt.id, doneReceipt);
       h.runtime.onTaskCompleted(manual.task, doneReceipt);
       assert.equal(h.store.tasks.getById(origId).status, 'needs_human_check');
       assert.equal(h.store.schedule.getCircuit('auto-pub')?.reason, 'effect_started');
@@ -142,18 +144,18 @@ test('Issue 4 (P1): manual reconcile_readonly ECONNRESET retry actually dispatch
           kind: 'workstream-step', title: 'Orig effect task', project: 'retry-ws', scopeId: 'ws:retry-ws',
           sideEffect: true, payload: { project: 'retry-ws', autonomy: 'full', trigger: { source: 'user', summary: 'orig' } },
         });
-        h.store.tasks.claim(orig);
-        h.store.tasks.markSideEffect(orig.id);
-        h.store.tasks.updateStatus(orig.id, 'needs_human_check', undefined, 'receipt_unavailable');
+        const oClaim = h.lifecycle.claim(orig);
+        h.lifecycle.markSideEffect(orig.id, oClaim.attempt.id);
+        h.lifecycle.pauseForReview(orig.id, 'receipt_unavailable', { attemptId: oClaim.attempt.id, recovery: true });
 
         const manual = h.runtime.triggerStep('retry-ws', { source: 'user', actor: 'user', summary: '' });
         assert.equal(manual.accepted, true);
         assert.equal(JSON.parse(manual.task.payloadJson).recoveryMode, 'reconcile_readonly');
         assert.equal(JSON.parse(manual.task.payloadJson).supersedesTaskId, orig.id);
 
-        h.store.tasks.claim(manual.task);
+        const mClaim = h.lifecycle.claim(manual.task);
         const failReceipt = { taskId: manual.task.id, scopeId: 'ws:retry-ws', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-        h.store.tasks.finish(failReceipt);
+        h.lifecycle.complete(manual.task.id, mClaim.attempt.id, failReceipt);
         h.runtime.onTaskCompleted(manual.task, failReceipt);
 
         await delay(140);
@@ -245,16 +247,18 @@ test('Issue 6 (P1): warm session observes task cancellation notice and empty act
     coord.start();
 
     try {
+      const lifecycle = new TaskLifecycleService(store.tasks);
       const { task } = tasks.dispatchTask({
         kind: 'research', title: '待审批发布任务', scopeId: 'main', sideEffect: true, payload: {},
       }, undefined, { origin: 'user' });
-      store.tasks.updateStatus(task.id, 'waiting_approval');
+      const c = lifecycle.claim(task);
+      lifecycle.requestApproval(task.id, c.attempt.id);
 
       await lane.sendMessage('你好', { scopeId: 'main' });
       assert.ok(prompts[0].includes('waiting_approval'), 'Turn 1 must see waiting_approval');
 
-      // Cancel via repo + event (same contract as TaskLaneManager.cancelTask)
-      store.tasks.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: 'Cancelled.', finishedAt: new Date().toISOString() }));
+      // Cancel via lifecycle + event (same contract as TaskLaneManager.cancelTask)
+      lifecycle.cancel(task.id, { receipt: { taskId: task.id, status: 'cancelled', summary: 'Cancelled.', finishedAt: new Date().toISOString() } });
       bus.emit('task.cancelled', { taskId: task.id, scopeId: 'main' });
 
       await lane.sendMessage('现在还有待审批的任务吗', { scopeId: 'main' });
@@ -297,10 +301,12 @@ test('Issue 6 (P1) bare ChatLane: warm turn without coordinator explicitly notes
       maintenance: store.maintenance, eventBus: bus,
     });
     try {
+      const lifecycle = new TaskLifecycleService(store.tasks);
       const { task } = tasks.dispatchTask({ kind: 'research', title: '临时任务', scopeId: 'main', sideEffect: false, payload: {} });
-      store.tasks.updateStatus(task.id, 'waiting_approval');
+      const c = lifecycle.claim(task);
+      lifecycle.requestApproval(task.id, c.attempt.id);
       await lane.sendMessage('你好', { scopeId: 'main' });
-      store.tasks.updateStatus(task.id, 'cancelled');
+      lifecycle.cancel(task.id);
       await lane.sendMessage('继续', { scopeId: 'main' });
       assert.ok(prompts[1].includes('[Active tasks: none'), `Expected explicit empty active tasks note:\n${prompts[1]}`);
     } finally { await lane.dispose(); store.close(); }

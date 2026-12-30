@@ -12,6 +12,7 @@ import { EvolutionService } from '../dist/domain/evolution/evolution-service.js'
 import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { ChatSessionPool } from '../dist/runtime/sessions/chat-session-pool.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
@@ -31,8 +32,9 @@ function harness(t) {
     }
     fs.rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
-  return { ws, db, bus, store, tasks, open };
+  const lifecycle = new TaskLifecycleService(store.tasks);
+  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, undefined, { lifecycle });
+  return { ws, db, bus, store, lifecycle, tasks, open };
 }
 
 const create = (title, project = 'alpha') => ({ kind: 'research', title, project, payload: {} });
@@ -53,7 +55,7 @@ test('A second process cannot reconcile another instance even if it selects anot
 });
 
 test('Scoped idempotency and transactional outbox survive archive, crash, replay, and crash after append', (t) => {
-  const { store, tasks, bus, open } = harness(t);
+  const { store, lifecycle, tasks, bus, open } = harness(t);
   const a = tasks.dispatchTask({ ...create('A'), idempotencyKey: 'shared' }).task;
   const b = tasks.dispatchTask({ ...create('A', 'beta'), idempotencyKey: 'shared' }).task;
   assert.notEqual(a.id, b.id);
@@ -62,9 +64,9 @@ test('Scoped idempotency and transactional outbox survive archive, crash, replay
   assert.notEqual(tasks.dispatchTask(create('1')).task.id, tasks.dispatchTask(create('2')).task.id);
   assert.throws(() => tasks.dispatchTask({ ...create('x'), scopeId: 'ws:beta' }), /scope/);
   const raw = 'result '.repeat(400) + 'END_OF_ORIGINAL';
-  store.tasks.claim(a);
-  store.tasks.markSideEffect(a.id);
-  store.tasks.finish(result(a), raw);
+  const aClaim = lifecycle.claim(a);
+  lifecycle.markSideEffect(a.id, aClaim.attempt.id);
+  lifecycle.complete(a.id, aClaim.attempt.id, result(a), raw);
   assert.equal(store.tasks.getById(a.id).deliveryStatus, 'pending');
   assert.ok(store.tasks.listProgressTasks().some((x) => x.id === a.id));
   const later = new Date(Date.now() + 120 * 86400000);
@@ -122,14 +124,14 @@ test('Legacy monthly archives accept scoped writes and retain their preexisting 
 });
 
 test('A failed outbox insert rolls back the terminal status and successful side effects survive restart', (t) => {
-  const { store, db, tasks } = harness(t);
+  const { store, lifecycle, db, tasks } = harness(t);
   const task = tasks.dispatchTask(create('side effect')).task;
-  store.tasks.updateStatus(task.id, 'running');
-  store.tasks.markSideEffect(task.id);
+  const c = lifecycle.claim(task);
+  lifecycle.markSideEffect(task.id, c.attempt.id);
   const admin = new DatabaseSync(db);
   admin.exec("CREATE TRIGGER reject_outbox BEFORE INSERT ON pending_task_deliveries BEGIN SELECT RAISE(ABORT, 'full'); END;");
   admin.close();
-  assert.throws(() => store.tasks.finish(result(task)), /full/);
+  assert.throws(() => lifecycle.complete(task.id, c.attempt.id, result(task)), /full/);
   assert.equal(store.tasks.getById(task.id).status, 'running');
   assert.equal(store.tasks.listPendingDeliveries().length, 0);
   assert.deepEqual(tasks.reconcileOnStartup().needsCheckIds, [task.id]);

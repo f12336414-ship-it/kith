@@ -23,6 +23,7 @@ import { decideTaskPermission } from '../dist/runtime/permissions/permission-pol
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
@@ -360,7 +361,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
     bus.on('task.approval_needed', (e) => approvalEvents.push(e));
 
     const t = tasks.dispatchTask({ kind: 'ops', title: 'Gate test', payload: {} }).task;
-    storage.tasks.updateStatus(t.id, 'running');
+    new TaskLifecycleService(storage.tasks).claim(t);
     const dbProbeTrace = [];
     const dbDecision = await gate.requestPermission(
       t,

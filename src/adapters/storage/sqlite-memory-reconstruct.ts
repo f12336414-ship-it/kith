@@ -106,6 +106,15 @@ function reconstructMessage(
   };
 }
 
+function parseTaskStatusEventSuffix(taskId: string, sourceEventId: string): string | null {
+  const prefix = `task:${taskId}:`;
+  if (!sourceEventId.startsWith(prefix)) return null;
+  const rest = sourceEventId.slice(prefix.length);
+  if (rest.startsWith('status:')) return rest.slice('status:'.length) || null;
+  const match = /^v\d+:status:(.+)$/.exec(rest);
+  return match ? match[1] : null;
+}
+
 function reconstructTask(
   db: DatabaseSync,
   workspaceDir: string | undefined,
@@ -138,15 +147,16 @@ function reconstructTask(
       ...metadata, status: task.receipt.status ?? task.status,
       ...(task.receipt.artifactPath ? { artifactPath: task.receipt.artifactPath } : {}),
     };
-  } else if (sourceEventId.startsWith(`task:${task.id}:status:`) || prev.kind === 'task.status') {
-    const statusSuffix = sourceEventId.startsWith(`task:${task.id}:status:`)
-      ? sourceEventId.slice(`task:${task.id}:status:`.length)
-      : task.status;
-    const reason = typeof prevMeta?.humanCheckReason === 'string'
-      ? prevMeta.humanCheckReason
-      : (statusSuffix === task.status ? task.humanCheckReason : undefined);
-    body = `[${task.kind}] ${task.title} -> ${statusSuffix}${reason ? ` (${reason})` : ''}`;
-    metadata = { ...metadata, status: statusSuffix, ...(reason ? { humanCheckReason: reason } : {}) };
+  } else {
+    const parsedStatus = parseTaskStatusEventSuffix(task.id, sourceEventId);
+    if (parsedStatus || prev.kind === 'task.status') {
+      const statusSuffix = parsedStatus ?? (typeof prevMeta?.status === 'string' && prevMeta.status ? prevMeta.status : task.status);
+      const reason = typeof prevMeta?.humanCheckReason === 'string'
+        ? prevMeta.humanCheckReason
+        : (statusSuffix === task.status ? task.humanCheckReason : undefined);
+      body = `[${task.kind}] ${task.title} -> ${statusSuffix}${reason ? ` (${reason})` : ''}`;
+      metadata = { ...metadata, status: statusSuffix, ...(reason ? { humanCheckReason: reason } : {}) };
+    }
   }
   if (body === null) return null;
   const { contextLineage, lineageMeta } = resolveTaskOutboxLineage(task, eventKind);

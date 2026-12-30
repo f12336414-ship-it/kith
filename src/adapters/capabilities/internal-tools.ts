@@ -71,7 +71,7 @@ export function listTaskToolNames(specs: readonly InternalToolSpec[]): string[] 
 }
 
 interface TaskToolRuntime extends TaskUtilities {
-  run: (id: string, tool: InternalToolName, input: Record<string, unknown>, execute: (task: AbortSignal) => Promise<unknown>) => Promise<unknown>;
+  run: (id: string, tool: InternalToolName, input: Record<string, unknown>, execute: (task: AbortSignal) => Promise<unknown>, attemptId?: string) => Promise<unknown>;
 }
 
 export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?: TaskToolRuntime): InternalToolSpec[] {
@@ -98,7 +98,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
           const signal = ctx.signal ? AbortSignal.any([taskSignal, ctx.signal]) : taskSignal;
           signal.throwIfAborted();
           return handler(input, { ...ctx, signal, taskSignal });
-        });
+        }, ctx.attemptId);
       },
     };
   };

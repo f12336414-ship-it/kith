@@ -97,7 +97,7 @@ export function buildModelProviderTools(
         if (decision.outcome !== 'selected' || decision.optionId !== 'allow') {
           return { denied: true, tool: spec.name, reason: decision.outcome === 'cancelled' ? decision.reason : 'Denied' };
         }
-        return spec.execute(args as Record<string, unknown>, { lane, taskId: options.taskId, signal });
+        return spec.execute(args as Record<string, unknown>, { lane, taskId: options.taskId, attemptId: options.attemptId, signal });
       },
     });
   }

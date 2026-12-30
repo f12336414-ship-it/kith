@@ -222,3 +222,33 @@ test('AST boundaries flag raw taskRepo.create, direct IM Notifier in domain/busi
   assert.ok(rules.includes('no-hardcoded-ops-in-core'));
   assert.equal(bad.violations.some((v) => v.file === 'src/wiring/web.ts'), false);
 });
+
+test('AST boundaries block .updateStatus() everywhere in src/ and direct task transition calls outside TaskLifecycleService', () => {
+  const clean = withTempRepo({
+    'src/contracts/ports.ts': 'export interface TaskRepo { runTransitionTx(): void }\n',
+    'src/runtime/tasks/task-lifecycle-service.ts':
+      'export class TaskLifecycleService { constructor(private taskRepo: { runTransitionTx: () => void }) {} go() { return this.taskRepo.runTransitionTx(); } }\n',
+    'src/runtime/tasks/worker-assignment.ts':
+      'export function run(lifecycle: { claim: () => void }, actionRepo: { finish: () => void }) { lifecycle.claim(); actionRepo.finish(); }\n',
+  }, checkArchitecture);
+  assert.equal(clean.ok, true, JSON.stringify(clean.violations));
+
+  const bad = withTempRepo({
+    'src/runtime/bad-update.ts':
+      'export function f(taskRepo: { updateStatus: () => void }) { taskRepo.updateStatus(); }\n',
+    'src/adapters/storage/bad-update.ts':
+      'export function f(store: { updateStatus?: () => void }) { store.updateStatus?.(); }\n',
+    'src/runtime/bad-tx.ts':
+      'export function f(deps: { taskRepo: { runTransitionTx: () => void } }) { deps.taskRepo.runTransitionTx(); }\n',
+    'src/runtime/bad-claim.ts':
+      'export function f(taskRepo: { claim: () => void }) { taskRepo.claim(); }\n',
+    'src/runtime/bad-finish.ts':
+      'export function f(deps: { tasksRepo: { finish: () => void } }) { deps.tasksRepo.finish(); }\n',
+  }, checkArchitecture);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.violations.some((v) => v.file === 'src/runtime/bad-update.ts' && v.rule === 'no-task-update-status'));
+  assert.ok(bad.violations.some((v) => v.file === 'src/adapters/storage/bad-update.ts' && v.rule === 'no-task-update-status'));
+  assert.ok(bad.violations.some((v) => v.file === 'src/runtime/bad-tx.ts' && v.rule === 'no-direct-task-transition'));
+  assert.ok(bad.violations.some((v) => v.file === 'src/runtime/bad-claim.ts' && v.rule === 'no-direct-task-transition'));
+  assert.ok(bad.violations.some((v) => v.file === 'src/runtime/bad-finish.ts' && v.rule === 'no-direct-task-transition'));
+});

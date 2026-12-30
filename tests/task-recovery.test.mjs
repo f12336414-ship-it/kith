@@ -557,8 +557,14 @@ test('A human rejection leaves an incomplete operation failed', async t => {
 test('Retrying a transient commit failure only writes the receipt', async t => {
   const h = managerFor(t, async () => reply('ok'));
   let attempts = 0;
-  const finish = h.store.tasks.finish.bind(h.store.tasks);
-  h.store.tasks.finish = (...args) => { if (++attempts === 1) throw new Error('simulated single failure'); return finish(...args) ;};
+  const origRun = h.store.tasks.runTransitionTx.bind(h.store.tasks);
+  h.store.tasks.runTransitionTx = (taskId, decide) => origRun(taskId, (cur, activeAttempt, now) => {
+    const plan = decide(cur, activeAttempt, now);
+    if (plan && (plan.nextStatus === 'done' || plan.nextStatus === 'failed') && plan.receipt && ++attempts === 1) {
+      throw new Error('simulated single failure');
+    }
+    return plan;
+  });
   const task = h.dispatch('test finish');
   await until(() => attempts && !h.manager.running.size);
   h.manager.kick();
@@ -676,7 +682,15 @@ test('Chinese names and domains share browser capability routing with platform s
 test('A persistent finalization failure releases locks and flags the single execution for review', async t => {
   const h = managerFor(t, async () => reply('published once'));
   let writes = 0;
-  h.store.tasks.finish = () => { writes++; throw Error('local constraint failed'); };
+  const origRun = h.store.tasks.runTransitionTx.bind(h.store.tasks);
+  h.store.tasks.runTransitionTx = (taskId, decide) => origRun(taskId, (cur, activeAttempt, now) => {
+    const plan = decide(cur, activeAttempt, now);
+    if (plan && (plan.nextStatus === 'done' || plan.nextStatus === 'failed') && plan.receipt) {
+      writes++;
+      throw Error('local constraint failed');
+    }
+    return plan;
+  });
   const task = h.dispatch('persistent failure');
   await until(() => h.tasks.inspectTask(task.id).status === 'needs_human_check' && !h.manager.running.size);
   assert.equal(writes, 3);
@@ -687,12 +701,20 @@ test('A persistent finalization failure releases locks and flags the single exec
 
 test('An error after commit does not duplicate the receipt or repeat execution', async t => {
   const h = managerFor(t, async () => reply('ok'));
-  const finish = h.store.tasks.finish.bind(h.store.tasks);
+  const origRun = h.store.tasks.runTransitionTx.bind(h.store.tasks);
   let writes = 0;
-  h.store.tasks.finish = (...args) => {
-    writes++;
-    finish(...args);
-    throw Error('acknowledgement lost');
+  h.store.tasks.runTransitionTx = (taskId, decide) => {
+    let isComplete = false;
+    const result = origRun(taskId, (cur, activeAttempt, now) => {
+      const plan = decide(cur, activeAttempt, now);
+      if (plan && (plan.nextStatus === 'done' || plan.nextStatus === 'failed') && plan.receipt) isComplete = true;
+      return plan;
+    });
+    if (isComplete) {
+      writes++;
+      throw Error('acknowledgement lost');
+    }
+    return result;
   };
   const task = h.dispatch('lost ack');
   await until(() => writes && !h.manager.running.size);

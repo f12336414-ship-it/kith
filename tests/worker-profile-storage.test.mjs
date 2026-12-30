@@ -12,6 +12,7 @@ import {createWorkerRoutes} from '../dist/adapters/channels/web-routes-workers.j
 import {WebChannel} from '../dist/adapters/channels/web-channel.js';
 import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
 import {EventBus} from '../dist/kernel/event-bus.js';
+import {TaskLifecycleService} from '../dist/runtime/tasks/task-lifecycle-service.js';
 
 const pin={connectionId:'synthetic',name:'Synthetic model',version:1,source:'default',model:'mock'};
 const profile=(extra={})=>({name:'Research worker',role:'reader',enabled:true,maxConcurrency:2,mode:'general',...extra});
@@ -38,7 +39,7 @@ test('V30 migration creates one default worker without inventing historic assign
   let s=createSqliteStorage(file,dir);
   try {
     assert.equal(s.getSchemaVersion(),LATEST_SCHEMA_VERSION);
-    assert.ok(LATEST_SCHEMA_VERSION>=31);
+    assert.ok(LATEST_SCHEMA_VERSION>=33);
     const [w]=s.workers.list();assert.equal(w.id,'default');assert.equal(w.maxConcurrency,7);
     assert.equal(s.tasks.getById('old').workerAssignment,undefined);assert.deepEqual(s.workers.history('default'),[]);
     assert.equal(s.workers.update('default',w.revision,{enabled:false}).enabled,false);
@@ -48,32 +49,35 @@ test('V30 migration creates one default worker without inventing historic assign
 });
 
 test('atomic assignment claim checks worker revision, capacity, real slot lock, pin and preserved task lineage; history survives retries',t=>{
-  const {store:s}=fixture(t);let w=s.workers.create(profile({maxConcurrency:6,model:{connectionId:pin.connectionId,model:pin.model}}));
+  const {store:s}=fixture(t), lifecycle=new TaskLifecycleService(s.tasks);let w=s.workers.create(profile({maxConcurrency:6,model:{connectionId:pin.connectionId,model:pin.model}}));
   const a=task('one',{scopeId:'ws:some'}),b=task('two'),c=task('three');
   s.tasks.create(a);s.tasks.create(b);s.tasks.create(c);
-  assert.equal(s.tasks.claim(a),false,'no model path bypass');
-  assert.equal(s.tasks.claim(a,assignment(w,a,4)),false,'requires slot lock');
+  assert.equal(lifecycle.claim(a).claimed,false,'no model path bypass');
+  assert.equal(lifecycle.claim(a,{assignment:assignment(w,a,4)}).claimed,false,'requires slot lock');
   assert.ok(acquire(s,a,w,4));const bad={...assignment(w,a,4),workerRevision:999};
-  assert.equal(s.tasks.claim(a,bad),false,'stale revision');
-  assert.equal(s.tasks.claim(a,{...assignment(w,a,4),model:{...pin,model:'wrong'}}),false,'model mismatch');
-  assert.equal(s.tasks.claim(a,assignment(w,a,4)),true);
+  assert.equal(lifecycle.claim(a,{assignment:bad}).claimed,false,'stale revision');
+  assert.equal(lifecycle.claim(a,{assignment:{...assignment(w,a,4),model:{...pin,model:'wrong'}}}).claimed,false,'model mismatch');
+  const aClaim=lifecycle.claim(a,{assignment:assignment(w,a,4)});
+  assert.equal(aClaim.claimed,true);
   assert.equal(s.tasks.getById(a.id).workerAssignment.workerId,w.id);assert.equal(s.tasks.getById(a.id).scopeId,'ws:some');
-  assert.equal(s.tasks.claim(a,assignment(w,a,4)),false,'queued CAS');assert.equal(s.workers.history(w.id).length,1);
+  assert.equal(lifecycle.claim(a,{assignment:assignment(w,a,4)}).claimed,false,'queued CAS');assert.equal(s.workers.history(w.id).length,1);
   w=s.workers.update(w.id,w.revision,{maxConcurrency:1});assert.ok(w);
-  assert.ok(acquire(s,b,w,0));assert.equal(s.tasks.claim(b,assignment(w,b,0)),false,'shrunk cap includes occupied slot 4');
-  s.tasks.updateStatus(a.id,'waiting_approval');s.locks.releaseTaskLocks(a.id);
-  assert.equal(s.tasks.claim(b,assignment(w,b,0)),false,'waiting approval still consumes capacity');
-  s.tasks.updateStatus(a.id,'queued');assert.equal(s.workers.history(w.id)[0].status,'interrupted');
-  assert.equal(s.tasks.claim(b,assignment(w,b,0)),true);assert.equal(s.workers.openRuns(w.id).length,1);
+  assert.ok(acquire(s,b,w,0));assert.equal(lifecycle.claim(b,{assignment:assignment(w,b,0)}).claimed,false,'shrunk cap includes occupied slot 4');
+  lifecycle.requestApproval(a.id,aClaim.attempt.id);s.locks.releaseTaskLocks(a.id);
+  assert.equal(lifecycle.claim(b,{assignment:assignment(w,b,0)}).claimed,false,'waiting approval still consumes capacity');
+  lifecycle.resumeFromApproval(a.id,aClaim.attempt.id);
+  lifecycle.requeueAfterCrash(a.id);assert.equal(s.workers.history(w.id)[0].status,'interrupted');
+  const bClaim=lifecycle.claim(b,{assignment:assignment(w,b,0)});
+  assert.equal(bClaim.claimed,true);assert.equal(s.workers.openRuns(w.id).length,1);
   const receipt={taskId:b.id,scopeId:'main',status:'done',summary:'Synthetic',finishedAt:new Date().toISOString()};
-  s.tasks.finish(receipt);s.locks.releaseTaskLocks(b.id);
+  lifecycle.complete(b.id,bClaim.attempt.id,receipt);s.locks.releaseTaskLocks(b.id);
   assert.equal(s.workers.history(w.id)[0].status,'done');assert.ok(s.workers.history(w.id)[0].finishedAt);
-  assert.ok(acquire(s,a,w,0));assert.equal(s.tasks.claim(a,assignment(w,a,0)),true);
+  assert.ok(acquire(s,a,w,0));assert.equal(lifecycle.claim(a,{assignment:assignment(w,a,0)}).claimed,true);
   assert.equal(s.workers.history(w.id).filter(r=>r.taskId===a.id).length,2);
   w=s.workers.update(w.id,w.revision,{enabled:false});assert.ok(acquire(s,c,w,0)===false);
-  assert.equal(s.tasks.claim(c,assignment(w,c,0)),false);assert.equal(s.workers.openRuns(w.id)[0].taskId,a.id);
+  assert.equal(lifecycle.claim(c,{assignment:assignment(w,c,0)}).claimed,false);assert.equal(s.workers.openRuns(w.id)[0].taskId,a.id);
   assert.equal(s.workers.update(w.id,w.revision-1,{enabled:true}),null);
-  const malformed=task('malformed',{model:{connectionId:'synthetic'}});s.tasks.create(malformed);assert.equal(s.tasks.claim(malformed),false);
+  const malformed=task('malformed',{model:{connectionId:'synthetic'}});s.tasks.create(malformed);assert.equal(lifecycle.claim(malformed).claimed,false);
 });
 
 test('worker mode matches trusted frozen task metadata only; never supplies privilege',t=>{
@@ -109,7 +113,7 @@ test('real paired HTTP worker settings and history are owner-only and expose no 
   assert.equal((await call(url+'/runs','GET',undefined,bearer)).status,403);
   const overview=await (await call('/api/workers','GET',undefined,owner)).json();
   assert.doesNotMatch(JSON.stringify(overview),/secret-hidden/);assert.equal(overview.workers.find(p=>p.id===w.id).activeCount,0);
-  const worker=s.workers.get(w.id),a=task('live');s.tasks.create(a);assert.ok(acquire(s,a,worker,0));assert.equal(s.tasks.claim(a,assignment(worker,a,0)),true);
+  const worker=s.workers.get(w.id),a=task('live');s.tasks.create(a);assert.ok(acquire(s,a,worker,0));assert.equal(new TaskLifecycleService(s.tasks).claim(a,{assignment:assignment(worker,a,0)}).claimed,true);
   stopped=true;
   let result=await(await call('/api/workers','GET',undefined,owner)).json();
   const unmounted=result.workers.find(p=>p.id===w.id);

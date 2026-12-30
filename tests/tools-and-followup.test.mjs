@@ -15,6 +15,7 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
@@ -392,12 +393,18 @@ test('TaskCompletionCoordinator delivers needs_human_check and cancelled notices
     });
     coord.start();
 
+    const lifecycle = new TaskLifecycleService(storage.tasks);
+    const pauseTask = (task, reason) => {
+      const c = lifecycle.claim(task);
+      lifecycle.pauseForReview(task.id, reason, { attemptId: c.attempt.id, recovery: true });
+    };
+
     // 1. User-facing task dispatched from main into ws:douyin-ops entering needs_human_check delivers ONCE to main.
     const tUser = tasks.dispatchTask({
       kind: 'research', title: '抖音归因分析', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
       originScopeId: 'main', sideEffect: true, payload: { project: 'douyin-ops' },
     }).task;
-    storage.tasks.updateStatus(tUser.id, 'needs_human_check', undefined, 'crash_interrupted');
+    pauseTask(tUser, 'crash_interrupted');
     bus.emit('task.updated', { taskId: tUser.id, scopeId: tUser.scopeId, status: 'needs_human_check', summary: 'awaiting human check' });
     assert.equal(emittedDone.filter((e) => e.taskId === tUser.id).length, 1);
     assert.equal(emittedDone.find((e) => e.taskId === tUser.id)?.scopeId, 'main');
@@ -412,15 +419,15 @@ test('TaskCompletionCoordinator delivers needs_human_check and cancelled notices
     const tStranded = tasks.dispatchTask({
       kind: 'research', title: '重启遗留诊断', scopeId: 'main', sideEffect: true, payload: {},
     }).task;
-    storage.tasks.updateStatus(tStranded.id, 'needs_human_check', undefined, 'approval_interrupted');
+    pauseTask(tStranded, 'approval_interrupted');
     const tStep = tasks.dispatchTask({
       kind: 'workstream-step', title: '内部巡检步', project: 'douyin-ops', scopeId: 'ws:douyin-ops', payload: { project: 'douyin-ops' },
     }).task;
-    storage.tasks.updateStatus(tStep.id, 'needs_human_check', undefined, 'crash_interrupted');
+    pauseTask(tStep, 'crash_interrupted');
     const tDisc = tasks.dispatchTask({
       kind: 'discovery-collect', title: '内部发现采集', scopeId: 'ws:discovery', payload: {},
     }, undefined, { origin: 'discovery' }).task;
-    storage.tasks.updateStatus(tDisc.id, 'needs_human_check', undefined, 'crash_interrupted');
+    pauseTask(tDisc, 'crash_interrupted');
 
     const coord2 = new TaskCompletionCoordinator({
       eventBus: bus,
@@ -449,7 +456,7 @@ test('TaskCompletionCoordinator delivers needs_human_check and cancelled notices
       kind: 'research', title: '主动取消的分析', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
       originScopeId: 'main', sideEffect: false, payload: { project: 'douyin-ops' },
     }).task;
-    storage.tasks.updateStatus(tCancel.id, 'cancelled');
+    lifecycle.cancel(tCancel.id);
     bus.emit('task.cancelled', { taskId: tCancel.id });
     assert.ok(storage.messages.getById(`task-cancelled-${tCancel.id}`));
     assert.equal(storage.messages.getById(`task-cancelled-${tCancel.id}`).scopeId, 'main');
@@ -458,9 +465,11 @@ test('TaskCompletionCoordinator delivers needs_human_check and cancelled notices
       kind: 'research', title: '被新任务覆盖的旧任务', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
       originScopeId: 'main', sideEffect: false, payload: { project: 'douyin-ops' }, forceRerun: true,
     }).task;
-    storage.tasks.updateStatus(tCleanup.id, 'cancelled', JSON.stringify({
-      taskId: tCleanup.id, status: 'cancelled', summary: '启动核对发现后续任务已完成，自动清理过期中断任务。', finishedAt: new Date().toISOString(),
-    }));
+    lifecycle.cancel(tCleanup.id, {
+      receipt: {
+        taskId: tCleanup.id, status: 'cancelled', summary: '启动核对发现后续任务已完成，自动清理过期中断任务。', finishedAt: new Date().toISOString(),
+      },
+    });
     bus.emit('task.cancelled', { taskId: tCleanup.id });
     assert.equal(storage.messages.getById(`task-cancelled-${tCleanup.id}`), null);
 

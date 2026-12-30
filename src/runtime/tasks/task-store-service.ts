@@ -11,16 +11,20 @@ import { intersectCapabilityCeilings, isUserInitiatedOrigin, narrowerAutonomy, n
 import { CircuitBreaker } from '../../kernel/circuit-breaker.js';
 import { redactJson, redactSecrets } from '../../kernel/dlp.js';
 import { stableJson } from '../../kernel/stable-json.js';
+import { TaskLifecycleService } from './task-lifecycle-service.js';
 
 export interface TaskStoreAdmissionOptions {
   workstreams?: Pick<WorkstreamRepo, 'getBySlug'>;
   schedulerControl?: SchedulerControlRepo;
   locks?: { releaseAll(taskId: string): number; releaseOrphaned?(): number };
+  lifecycle?: TaskLifecycleService;
 }
 
 const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted', '_memoryLineage', '_worker', 'workerAssignment', 'workerId', 'workerProfile'] as const;
 
 export class TaskStoreService {
+  private readonly lifecycle: TaskLifecycleService;
+
   constructor(
     private readonly taskRepo: TaskRepo,
     private readonly eventBus: EventBusPort,
@@ -28,7 +32,10 @@ export class TaskStoreService {
     private readonly approvalRepo?: ApprovalRepo,
     private readonly pinModel?: (scope: string, payload: Record<string, unknown>, once?: ModelChoice, requirements?: WorkerRoutingRequirements) => ModelPin,
     private readonly admission?: TaskStoreAdmissionOptions,
-  ) {}
+    lifecycle?: TaskLifecycleService,
+  ) {
+    this.lifecycle = lifecycle ?? admission?.lifecycle ?? new TaskLifecycleService(taskRepo);
+  }
 
   reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
     const active = this.taskRepo.listActive();
@@ -38,51 +45,38 @@ export class TaskStoreService {
 
     for (const task of active) {
       if (task.kind === 'system-sandbox' && (task.status === 'queued' || task.status === 'waiting_approval')) {
-        this.taskRepo.updateStatus(task.id, 'cancelled');
+        this.lifecycle.cancel(task.id, { reason: 'Cancelled interrupted system sandbox task on startup.', ignoreTerminal: true });
         this.admission?.locks?.releaseAll(task.id);
         continue;
       }
       if (task.status === 'queued' && ctrl && (task.stopGeneration ?? 0) < ctrl.stopGeneration) {
-        this.taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({
-          taskId: task.id, scopeId: task.scopeId, status: 'cancelled',
-          summary: 'Cancelled queued task from superseded stop generation.', finishedAt: new Date().toISOString(),
-        }));
+        const receipt = { taskId: task.id, scopeId: task.scopeId, status: 'cancelled' as const, summary: 'Cancelled queued task from superseded stop generation.', finishedAt: new Date().toISOString() };
+        this.lifecycle.cancel(task.id, { reason: receipt.summary, receipt, fromStatuses: ['queued'], ignoreTerminal: true });
         this.admission?.locks?.releaseAll(task.id);
-        this.eventBus.emit('task.updated', {
-          taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled stale queued task after stop generation advance.',
-        });
+        this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled stale queued task after stop generation advance.' });
         continue;
       }
       if (task.status !== 'running' && task.status !== 'waiting_approval') continue;
-      if (task.sideEffect || task.status === 'waiting_approval') {
+      if (task.sideEffect || task.effectStarted || task.status === 'waiting_approval') {
         const wasApproval = task.status === 'waiting_approval';
         const reason: TaskHumanCheckReason = wasApproval ? 'approval_interrupted' : 'crash_interrupted';
-        this.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, reason);
+        this.lifecycle.pauseForReview(task.id, reason, { recovery: true });
         this.admission?.locks?.releaseAll(task.id);
         needsCheckIds.push(task.id);
         this.eventBus.emit('task.updated', {
-          taskId: task.id, scopeId: task.scopeId,
-          status: 'needs_human_check',
-          summary: wasApproval
-            ? 'Approval prompt interrupted by service restart; awaiting human check.'
-            : 'Interrupted during previous run with side effects; awaiting human check.',
+          taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
+          summary: wasApproval ? 'Approval prompt interrupted by service restart; awaiting human check.' : 'Interrupted during previous run with side effects; awaiting human check.',
         });
       } else {
-        this.taskRepo.updateStatus(task.id, 'queued');
+        this.lifecycle.requeueAfterCrash(task.id);
         this.admission?.locks?.releaseAll(task.id);
         recoveredIds.push(task.id);
-        this.eventBus.emit('task.updated', {
-          taskId: task.id, scopeId: task.scopeId,
-          status: 'queued',
-          summary: 'Re-queued idempotent task after restart.',
-        });
+        this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'queued', summary: 'Re-queued idempotent task after restart.' });
       }
     }
     this.admission?.locks?.releaseOrphaned?.();
     if (this.approvalRepo) {
-      for (const appr of this.approvalRepo.listPending()) {
-        this.approvalRepo.resolve(appr.id, 'denied', 'Cleared orphaned approval after service restart');
-      }
+      for (const appr of this.approvalRepo.listPending()) this.approvalRepo.resolve(appr.id, 'denied', 'Cleared orphaned approval after service restart');
     }
     return { recoveredIds, needsCheckIds };
   }
@@ -273,26 +267,14 @@ export class TaskStoreService {
     return parent?.capabilityCeiling ? intersectCapabilityCeilings(parent.capabilityCeiling, merged) : merged;
   }
 
-  inspectTask(taskId: string): TaskRecord | null {
-    return this.taskRepo.getById(taskId);
-  }
-
-  listTasks(limit = 50): TaskRecord[] {
-    return this.taskRepo.list(limit);
-  }
-
-  listActiveTasks(): TaskRecord[] {
-    return this.taskRepo.listActive();
-  }
+  inspectTask(taskId: string): TaskRecord | null { return this.taskRepo.getById(taskId); }
+  listTasks(limit = 50): TaskRecord[] { return this.taskRepo.list(limit); }
+  listActiveTasks(): TaskRecord[] { return this.taskRepo.listActive(); }
 
   private computeIdempotencyKey(input: DispatchTaskInput): string {
     const normalized = stableJson({
-      kind: input.kind.trim(),
-      title: input.title.trim(),
-      queue: input.queueProfile ?? 'workspace',
-      sideEffect: Boolean(input.sideEffect),
-      resourceKeys: input.resourceKeys ?? [],
-      payload: input.payload ?? {},
+      kind: input.kind.trim(), title: input.title.trim(), queue: input.queueProfile ?? 'workspace',
+      sideEffect: Boolean(input.sideEffect), resourceKeys: input.resourceKeys ?? [], payload: input.payload ?? {},
     });
     const digest = createHash('sha256').update(normalized).digest('hex').slice(0, 24);
     return `${input.kind.trim()}:${digest}`;

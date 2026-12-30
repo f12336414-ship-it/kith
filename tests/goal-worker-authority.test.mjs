@@ -10,6 +10,7 @@ import {KithMcpServer} from '../dist/adapters/capabilities/kith-mcp-server.js';
 import {createInternalToolSpecs} from '../dist/adapters/capabilities/internal-tools.js';
 import {createInternalToolHandlers} from '../dist/runtime/internal-tool-handlers.js';
 import {TaskApprovalGate} from '../dist/runtime/permissions/task-approval-gate.js';
+import {TaskLifecycleService} from '../dist/runtime/tasks/task-lifecycle-service.js';
 import {TaskStoreService} from '../dist/runtime/tasks/task-store-service.js';
 import {ResourceLockManager} from '../dist/runtime/tasks/resource-lock.js';
 import {MemoryConstraintGuard} from '../dist/runtime/memory/memory-constraint-guard.js';
@@ -30,11 +31,12 @@ function fixture(t,{binding=true}={}) {
   const gate=new TaskApprovalGate(store.tasks,store.approvals,new ResourceLockManager(store.locks),{notify:async()=>{}},bus,ws,undefined,{
     checkMemoryConstraint:i=>local.checkAction(i),...(binding?{isTaskPlanActive:()=>live}:{})});
   gate.bindActiveTaskLookup(id=>active.get(id));
+  const lifecycle=new TaskLifecycleService(store.tasks);
   function add(input,trusted) {
     const task=tasks.dispatchTask({title:input.title||'synthetic',scopeId:input.scopeId||'ws:alpha',kind:input.kind,payload:input.payload||{},sideEffect:true},undefined,trusted).task;
-    store.tasks.claim(task);
-    active.set(task.id,{task,resourceKeys:[],traceEvents:[],onLocksReleased(){},signal:new AbortController().signal});
-    return task;
+    const claimed=lifecycle.claim(task);
+    active.set(task.id,{task:claimed.task,attemptId:claimed.attempt.id,resourceKeys:[],traceEvents:[],onLocksReleased(){},signal:new AbortController().signal});
+    return claimed.task;
   }
   const handlers=createInternalToolHandlers({workspaceDir:ws,tasks,memory:{appendInbox:()=>writes.push('inbox'),upsertLesson:i=>({id:'lesson',...i})},
     workstreams:{updateWorkstream:(slug,patch)=>{writes.push(['progress',slug,patch]);return true;},createWorkstream:i=>{writes.push(['create',i]);return i;}},

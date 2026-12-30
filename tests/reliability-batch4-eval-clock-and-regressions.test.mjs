@@ -15,6 +15,7 @@ import { MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.
 import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { resolveMemoryServiceDist } from './helpers/memory-service-root.mjs';
 
@@ -104,16 +105,19 @@ test('Batch 4: parallel 2->1->0 waiting_approval cancellations update warm ChatL
     coord.start();
 
     try {
+      const lifecycle = new TaskLifecycleService(store.tasks);
       const t1 = tasks.dispatchTask({ kind: 'research', title: '并行审批任务甲', scopeId: 'main', sideEffect: true, payload: {} }, undefined, { origin: 'user' }).task;
       const t2 = tasks.dispatchTask({ kind: 'research', title: '并行审批任务乙', scopeId: 'main', sideEffect: true, payload: {} }, undefined, { origin: 'user' }).task;
-      store.tasks.updateStatus(t1.id, 'waiting_approval');
-      store.tasks.updateStatus(t2.id, 'waiting_approval');
+      const c1 = lifecycle.claim(t1);
+      lifecycle.requestApproval(t1.id, c1.attempt.id);
+      const c2 = lifecycle.claim(t2);
+      lifecycle.requestApproval(t2.id, c2.attempt.id);
 
       await lane.sendMessage('查看待审批任务', { scopeId: 'main' });
       assert.ok(prompts[0].includes('并行审批任务甲') && prompts[0].includes('并行审批任务乙'), 'Turn 1 sees both waiting tasks');
 
       // Cancel #1 -> #2 remains visible, #1 disappears + cancellation notice arrives.
-      store.tasks.updateStatus(t1.id, 'cancelled', JSON.stringify({ taskId: t1.id, status: 'cancelled', summary: 'Cancelled #1.', finishedAt: new Date().toISOString() }));
+      lifecycle.cancel(t1.id, { receipt: { taskId: t1.id, status: 'cancelled', summary: 'Cancelled #1.', finishedAt: new Date().toISOString() } });
       bus.emit('task.cancelled', { taskId: t1.id, scopeId: 'main' });
 
       await lane.sendMessage('现在还有几个', { scopeId: 'main' });
@@ -123,7 +127,7 @@ test('Batch 4: parallel 2->1->0 waiting_approval cancellations update warm ChatL
       assert.ok(prompts[1].includes('已取消'), 'Turn 2 includes cancellation notice');
 
       // Cancel #2 -> 0 remaining, explicit empty active tasks.
-      store.tasks.updateStatus(t2.id, 'cancelled', JSON.stringify({ taskId: t2.id, status: 'cancelled', summary: 'Cancelled #2.', finishedAt: new Date().toISOString() }));
+      lifecycle.cancel(t2.id, { receipt: { taskId: t2.id, status: 'cancelled', summary: 'Cancelled #2.', finishedAt: new Date().toISOString() } });
       bus.emit('task.cancelled', { taskId: t2.id, scopeId: 'main' });
 
       await lane.sendMessage('再确认一次', { scopeId: 'main' });

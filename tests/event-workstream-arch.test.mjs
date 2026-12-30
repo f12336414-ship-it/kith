@@ -22,6 +22,7 @@ import { buildBusinessHealth } from '../dist/runtime/workstreams/service-health.
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -235,9 +236,10 @@ test('3, 4, 5, 6, 7, 8: Multi-layer dedupe, monitoring decoupled from running/ap
       env.store.subscriptions.upsertSubscription({ source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', priority: 1 });
 
       // Put blog-ops in waiting_approval (busy) before monitoring ticks (Criterion 4)
+      const lifecycle = new TaskLifecycleService(env.store.tasks);
       const busyTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'Publish Ep05', project: 'blog-ops', payload: { project: 'blog-ops', autonomy: 'full' } }).task;
-      env.store.tasks.claim(busyTask);
-      env.store.tasks.updateStatus(busyTask.id, 'waiting_approval');
+      const busyClaim = lifecycle.claim(busyTask);
+      lifecycle.requestApproval(busyTask.id, busyClaim.attempt.id);
 
       // First email arrives with same businessKey while blog-ops is busy waiting_approval
       const router = env.runtime.getEventRouter();
@@ -297,9 +299,9 @@ test('3, 4, 5, 6, 7, 8: Multi-layer dedupe, monitoring decoupled from running/ap
         rawEventId: 'probe:orphan:1', targetSlug: 'blog-ops', title: 'Orphan', summary: 'Orphan',
       });
       const deadTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'Dead', project: 'blog-ops', payload: { project: 'blog-ops', autonomy: 'full' } }).task;
-      env.store.tasks.claim(deadTask);
+      lifecycle.claim(deadTask);
       env.store.events.markDispatched([orphanRes.routed[0].id], deadTask.id);
-      env.store.tasks.updateStatus(deadTask.id, 'cancelled');
+      lifecycle.cancel(deadTask.id);
       const recoveredCount = router.reconcileOnStartup((id) => env.store.tasks.listActive().some((t) => t.id === id), []);
       assert.equal(recoveredCount, 1);
       assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === orphanRes.routed[0].id).status, 'queued');
@@ -577,9 +579,10 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
       assert.equal(dispatched.task.scopeId, 'ws:blog-ops');
       assert.equal(JSON.parse(dispatched.task.payloadJson)._originScopeId, 'main');
 
-      env.store.tasks.claim(dispatched.task);
+      const lifecycle = new TaskLifecycleService(env.store.tasks);
+      const dispClaim = lifecycle.claim(dispatched.task);
       const receipt = { taskId: dispatched.task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '开关已关闭', finishedAt: new Date().toISOString() };
-      env.store.tasks.finish(receipt);
+      lifecycle.complete(dispatched.task.id, dispClaim.attempt.id, receipt);
       env.bus.emit('task.completed', { receipt });
       await until(() => followups.length === 1 && env.notices.length >= 1);
       assert.deepEqual(followups, ['main']);

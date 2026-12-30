@@ -85,11 +85,23 @@ function fixture(t) {
   const settings = new SettingsStore(dir);
   const records = new Map(), effects = [], notices = [];
   const active = {task:{id:'task-1', scopeId:'ws:alpha', kind:'research',payloadJson:'{"scopeId":"main","autonomy":"full"}'},
-    signal:new AbortController().signal, traceEvents:[], resourceKeys:[], onLocksReleased() {}};
-  let status='running';
+    attemptId:'run-1', signal:new AbortController().signal, traceEvents:[], resourceKeys:[], onLocksReleased() {}};
+  let status='running', stateVersion=1;
+  const mockTask = () => ({...active.task, status, stateVersion, activeAttemptId:'run-1', attemptSeq:1});
+  const mockAttempt = () => ({id:'run-1', taskId:active.task.id, scopeId:active.task.scopeId, title:active.task.title, attemptNo:1, mode:'normal', status, assignedAt:new Date().toISOString()});
   const restrictions=new Map();
   const gate = new TaskApprovalGate(
-    {getById:()=>({status}), updateStatus:(_,value)=>{status=value}, markSideEffect:id=>effects.push(id)},
+    {
+      getById: mockTask,
+      markSideEffect: id => { effects.push(id); return true; },
+      runTransitionTx: (_id, decide) => {
+        const plan = decide(mockTask(), mockAttempt(), new Date().toISOString());
+        if (!plan) return { task: mockTask(), attempt: mockAttempt(), changed: false };
+        status = plan.nextStatus;
+        stateVersion += 1;
+        return { task: mockTask(), attempt: mockAttempt(), changed: true };
+      },
+    },
     {create:row=>records.set(row.id,row), getById:id=>records.get(id),
       resolve(id,state){ const row=records.get(id); row.status=state; return row; }},
     {acquire:()=>({acquired:true}),releaseAll(){}}, {notify:async title=>notices.push(title)}, {emit(){}},

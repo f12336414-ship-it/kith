@@ -10,13 +10,15 @@ import type { WorkstreamService } from './workstream-service.js';
 import { EventRouter } from './event-router.js';
 import { MonitorCoordinator } from './monitor-coordinator.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
+import type { TaskLifecycleService } from '../tasks/task-lifecycle-service.js';
 
 export interface WorkstreamRuntimeDeps {
   workspaceDir: string;
   workstreams: WorkstreamService;
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
-  taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById']; listPendingDeliveries?: TaskRepo['listPendingDeliveries'] };
+  taskRepo?: Pick<TaskRepo, 'listActive'> & Partial<TaskRepo>;
+  taskLifecycle?: TaskLifecycleService;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'> & { finish?: ExternalActionRepo['finish']; getById?: ExternalActionRepo['getById'] };
   verifications?: TaskVerificationRepo;
   monitors: MonitorPlanRepo;

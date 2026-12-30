@@ -13,6 +13,7 @@ import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import {
   inferWorkstreamMcpTags,
@@ -99,7 +100,13 @@ function createRuntimeHarness(ws) {
     deliverFallback: () => {},
   });
   coordinator.start();
-  return { bus, store, mem, tasks, proactive, workstreams, runtime, coordinator, notices, sandboxCalls };
+  const lifecycle = new TaskLifecycleService(store.tasks);
+  const completeTask = (taskId, status = 'done', summary = status, rawOutput) => {
+    const t = store.tasks.getById(taskId);
+    const attemptId = t.status === 'queued' ? lifecycle.claim(t).attempt.id : t.activeAttemptId;
+    return lifecycle.complete(taskId, attemptId, { taskId, scopeId: t.scopeId, status, summary, finishedAt: new Date().toISOString() }, rawOutput);
+  };
+  return { bus, store, lifecycle, completeTask, mem, tasks, proactive, workstreams, runtime, coordinator, notices, sandboxCalls };
 }
 
 test('Legacy fences convert only to execution observations, never preserve worker schedules', () => {
@@ -134,7 +141,7 @@ const wrapNext = (body, nextObj) => body+'\n```kith-result\n'+JSON.stringify(obs
 
 test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit breaker, and wakes on wakeup/login/capability', async () => {
   await withTempWs(async (ws) => {
-    const { bus, store, tasks, proactive, workstreams, runtime, notices } = createRuntimeHarness(ws);
+    const { bus, store, completeTask, tasks, proactive, workstreams, runtime, notices } = createRuntimeHarness(ws);
     workstreams.createWorkstream({ title: 'CSDN 自动专栏', slug: 'csdn-auto', platforms: ['CSDN'], nextStep:'已登记片段', maxTurnsPerBurst: 2 });
 
     const first = workstreams.getWorkstream('csdn-auto');
@@ -143,7 +150,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
     const t1 = runtime.triggerStep('csdn-auto', { source: 'user', summary: 'Step 1' });
     assert.equal(t1.accepted, true);
-    store.tasks.updateStatus(t1.task.id, 'done');
+    completeTask(t1.task.id, 'done', 's1');
     bus.emit('task.completed', {
       receipt: { taskId: t1.task.id, status: 'done', summary: 's1', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s1', { action: 'continue', nextGoal: 'Step 2' }),
@@ -154,7 +161,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     const t2 = runsAfter1[0];
     assert.equal(JSON.parse(t2.payloadJson).burstTurn, 1);
 
-    store.tasks.updateStatus(t2.id, 'done');
+    completeTask(t2.id, 'done', 's2');
     bus.emit('task.completed', {
       receipt: { taskId: t2.id, status: 'done', summary: 's2', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s2', { action: 'continue', nextGoal: 'Step 3' }),
@@ -165,7 +172,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
     const t3 = runtime.triggerStep('csdn-auto', { source: 'user', actor: 'user', summary: 'Step 3' });
     assert.equal(t3.accepted, true);
-    store.tasks.updateStatus(t3.task.id, 'done');
+    completeTask(t3.task.id, 'done', 's3');
     const wakeAtIso = '2026-12-09T23:30:00.000Z';
     runtime.updateAndResume('csdn-auto',{wakeAt:'2027-01-15T00:00:00.000Z'});
     bus.emit('task.completed', {
@@ -180,7 +187,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 4);
 
     const t4 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
-    store.tasks.updateStatus(t4.id, 'done');
+    completeTask(t4.id, 'done', 's4');
     bus.emit('task.completed', {
       receipt: { taskId: t4.id, status: 'done', summary: 's4', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s4', { action: 'wait', waitFor: 'login:csdn', reason: '需要登录 CSDN' }),
@@ -190,7 +197,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 5);
 
     const t5 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
-    store.tasks.updateStatus(t5.id, 'done');
+    completeTask(t5.id, 'done', 's5');
     bus.emit('task.completed', {
       receipt: { taskId: t5.id, status: 'done', summary: 's5', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s5', { action: 'wait', waitFor: 'capability', reason: '等待新技能' }),
@@ -207,7 +214,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
 test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates webhook events, and runs 0-token monitors', async () => {
   await withTempWs(async (ws) => {
-    const { bus, store, workstreams, runtime, sandboxCalls } = createRuntimeHarness(ws);
+    const { bus, store, completeTask, workstreams, runtime, sandboxCalls } = createRuntimeHarness(ws);
     fs.mkdirSync(path.join(ws, 'tools', 'csdn-mon'), { recursive: true });
     const flagFile = path.join(ws, 'tools', 'csdn-mon', 'state.txt');
     fs.writeFileSync(flagFile, '0', 'utf8');
@@ -247,21 +254,21 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
     assert.equal(await runtime.tickMonitors(310_000), 0);
 
     const tFail1 = workstreams.getWorkstream('mon-work').recentRuns[0];
-    store.tasks.updateStatus(tFail1.id, 'failed');
+    completeTask(tFail1.id, 'failed', 'ACP connection closed');
     bus.emit('task.completed', { receipt: { taskId: tFail1.id, status: 'failed', summary: 'ACP connection closed', finishedAt: new Date().toISOString() } });
     await new Promise((r) => setTimeout(r, 45));
     assert.equal(workstreams.getWorkstream('mon-work').recentRuns.length, 2);
 
     const tFail2 = workstreams.getWorkstream('mon-work').recentRuns[0];
     assert.equal(JSON.parse(tFail2.payloadJson).retryCount, 1);
-    store.tasks.updateStatus(tFail2.id, 'failed');
+    completeTask(tFail2.id, 'failed', 'ACP connection closed');
     bus.emit('task.completed', { receipt: { taskId: tFail2.id, status: 'failed', summary: 'ACP connection closed', finishedAt: new Date().toISOString() } });
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(workstreams.getWorkstream('mon-work').recentRuns.length, 3);
 
     const tFail3 = workstreams.getWorkstream('mon-work').recentRuns[0];
     assert.equal(JSON.parse(tFail3.payloadJson).retryCount, 2);
-    store.tasks.updateStatus(tFail3.id, 'failed');
+    completeTask(tFail3.id, 'failed', 'ACP connection closed');
     bus.emit('task.completed', { receipt: { taskId: tFail3.id, status: 'failed', summary: 'ACP connection closed', finishedAt: new Date().toISOString() } });
     assert.equal(workstreams.getWorkstream('mon-work').phase, 'circuit_open');
 
@@ -284,25 +291,29 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
 
 test('Only scheduler steps affect work state. Busy webhooks, wakeups and monitoring wait for approvals and human checks', async () => {
   await withTempWs(async (ws) => {
-    const { runtime, bus, tasks, store, workstreams, proactive, mem } = createRuntimeHarness(ws);
+    const { runtime, bus, tasks, store, lifecycle, completeTask, workstreams, proactive, mem } = createRuntimeHarness(ws);
     try {
       mem.writeProject('review', '---\nstatus: active\nautonomy: draft\nmonitor: tools/check.py\n---\n# Example');
       workstreams.syncAllFromMemory();
       const ordinary = tasks.dispatchTask({ project: 'review', kind: 'research', title: 'Collect', payload: {} }).task;
+      const ordClaim = lifecycle.claim(ordinary);
       for (const status of ['waiting_approval', 'needs_human_check']) {
-        store.tasks.updateStatus(ordinary.id, status);
+        if (status === 'waiting_approval') lifecycle.requestApproval(ordinary.id, ordClaim.attempt.id);
+        else lifecycle.pauseForReview(ordinary.id, 'approval_interrupted', { attemptId: ordClaim.attempt.id, recovery: true });
         assert.equal(workstreams.listMonitorTargets()[0].isRunning, true);
         const queued = runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' });
         if (status === 'waiting_approval') { assert.equal(queued.reason, 'already_running'); assert.equal(queued.accepted, true); assert.equal(queued.queued, true); }
         else assert.equal(queued.deduplicated, true);
         assert.equal(runtime.onWakeup({ topicKey: 'ws:review', note: 'resume', wakeAtIso: new Date().toISOString() }), 'defer');
       }
-      store.tasks.updateStatus(ordinary.id, 'done');
+      lifecycle.settleHumanCheck(ordinary.id, 'settled for done check');
+      const ordinaryDone = tasks.dispatchTask({ project: 'review', kind: 'research', title: 'Collect done', payload: {} }).task;
+      completeTask(ordinaryDone.id, 'done', 'ok');
       const step = (task, action) => bus.emit('task.completed', {
         receipt: { taskId: task.id, scopeId: 'ws:review', summary: 'ok', status: 'done', finishedAt: new Date().toISOString() },
         rawOutput: wrapNext('',action),
       });
-      step(ordinary, { action: 'done', summary: 'not authorized' });
+      step(ordinaryDone, { action: 'done', summary: 'not authorized' });
       await Promise.resolve();
       assert.equal(workstreams.getWorkstream('review').status, 'active');
       runtime.flushEvents('review');
@@ -313,7 +324,7 @@ test('Only scheduler steps affect work state. Busy webhooks, wakeups and monitor
       assert.ok(runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' }).deduplicated);
       const notifications = [];
       bus.on('proactive.notify', notice => notifications.push(notice));
-      store.tasks.updateStatus(event.task.id, 'done');
+      completeTask(event.task.id, 'done', 'ok');
       step(event.task, { action: 'ask_user', reason: 'approve?' });
       const [notice] = notifications;
       assert.ok(notice?.id);
@@ -349,17 +360,17 @@ test('Duplicate slugs are rejected and long or non-ASCII identifiers always reso
 
 test('Webhook recovery remains tied to the tripped step across unrelated tasks and restart', async () => {
   await withTempWs(async ws => {
-    const { runtime, workstreams, tasks, store, bus } = createRuntimeHarness(ws);
+    const { runtime, workstreams, tasks, store, lifecycle, completeTask, bus } = createRuntimeHarness(ws);
     try {
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha' });
       const run = runtime.triggerStep('alpha', { source: 'user', summary: 'publish' }).task;
-      store.tasks.claim(run);
-      store.tasks.markSideEffect(run.id);
+      const runClaim = lifecycle.claim(run);
+      lifecycle.markSideEffect(run.id, runClaim.attempt.id);
       const receipt = { taskId: run.id, status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-      store.tasks.finish(receipt);
+      lifecycle.complete(run.id, runClaim.attempt.id, receipt);
       bus.emit('task.completed', { receipt });
       const other = tasks.dispatchTask({ project: 'alpha', kind: 'research', title: 'Read only' }).task;
-      store.tasks.updateStatus(other.id, 'done');
+      completeTask(other.id, 'done', 'ok');
       runtime.dispose();
       runtime.start();
       assert.equal(runtime.ingestEvent('alpha', { eventId: 'a', summary: 'resume' }).reason, 'waiting_user');
@@ -370,27 +381,27 @@ test('Webhook recovery remains tied to the tripped step across unrelated tasks a
 
 test('A busy workstream keeps its continuation after delivery acknowledgement, replay and restart', async () => {
   await withTempWs(async ws => {
-    const { runtime, coordinator, workstreams, tasks, store, bus } = createRuntimeHarness(ws);
+    const { runtime, coordinator, workstreams, tasks, store, lifecycle, completeTask, bus } = createRuntimeHarness(ws);
     try {
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', nextStep:'COORDINATOR_FRAGMENT' });
       const first = runtime.triggerStep('alpha', { source: 'user', summary: 'start' }).task;
       const other = tasks.dispatchTask({ project: 'alpha', kind: 'research', title: 'Read only' }).task;
       const rawOutput = wrapNext('ok', { action: 'continue', nextGoal: 'NEXT_GOAL' });
       const receipt = { taskId: first.id, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
-      store.tasks.claim(first);
-      store.tasks.finish(receipt, rawOutput);
+      const firstClaim = lifecycle.claim(first);
+      lifecycle.complete(first.id, firstClaim.attempt.id, receipt, rawOutput);
       bus.emit('task.completed', { receipt, rawOutput });
       assert.equal(store.tasks.listPendingDeliveries().length, 0);
       assert.deepEqual(tasks.listActiveTasks().map(t => t.id), [other.id]);
       runtime.dispose();
-      store.tasks.updateStatus(other.id, 'done');
+      completeTask(other.id, 'done', 'ok');
       runtime.start();
       await delay(20);
       assert.equal(tasks.listActiveTasks().length, 1);
       const next = tasks.listActiveTasks()[0];
       assert.equal(JSON.parse(next.payloadJson).objective, 'COORDINATOR_FRAGMENT');
       assert.doesNotMatch(next.payloadJson,/NEXT_GOAL/);
-      store.tasks.updateStatus(next.id, 'failed');
+      completeTask(next.id, 'failed', 'failed');
       runtime.onTaskCompleted(first, receipt, rawOutput);
       assert.equal(tasks.listActiveTasks().length, 0);
     } finally { coordinator.dispose(); runtime.dispose(); store.close(); }
@@ -399,7 +410,7 @@ test('A busy workstream keeps its continuation after delivery acknowledgement, r
 
 test('Directory signals reach every matching workstream once across busy, approval and restart', async () => {
   await withTempWs(async ws => {
-    const { runtime, workstreams, store, tasks, proactive, bus } = createRuntimeHarness(ws);
+    const { runtime, workstreams, store, lifecycle, completeTask, tasks, proactive, bus } = createRuntimeHarness(ws);
     const inbox = path.join(ws, 'inbox');
     fs.mkdirSync(inbox);
     fs.writeFileSync(path.join(inbox, 'newsletter.txt'), 'new');
@@ -412,7 +423,8 @@ test('Directory signals reach every matching workstream once across busy, approv
       workstreams.createWorkstream({ slug: 'newsletter', title: 'Newsletter', platforms: ['newsletter'] });
       workstreams.updateWorkstream('newsletter', { waitFor: 'signal' });
       const busy = tasks.dispatchTask({ kind: 'research', title: 'busy', project: 'alpha' }).task;
-      store.tasks.updateStatus(busy.id, 'waiting_approval');
+      const busyClaim = lifecycle.claim(busy);
+      lifecycle.requestApproval(busy.id, busyClaim.attempt.id);
       await watch().pollOnce();
       assert.deepEqual(tasks.listTasks().filter(t => t.kind === 'workstream-step').map(t => t.scopeId), ['ws:newsletter']);
       runtime.dispose();
@@ -420,13 +432,13 @@ test('Directory signals reach every matching workstream once across busy, approv
       await delay(10);
       assert.equal(tasks.listTasks().length, 2);
       const receipt = { status: 'done', taskId: busy.id, summary: 'done', finishedAt: new Date().toISOString() };
-      store.tasks.updateStatus(busy.id, 'running');
-      store.tasks.finish(receipt);
+      lifecycle.resumeFromApproval(busy.id, busyClaim.attempt.id);
+      lifecycle.complete(busy.id, busyClaim.attempt.id, receipt);
       bus.emit('task.completed', { receipt });
       await delay(10);
       const steps = tasks.listTasks().filter(t => t.kind === 'workstream-step');
       assert.deepEqual(steps.map(t => t.scopeId).sort(), ['ws:alpha', 'ws:newsletter']);
-      for (const t of steps) store.tasks.updateStatus(t.id, 'done');
+      for (const t of steps) completeTask(t.id, 'done', 'done');
       await watch().pollOnce();
       assert.equal(tasks.listTasks().length, 3);
     } finally { runtime.dispose(); store.close(); }
@@ -466,9 +478,9 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
       const active = assert.rejects(chat.sendMessage('hello', { scopeId: 'ws:alpha' }), /cancel/i);
       await started.promise;
       const step = runtime.triggerStep('beta', { source: 'user', summary: 'start' }).task;
-      store.tasks.claim(step);
+      const stepClaim = new TaskLifecycleService(store.tasks).claim(step);
       const receipt = { taskId: step.id, status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-      store.tasks.finish(receipt);
+      new TaskLifecycleService(store.tasks).complete(step.id, stepClaim.attempt.id, receipt);
       bus.emit('task.completed', { receipt });
       await chat.stopActive('ws:alpha');
       await active;
@@ -546,14 +558,14 @@ test('Work steps respect pause, closure and the narrower of queued and current p
 
 test('A completion received during pause preserves the exact next step and original authority on resume', async () => {
   for (const mode of ['draft', 'manual']) await withTempWs(async ws => {
-    const { runtime, workstreams, store, tasks, bus } = createRuntimeHarness(ws);
+    const { runtime, workstreams, store, lifecycle, tasks, bus } = createRuntimeHarness(ws);
     try {
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: mode, nextStep:'COORDINATOR_STEP' });
       const task = runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'start' }).task;
-      store.tasks.claim(task);
+      const taskClaim = lifecycle.claim(task);
       runtime.updateAndResume('alpha', { status: 'paused' });
       const receipt = { taskId: task.id, status: 'done', summary: 'ready', finishedAt: new Date().toISOString() };
-      store.tasks.finish(receipt);
+      lifecycle.complete(task.id, taskClaim.attempt.id, receipt);
       bus.emit('task.completed', { receipt, rawOutput: wrapNext('ok', { action: 'continue', nextGoal: 'EXACT_NEXT' }) });
       assert.equal(tasks.listActiveTasks().length, 0);
       runtime.updateAndResume('alpha', { status: 'active', autonomy: 'full' });
@@ -588,10 +600,10 @@ test('Reopening SQLite restores a scheduled retry once and keeps a different wor
       for (const slug of ['protected', 'recoverable']) {
         first.workstreams.createWorkstream({ slug, title: slug });
         const { task } = first.runtime.triggerStep(slug, { source: 'user', summary: 'start' });
-        first.store.tasks.claim(task);
-        if (slug === 'protected') first.store.tasks.markSideEffect(task.id);
+        const tClaim = first.lifecycle.claim(task);
+        if (slug === 'protected') first.lifecycle.markSideEffect(task.id, tClaim.attempt.id);
         const receipt = { taskId: task.id, status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
-        first.store.tasks.finish(receipt);
+        first.lifecycle.complete(task.id, tClaim.attempt.id, receipt);
         first.bus.emit('task.completed', { receipt });
         assert.equal(first.store.tasks.getById(task.id).deliveryStatus, "delivered");
       }
@@ -608,7 +620,7 @@ test('Reopening SQLite restores a scheduled retry once and keeps a different wor
       assert.equal(JSON.parse(active[0].payloadJson).retryCount, 1);
       assert.deepEqual(second.store.schedule.pendingActions().map(a => a.slug), ['protected']);
       assert.equal(second.store.events.listBySlug('protected')[0].status, 'queued');
-      second.store.tasks.updateStatus(active[0].id, 'done');
+      second.completeTask(active[0].id, 'done', 'ok');
     } finally { close(second); }
     now += 60_000;
     const third = createRuntimeHarness(ws);
@@ -687,11 +699,11 @@ test('Partial platform issues survive historical reads and keep a premature done
     try {
       h.workstreams.createWorkstream({slug:'blog', title:'Blog', platforms:['博客园','稀土掘金'], autonomy:'full'});
       const {task} = h.runtime.triggerStep('blog', {source:'user', summary:'check platforms'});
-      h.store.tasks.claim(task);
+      const tClaim = h.lifecycle.claim(task);
       const receipt = {taskId:task.id, status:'done', finishedAt:new Date().toISOString(), summary:'稀土掘金受阻，博客园已确认',
         platformIssues:[{platform:'稀土掘金', status:'blocked', detail:'昵称核对需登录'}]};
       const rawOutput = '\x60\x60\x60kith-result\n{"status":"completed","summary":"all done"}\n\x60\x60\x60';
-      h.store.tasks.finish(receipt,rawOutput);
+      h.lifecycle.complete(task.id, tClaim.attempt.id, receipt, rawOutput);
       h.bus.emit('task.completed',{receipt,rawOutput});
       const detail = h.workstreams.getWorkstreamDetail('blog');
       assert.equal(detail.workstream.status,'active');
@@ -733,8 +745,8 @@ scenario('Only coordinator progress writes can update body; control fields and o
   workstreams.createWorkstream({ slug: 'beta', title: 'Beta', autonomy: 'manual' });
   workstreams.updateWorkstream('beta', { status: 'paused' });
   const { task } = runtime.triggerStep('alpha', { source: 'user', summary: 'save progress' });
-  store.tasks.claim(task);
-  gate.bindActiveTaskLookup(id => id === task.id ? { task, signal: new AbortController().signal, traceEvents: [], allowedWriteRoots: [ws] } : undefined);
+  const tClaim = h.lifecycle.claim(task);
+  gate.bindActiveTaskLookup(id => id === task.id ? { task: tClaim.task, attemptId: tClaim.attempt.id, signal: new AbortController().signal, traceEvents: [], allowedWriteRoots: [ws] } : undefined);
   const input = { target: 'project', projectName: 'alpha', content: '# 进度' };
   await assert.rejects(save.execute(input, {lane:'task',taskId:task.id}),/协调层/);
   const ctx = { lane: 'chat' };
@@ -765,10 +777,10 @@ scenario('Edit checks a single workstream revision and never resumes on stale bo
 function finishStep(h, label, action) {
   const { task, accepted } = h.runtime.triggerStep('ops', { source: 'user', summary: label });
   assert.ok(accepted);
-  h.store.tasks.claim(task);
+  const c = h.lifecycle.claim(task);
   const receipt = { taskId: task.id, status: 'done', scopeId: task.scopeId, summary: label, finishedAt: new Date().toISOString() };
   const rawOutput = wrapNext(label, action);
-  h.store.tasks.finish(receipt, rawOutput);
+  h.lifecycle.complete(task.id, c.attempt.id, receipt, rawOutput);
   h.bus.emit('task.completed', { receipt, rawOutput });
 }
 
@@ -961,12 +973,12 @@ scenario('Scoped MCP wakeup updates the one editable timer and invalidates outda
 });
 
 scenario('A missing timer cannot silently strand an automatic worker or replay a frontmatter date', async h => {
-  const { mem, runtime, store, workstreams, bus } = h;
+  const { mem, runtime, store, completeTask, workstreams, bus } = h;
   mem.writeProject('legacy', '---\nstatus: active\nautonomy: full\nwakeAt: 2026-01-01T01:00:00+08:00\n---\n# Legacy');
   assert.match(workstreams.getWorkstream('legacy').waitReason, /未登记/);
   assert.equal(store.proactive.listDueWakeups(new Date().toISOString()).length, 0);
   const { task } = runtime.triggerStep('legacy', { source: 'user', actor: 'user', summary: 'review' });
-  store.tasks.updateStatus(task.id, 'done');
+  completeTask(task.id, 'done', 'pause');
   bus.emit('task.completed', {
     receipt: { taskId: task.id, status: 'done', summary: 'pause', finishedAt: new Date().toISOString() },
     rawOutput: wrapNext('pause', { action: 'wait', waitFor: 'time', reason: 'missing', wakeAtIso: 'unparsable' }),

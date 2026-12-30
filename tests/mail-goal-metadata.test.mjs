@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createSqliteStorage} from '../dist/adapters/storage/sqlite-database.js';
 import {fixture} from './mail-mandate-management-fixture.mjs';
+import {TaskLifecycleService} from '../dist/runtime/tasks/task-lifecycle-service.js';
 import {TaskStoreService} from '../dist/runtime/tasks/task-store-service.js';
 import {EventBus} from '../dist/kernel/event-bus.js';
 
@@ -28,7 +29,7 @@ test('owner goal card is immutable descriptive metadata, never an authority over
   const tasks=new TaskStoreService(h.store.tasks,new EventBus());
   const task=tasks.dispatchTask({kind:'agent-job',title:'synthetic goal check',scopeId:'main',sideEffect:true,
     payload:{mailRequest:{mandateId:m.id,recipients:['first@example.test']}}}).task;
-  h.store.tasks.claim(task);
+  new TaskLifecycleService(h.store.tasks).claim(task);
   const intent={operation:'mail.send',accountId:h.bound.id,sender:h.bound.email,destinations:['first@example.test'],digest:'synthetic'};
   const decision=h.store.mailMandates.inspect(task.id,intent);
   assert.equal(decision.mode,'ASK_UNCOVERED');

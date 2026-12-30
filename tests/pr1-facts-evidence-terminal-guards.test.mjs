@@ -28,7 +28,9 @@ import { ExternalActionGuard, isTrustedActionEvidence } from '../dist/runtime/ta
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { TaskTransitionError } from '../dist/contracts/task-lifecycle.js';
 import { planEventSettlement } from '../dist/runtime/workstreams/event-settlement.js';
 import { scheduledExecutionOp } from '../dist/runtime/workstreams/scheduled-evidence.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
@@ -71,10 +73,12 @@ function createRealHarness(ws, opts = {}) {
   const mem = new MemoryService(ws, store.memory, bus, false);
   mem.init();
   const locks = new ResourceLockManager(store.locks);
+  const lifecycle = new TaskLifecycleService(store.tasks);
   const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, undefined, {
     workstreams: store.workstreams,
     schedulerControl: store.schedulerControl,
     locks,
+    lifecycle,
   });
   let rtRef = null;
   const proactive = new ProactiveEngine(
@@ -197,7 +201,7 @@ function createRealHarness(ws, opts = {}) {
   coord?.start();
 
   return {
-    bus, dbPath, store, mem, tasks, proactive, workstreams, runtime, taskLane, coord, actionGuard, calls, deliveredReceipts,
+    bus, dbPath, store, lifecycle, mem, tasks, proactive, workstreams, runtime, taskLane, coord, actionGuard, calls, deliveredReceipts,
     async close() {
       coord?.dispose();
       actionGuard.dispose();
@@ -450,8 +454,9 @@ test('P1-2: same public-URL record is rejected across all 3 verification gates f
           queueProfile: 'workspace', sideEffect: true,
           payload: { project: 'gate-sync', autonomy: 'full' },
         }).task;
-        assert.equal(h.store.tasks.claim(task), true);
-        h.store.tasks.markSideEffect(task.id);
+        const tClaim = h.lifecycle.claim(task);
+        assert.equal(tClaim.claimed, true);
+        h.lifecycle.markSideEffect(task.id, tClaim.attempt.id);
 
         const resv = h.actionGuard.reserve({
           platform: 'csdn', account: 'me', actionType: 'reply',
@@ -514,7 +519,7 @@ test('P1-2: same public-URL record is rejected across all 3 verification gates f
         assert.equal(rootVer.pendingActionIds.includes(action.id), !expectedTrusted);
 
         // Cleanup task so next iteration has clean state
-        h.store.tasks.updateStatus(task.id, 'cancelled');
+        h.lifecycle.cancel(task.id);
       }
 
       // Bonus check: supersedeStaleCountEvents() also refuses untrusted confirmed replies with public URL.
@@ -576,7 +581,7 @@ test('P1-2: untrusted failed_safe blocks reserve on content_hash, target_key, an
     const dbPath = path.join(ws, 'kith.db');
     let store = createSqliteStorage(dbPath, ws);
     assert.equal(store.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-    assert.ok(LATEST_SCHEMA_VERSION >= 32);
+    assert.ok(LATEST_SCHEMA_VERSION >= 33);
     let bus = new EventBus();
     let guard = new ExternalActionGuard({ repo: store.actions, eventBus: bus });
 
@@ -784,6 +789,7 @@ test('P1-2: untrusted confirmed/failed_safe can be upgraded or corrected by trus
       assert.equal(isTrustedVerificationEvidence(laundered), false);
 
       // Cold archive protection: tasks with untrusted confirmed or untrusted failed_safe actions must NOT be archived.
+      const lifecycle = new TaskLifecycleService(store.tasks);
       const oldIso = '2025-01-01T00:00:00.000Z';
       for (const [idx, st] of ['confirmed', 'failed_safe'].entries()) {
         const tid = `t_arch_${st}`;
@@ -792,10 +798,11 @@ test('P1-2: untrusted confirmed/failed_safe can be upgraded or corrected by trus
           scopeId: 'ws:arch', status: 'queued', idempotencyKey: `k_arch_${idx}`, sideEffect: true,
           payloadJson: JSON.stringify({ project: 'arch' }), createdAt: oldIso, updatedAt: oldIso,
         });
-        assert.equal(store.tasks.claim(store.tasks.getById(tid)), true);
+        const archClaim = lifecycle.claim(store.tasks.getById(tid));
+        assert.equal(archClaim.claimed, true);
         const r = guard.reserve({ platform: 'x', account: 'me', actionType: 'publish', content: `old ${st}`, taskId: tid, scopeId: 'ws:arch' });
         guard.finish({ actionId: r.actionId, status: st, externalUrl: 'https://x.com/me/status/1', note: 'model claim' }, { taskId: tid, scopeId: 'ws:arch' }, 'reserved', 'model_reported');
-        store.tasks.finish({ taskId: tid, scopeId: 'ws:arch', status: 'done', summary: 'done', finishedAt: oldIso });
+        lifecycle.complete(tid, archClaim.attempt.id, { taskId: tid, scopeId: 'ws:arch', status: 'done', summary: 'done', finishedAt: oldIso });
         store.tasks.ackDelivery(tid);
       }
       store.outbox.markAcked(store.outbox.claimPending(100).map((i) => i.id));
@@ -932,84 +939,103 @@ test('P1-2: untrusted confirmed/failed_safe can be upgraded or corrected by trus
   });
 });
 
-test('P1-4: store.tasks.finish() rejects all 6 non-running states and store.tasks.updateStatus() refuses overwriting terminal states', async () => {
+test('P1-4: TaskLifecycleService enforces non-running and terminal guards while legacy store bypass methods are physically removed', async () => {
   await withTempDir(async (ws) => {
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const tasks = new TaskStoreService(store.tasks, bus);
+    const lifecycle = new TaskLifecycleService(store.tasks);
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, undefined, undefined, { lifecycle });
     const now = new Date().toISOString();
+
+    assert.equal(store.tasks.updateStatus, undefined);
+    assert.equal(store.tasks.claim, undefined);
+    assert.equal(store.tasks.finish, undefined);
 
     const makeTaskInState = (state, idx) => {
       const t = tasks.dispatchTask({ kind: 'ops', title: `Task ${state} ${idx}`, payload: {} }).task;
-      if (state === 'queued') return store.tasks.getById(t.id);
+      if (state === 'queued') return { task: store.tasks.getById(t.id), attemptId: 'run_unclaimed' };
+      const c = lifecycle.claim(t);
+      assert.equal(c.claimed, true);
+      const attemptId = c.attempt.id;
       if (state === 'waiting_approval') {
-        assert.equal(store.tasks.claim(t), true);
-        store.tasks.updateStatus(t.id, 'waiting_approval');
-        return store.tasks.getById(t.id);
+        lifecycle.requestApproval(t.id, attemptId);
+        return { task: store.tasks.getById(t.id), attemptId };
       }
       if (state === 'needs_human_check') {
-        assert.equal(store.tasks.claim(t), true);
-        store.tasks.updateStatus(t.id, 'needs_human_check', undefined, 'crash_interrupted');
-        return store.tasks.getById(t.id);
+        lifecycle.pauseForReview(t.id, 'crash_interrupted', { attemptId, recovery: true });
+        return { task: store.tasks.getById(t.id), attemptId };
       }
-      assert.equal(store.tasks.claim(t), true);
       if (state === 'done' || state === 'failed') {
-        store.tasks.finish({ taskId: t.id, scopeId: t.scopeId, status: state, summary: `orig ${state}`, finishedAt: now }, `raw ${state}`);
-        return store.tasks.getById(t.id);
+        lifecycle.complete(t.id, attemptId, { taskId: t.id, scopeId: t.scopeId, status: state, summary: `orig ${state}`, finishedAt: now }, `raw ${state}`);
+        return { task: store.tasks.getById(t.id), attemptId };
       }
-      store.tasks.updateStatus(t.id, 'cancelled', JSON.stringify({ taskId: t.id, status: 'cancelled', summary: 'orig cancelled', finishedAt: now }));
-      return store.tasks.getById(t.id);
+      lifecycle.cancel(t.id, { receipt: { taskId: t.id, status: 'cancelled', summary: 'orig cancelled', finishedAt: now } });
+      return { task: store.tasks.getById(t.id), attemptId };
     };
 
     try {
       const forbiddenFinishStates = ['queued', 'waiting_approval', 'needs_human_check', 'done', 'failed', 'cancelled'];
       for (const [idx, state] of forbiddenFinishStates.entries()) {
-        const t = makeTaskInState(state, idx);
+        const { task: t, attemptId } = makeTaskInState(state, idx);
         const beforePending = store.tasks.listPendingDeliveries().length;
         const origReceipt = t.receipt;
+        const expectedCode = ['done', 'failed', 'cancelled'].includes(state) ? 'TERMINAL_STATE' : 'INVALID_TRANSITION';
         assert.throws(
-          () => store.tasks.finish({ taskId: t.id, scopeId: t.scopeId, status: 'done', summary: 'forged finish', finishedAt: now }, 'forged'),
-          /no longer running/i,
-          `finish() must reject status=${state}`,
+          () => lifecycle.complete(t.id, attemptId, { taskId: t.id, scopeId: t.scopeId, status: 'done', summary: 'forged finish', finishedAt: now }, 'forged'),
+          (err) => err instanceof TaskTransitionError && err.code === expectedCode,
+          `complete() must reject status=${state} with ${expectedCode}`,
         );
         const after = store.tasks.getById(t.id);
-        assert.equal(after.status, state, `status mutated after rejected finish() on ${state}`);
-        assert.deepEqual(after.receipt, origReceipt, `receipt mutated after rejected finish() on ${state}`);
+        assert.equal(after.status, state, `status mutated after rejected complete() on ${state}`);
+        assert.deepEqual(after.receipt, origReceipt, `receipt mutated after rejected complete() on ${state}`);
         assert.equal(store.tasks.listPendingDeliveries().length, beforePending);
       }
 
-      // finish() must also reject non-terminal receipt status even on a running task
+      // complete() must also reject non-terminal receipt status even on a running task
       const runningTask = tasks.dispatchTask({ kind: 'ops', title: 'Running', payload: {} }).task;
-      assert.equal(store.tasks.claim(runningTask), true);
+      const runClaim = lifecycle.claim(runningTask);
+      assert.equal(runClaim.claimed, true);
       assert.throws(
-        () => store.tasks.finish({ taskId: runningTask.id, scopeId: runningTask.scopeId, status: 'running', summary: 'bad', finishedAt: now }),
-        /Invalid terminal receipt status/i,
+        () => lifecycle.complete(runningTask.id, runClaim.attempt.id, { taskId: runningTask.id, scopeId: runningTask.scopeId, status: 'running', summary: 'bad', finishedAt: now }),
+        (err) => err instanceof TaskTransitionError && err.code === 'INVALID_TRANSITION',
       );
       assert.equal(store.tasks.getById(runningTask.id).status, 'running');
 
-      // updateStatus() must reject overwriting any terminal state (done, failed, cancelled)
-      const allStatuses = ['queued', 'running', 'waiting_approval', 'needs_human_check', 'done', 'failed', 'cancelled'];
+      // All lifecycle mutations must refuse overwriting any terminal state (done, failed, cancelled)
       for (const [idx, termState] of ['done', 'failed', 'cancelled'].entries()) {
-        const t = makeTaskInState(termState, 100 + idx);
+        const { task: t, attemptId } = makeTaskInState(termState, 100 + idx);
         const origReceipt = t.receipt;
-        for (const target of allStatuses) {
-          assert.throws(
-            () => store.tasks.updateStatus(
-              t.id, target,
-              JSON.stringify({ taskId: t.id, status: target, summary: 'forged overwrite', finishedAt: now }),
-            ),
-            /Cannot overwrite terminal task/i,
-            `updateStatus(${termState} -> ${target}) must throw`,
-          );
-          assert.throws(
-            () => store.tasks.updateStatus(t.id, target),
-            /Cannot overwrite terminal task/i,
-            `updateStatus(${termState} -> ${target}, no receipt) must throw`,
-          );
-          const after = store.tasks.getById(t.id);
-          assert.equal(after.status, termState);
-          assert.deepEqual(after.receipt, origReceipt);
-        }
+        const origVersion = t.stateVersion;
+        const isTerminalErr = (err) => err instanceof TaskTransitionError && err.code === 'TERMINAL_STATE';
+        assert.throws(
+          () => lifecycle.complete(t.id, attemptId, { taskId: t.id, scopeId: t.scopeId, status: 'done', summary: 'forged overwrite', finishedAt: now }),
+          isTerminalErr,
+          `complete() on ${termState} must throw TERMINAL_STATE`,
+        );
+        assert.throws(
+          () => lifecycle.cancel(t.id, { receipt: { taskId: t.id, status: 'cancelled', summary: 'forged cancel', finishedAt: now } }),
+          isTerminalErr,
+          `cancel() on ${termState} must throw TERMINAL_STATE`,
+        );
+        assert.throws(
+          () => lifecycle.pauseForReview(t.id, 'crash_interrupted', { recovery: true }),
+          isTerminalErr,
+          `pauseForReview() on ${termState} must throw TERMINAL_STATE`,
+        );
+        assert.throws(
+          () => lifecycle.claim(t),
+          isTerminalErr,
+          `claim() on ${termState} must throw TERMINAL_STATE`,
+        );
+        assert.throws(
+          () => lifecycle.settleHumanCheck(t.id, 'forged settle'),
+          isTerminalErr,
+          `settleHumanCheck() on ${termState} must throw TERMINAL_STATE`,
+        );
+        const after = store.tasks.getById(t.id);
+        assert.equal(after.status, termState);
+        assert.deepEqual(after.receipt, origReceipt);
+        assert.equal(after.stateVersion, origVersion);
       }
     } finally {
       store.close();
@@ -1038,10 +1064,12 @@ test('P1-4: runtime.confirmVerification() refuses overwriting done/failed tasks 
             payload: { project: slug, autonomy: 'full', trigger: { source: 'user', summary: 'run' } },
           }).task;
           taskId = task.id;
-          assert.equal(h.store.tasks.claim(task), true);
-          h.store.tasks.markSideEffect(task.id);
+          const tClaim = h.lifecycle.claim(task);
+          assert.equal(tClaim.claimed, true);
+          h.lifecycle.markSideEffect(task.id, tClaim.attempt.id);
           // Finish directly while coordinator is NOT running -> leaves receipt undelivered in pending_task_deliveries
-          h.store.tasks.finish(
+          h.lifecycle.complete(
+            task.id, tClaim.attempt.id,
             { taskId: task.id, scopeId: `ws:${slug}`, status: terminalStatus, summary: originalSummary, finishedAt: now },
             originalRaw,
           );
@@ -1128,7 +1156,7 @@ test('P1-4: runtime.confirmVerification() refuses overwriting done/failed tasks 
     let validId;
     try {
       const orphan = h.tasks.dispatchTask({ kind: 'research', title: 'Orphan', payload: {} }).task;
-      h.store.tasks.updateStatus(orphan.id, 'cancelled');
+      h.lifecycle.cancel(orphan.id);
       const rawDb = new DatabaseSync(h.dbPath);
       try {
         rawDb.prepare('INSERT INTO pending_task_deliveries (task_id, raw_output) VALUES (?, NULL)').run(orphan.id);
@@ -1136,8 +1164,9 @@ test('P1-4: runtime.confirmVerification() refuses overwriting done/failed tasks 
 
       const valid = h.tasks.dispatchTask({ kind: 'research', title: 'Valid', payload: {} }).task;
       validId = valid.id;
-      assert.equal(h.store.tasks.claim(valid), true);
-      h.store.tasks.finish({ taskId: valid.id, scopeId: valid.scopeId, status: 'done', summary: 'valid done', finishedAt: now }, 'valid body');
+      const vClaim = h.lifecycle.claim(valid);
+      assert.equal(vClaim.claimed, true);
+      h.lifecycle.complete(valid.id, vClaim.attempt.id, { taskId: valid.id, scopeId: valid.scopeId, status: 'done', summary: 'valid done', finishedAt: now }, 'valid body');
       assert.equal(h.store.tasks.listPendingDeliveries().length, 2);
     } finally {
       await h.close();
@@ -1240,20 +1269,21 @@ test('P1-4 review follow-up: confirmVerification ignores healthy live sibling re
         kind: 'workstream-step', title: 'Old Publish', project: 'sibling-lock', queueProfile: 'workspace', sideEffect: true,
         payload: { project: 'sibling-lock', autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(orig), true);
-      h.store.tasks.markSideEffect(orig.id);
+      const oClaim = h.lifecycle.claim(orig);
+      assert.equal(oClaim.claimed, true);
+      h.lifecycle.markSideEffect(orig.id, oClaim.attempt.id);
       const origAct = h.actionGuard.reserve({
         platform: 'csdn', account: 'me', actionType: 'publish', content: 'old post', taskId: orig.id, scopeId: 'ws:sibling-lock',
       });
       h.actionGuard.finish({ actionId: origAct.actionId, status: 'uncertain', note: 'timeout' }, { taskId: orig.id, scopeId: 'ws:sibling-lock' }, 'reserved', 'adapter');
-      h.store.tasks.updateStatus(orig.id, 'needs_human_check', undefined, 'crash_interrupted');
+      h.lifecycle.pauseForReview(orig.id, 'crash_interrupted', { attemptId: oClaim.attempt.id, recovery: true });
 
       // Concurrent healthy live sibling task holding an in-flight reserved lock in the same scope
       const sibling = h.tasks.dispatchTask({
         kind: 'media-render', title: 'Live Sibling', project: 'sibling-lock', queueProfile: 'heavy', sideEffect: true,
         payload: { project: 'sibling-lock' },
       }).task;
-      assert.equal(h.store.tasks.claim(sibling), true);
+      assert.equal(h.lifecycle.claim(sibling).claimed, true);
       const liveAct = h.actionGuard.reserve({
         platform: 'x', account: 'me', actionType: 'publish', content: 'live sibling post', taskId: sibling.id, scopeId: 'ws:sibling-lock',
       });
@@ -1337,8 +1367,9 @@ test('Hardening P1-1: paired-owner verification HTTP APIs enforce 403/400/409/20
         kind: 'workstream-step', title: 'Publish CSDN', project: 'verify-api', queueProfile: 'workspace', sideEffect: true,
         payload: { project: 'verify-api', autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(orig), true);
-      h.store.tasks.markSideEffect(orig.id);
+      const origClaim = h.lifecycle.claim(orig);
+      assert.equal(origClaim.claimed, true);
+      h.lifecycle.markSideEffect(orig.id, origClaim.attempt.id);
 
       const actModelRec = h.actionGuard.reserve({
         platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'pi_csdn_1',
@@ -1351,7 +1382,7 @@ test('Hardening P1-1: paired-owner verification HTTP APIs enforce 403/400/409/20
       );
       assert.equal(mr.updated, true);
       assert.equal(mr.action.evidenceSource, 'model_reconcile');
-      h.store.tasks.updateStatus(orig.id, 'needs_human_check', undefined, 'crash_interrupted');
+      h.lifecycle.pauseForReview(orig.id, 'crash_interrupted', { attemptId: origClaim.attempt.id, recovery: true });
 
       const actUntrustedFs = h.actionGuard.reserve({
         platform: 'x', account: 'me', actionType: 'publish', publishIntentId: 'pi_x_untrusted_fs',
@@ -1490,8 +1521,9 @@ test('Hardening P1-1: paired-owner verification HTTP APIs enforce 403/400/409/20
         kind: 'workstream-step', title: 'Unrelated HC', project: 'verify-api', queueProfile: 'workspace', sideEffect: true,
         payload: { project: 'verify-api', autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(unrelatedHc), true);
-      h.store.tasks.updateStatus(unrelatedHc.id, 'needs_human_check', undefined, 'approval_interrupted');
+      const uhcClaim = h.lifecycle.claim(unrelatedHc);
+      assert.equal(uhcClaim.claimed, true);
+      h.lifecycle.pauseForReview(unrelatedHc.id, 'approval_interrupted', { attemptId: uhcClaim.attempt.id, recovery: true });
       const orphanActionId = 'act_orphan_no_task';
       h.store.actions.reserve({
         id: orphanActionId, scopeId: 'ws:verify-api', platform: 'csdn', account: 'me',
@@ -1593,7 +1625,7 @@ test('Hardening P1-2: auto triggers (wakeup, monitor, webhook, signal, continue)
         memory: h.mem,
       });
       assert.equal(prepBlocked, 'defer', 'claim-stage prepareTask must defer writable task when unverified action exists');
-      h.store.tasks.updateStatus(preQueued.id, 'cancelled');
+      h.lifecycle.cancel(preQueued.id);
 
       // 5. Manual trigger is forced into strictly read-only reconcile mode (never writable)
       const manual = h.runtime.triggerStep(slug, { source: 'user', actor: 'user', summary: '手动点运行' });
@@ -1601,7 +1633,7 @@ test('Hardening P1-2: auto triggers (wakeup, monitor, webhook, signal, continue)
       assert.equal(manual.task.sideEffect, false, 'manual trigger under unverified action must have sideEffect=false');
       assert.equal(manual.task.capabilityCeiling?.readOnly, true, 'manual trigger must set capabilityCeiling.readOnly=true');
       assert.equal(JSON.parse(manual.task.payloadJson).recoveryMode, 'reconcile_readonly');
-      h.store.tasks.updateStatus(manual.task.id, 'cancelled');
+      h.lifecycle.cancel(manual.task.id);
 
       // 6. Once user confirms the unverified action, deferred monitor event & scheduled wakeup resume cleanly!
       const confirmed = h.runtime.confirmVerification(slug, {
@@ -1616,8 +1648,8 @@ test('Hardening P1-2: auto triggers (wakeup, monitor, webhook, signal, continue)
       const resumedTask = h.store.tasks.listActive().find((t) => t.scopeId === `ws:${slug}` && t.kind === 'workstream-step');
       assert.ok(resumedTask, 'monitor event must create writable task after verification settles');
       assert.equal(resumedTask.sideEffect, true);
-      h.store.tasks.claim(resumedTask);
-      h.store.tasks.finish({ taskId: resumedTask.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
+      const rClaim = h.lifecycle.claim(resumedTask);
+      h.lifecycle.complete(resumedTask.id, rClaim.attempt.id, { taskId: resumedTask.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
 
       // Scheduled wakeup onWakeup now succeeds (returns true) and dispatches writable task!
       const wakeAfter = h.runtime.onWakeup({
@@ -1627,8 +1659,8 @@ test('Hardening P1-2: auto triggers (wakeup, monitor, webhook, signal, continue)
       const wakeTask = h.store.tasks.listActive().find((t) => t.scopeId === `ws:${slug}` && t.kind === 'workstream-step');
       assert.ok(wakeTask);
       assert.equal(wakeTask.sideEffect, true);
-      h.store.tasks.claim(wakeTask);
-      h.store.tasks.finish({ taskId: wakeTask.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
+      const wClaim = h.lifecycle.claim(wakeTask);
+      h.lifecycle.complete(wakeTask.id, wClaim.attempt.id, { taskId: wakeTask.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
 
       // 7. End-to-end ProactiveEngine wake_when deferral -> automatic resume on confirmVerification (without extra manual tick)
       const unv2 = h.actionGuard.reserve({
@@ -1735,18 +1767,20 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
         kind: 'workstream-step', title: 'Task A', project: slug, queueProfile: 'workspace', sideEffect: true,
         payload: { project: slug, autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(taskA), true);
-      h.store.tasks.markSideEffect(taskA.id);
-      h.store.tasks.updateStatus(taskA.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const aClaim1 = h.lifecycle.claim(taskA);
+      assert.equal(aClaim1.claimed, true);
+      h.lifecycle.markSideEffect(taskA.id, aClaim1.attempt.id);
+      h.lifecycle.pauseForReview(taskA.id, 'crash_interrupted', { attemptId: aClaim1.attempt.id, recovery: true });
 
       // Task B: failed after effectStarted and owns the workstream's effect_started circuit (with NO trusted verification)
       const taskB = h.tasks.dispatchTask({
         kind: 'workstream-step', title: 'Task B', project: slug, queueProfile: 'workspace', sideEffect: true,
         payload: { project: slug, autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(taskB), true);
-      h.store.tasks.markSideEffect(taskB.id);
-      h.store.tasks.finish({ taskId: taskB.id, scopeId: `ws:${slug}`, status: 'failed', summary: 'ECONNRESET after click', finishedAt: new Date().toISOString() });
+      const bClaim1 = h.lifecycle.claim(taskB);
+      assert.equal(bClaim1.claimed, true);
+      h.lifecycle.markSideEffect(taskB.id, bClaim1.attempt.id);
+      h.lifecycle.complete(taskB.id, bClaim1.attempt.id, { taskId: taskB.id, scopeId: `ws:${slug}`, status: 'failed', summary: 'ECONNRESET after click', finishedAt: new Date().toISOString() });
       h.store.schedule.openCircuit(slug, taskB.id, 'effect_started');
       h.workstreams.updateWorkstream(slug, { waitFor: 'circuit_open', waitReason: 'Task B effect_started' });
 
@@ -1786,18 +1820,20 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
         kind: 'workstream-step', title: 'Task A', project: slug, queueProfile: 'workspace', sideEffect: true,
         payload: { project: slug, autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(taskA), true);
-      h.store.tasks.markSideEffect(taskA.id);
-      h.store.tasks.updateStatus(taskA.id, 'needs_human_check', undefined, 'crash_interrupted');
+      const aClaim2 = h.lifecycle.claim(taskA);
+      assert.equal(aClaim2.claimed, true);
+      h.lifecycle.markSideEffect(taskA.id, aClaim2.attempt.id);
+      h.lifecycle.pauseForReview(taskA.id, 'crash_interrupted', { attemptId: aClaim2.attempt.id, recovery: true });
 
       // Task B: failed after effectStarted and owns effect_started circuit (unverified)
       const taskB = h.tasks.dispatchTask({
         kind: 'workstream-step', title: 'Task B', project: slug, queueProfile: 'workspace', sideEffect: true,
         payload: { project: slug, autonomy: 'full' },
       }).task;
-      assert.equal(h.store.tasks.claim(taskB), true);
-      h.store.tasks.markSideEffect(taskB.id);
-      h.store.tasks.finish({ taskId: taskB.id, scopeId: `ws:${slug}`, status: 'failed', summary: 'failed mid-publish', finishedAt: new Date().toISOString() });
+      const bClaim2 = h.lifecycle.claim(taskB);
+      assert.equal(bClaim2.claimed, true);
+      h.lifecycle.markSideEffect(taskB.id, bClaim2.attempt.id);
+      h.lifecycle.complete(taskB.id, bClaim2.attempt.id, { taskId: taskB.id, scopeId: `ws:${slug}`, status: 'failed', summary: 'failed mid-publish', finishedAt: new Date().toISOString() });
       h.store.schedule.openCircuit(slug, taskB.id, 'effect_started');
       h.workstreams.updateWorkstream(slug, { waitFor: 'circuit_open', waitReason: 'Task B effect_started' });
 
@@ -1806,13 +1842,14 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
         kind: 'workstream-step', title: 'Reconcile A', project: slug, queueProfile: 'workspace', sideEffect: false,
         payload: { project: slug, autonomy: 'manual', recoveryMode: 'reconcile_readonly', supersedesTaskId: taskA.id, trigger: { source: 'user', summary: 'reconcile A' } },
       }).task;
-      assert.equal(h.store.tasks.claim(recA), true);
+      const recAClaim = h.lifecycle.claim(recA);
+      assert.equal(recAClaim.claimed, true);
       h.store.verifications.upsert({
         taskId: taskA.id, operationKey: '__task__', scopeId: `ws:${slug}`,
         status: 'confirmed', evidenceSource: 'verified_readonly', verifiedAt: new Date().toISOString(),
       });
       const doneRecA = { taskId: recA.id, scopeId: `ws:${slug}`, status: 'done', summary: 'A reconciled', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
+      h.lifecycle.complete(recA.id, recAClaim.attempt.id, doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
       h.runtime.onTaskCompleted(h.store.tasks.getById(recA.id), doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
 
       // Task A settled, but Task B's circuit & circuit_open MUST survive onTaskCompleted!
@@ -1830,10 +1867,11 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
           kind: 'workstream-step', title: `Extra Step ${idx}`, project: slug, queueProfile: 'workspace', sideEffect: false,
           payload: { project: slug, autonomy: 'manual', recoveryMode: 'reconcile_readonly', trigger: { source: 'user', summary: 'check' } },
         }).task;
-        assert.equal(h.store.tasks.claim(extraStep), true);
+        const exClaim = h.lifecycle.claim(extraStep);
+        assert.equal(exClaim.claimed, true);
         const recExtra = { taskId: extraStep.id, scopeId: `ws:${slug}`, status: 'done', summary: `extra ${idx}`, finishedAt: new Date().toISOString() };
         const rawExtra = `out\n\`\`\`kith-result\n${kithResult}\n\`\`\``;
-        h.store.tasks.finish(recExtra, rawExtra);
+        h.lifecycle.complete(extraStep.id, exClaim.attempt.id, recExtra, rawExtra);
         h.runtime.onTaskCompleted(h.store.tasks.getById(extraStep.id), recExtra, rawExtra);
         assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, `extra step ${idx} must keep B circuit`);
         assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open', `extra step ${idx} must not overwrite waitFor=circuit_open`);
@@ -1844,9 +1882,10 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
         kind: 'research', title: 'Unrelated research', project: slug, queueProfile: 'workspace', sideEffect: false,
         payload: { project: slug },
       }).task;
-      assert.equal(h.store.tasks.claim(nonStep), true);
+      const nsClaim = h.lifecycle.claim(nonStep);
+      assert.equal(nsClaim.claimed, true);
       const nonStepReceipt = { taskId: nonStep.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done research', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(nonStepReceipt);
+      h.lifecycle.complete(nonStep.id, nsClaim.attempt.id, nonStepReceipt);
       h.runtime.settleCompletedWorkstreamRecovery(nonStepReceipt);
       assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'settleCompletedWorkstreamRecovery must NOT clear B unverified effect_started circuit');
       assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');

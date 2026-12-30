@@ -31,6 +31,7 @@ import { ResourceLockManager } from '../../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../../dist/runtime/permissions/task-approval-gate.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../../dist/runtime/tasks/task-completion-coordinator.js';
 import { TaskLaneManager } from '../../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../../dist/runtime/workstreams/workstream-runtime.js';
@@ -94,9 +95,11 @@ export function bootP0Harness(ws, opts = {}) {
     const notifier = new CompositeNotifier(channelTargets);
     const isStopped = () => store.schedulerControl.getControlState().state === 'stopped';
 
+    const lifecycle = new TaskLifecycleService(store.tasks);
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, opts.pinModel, {
       workstreams: store.workstreams,
       schedulerControl: store.schedulerControl,
+      lifecycle,
     });
     const proactive = new ProactiveEngine(store.proactive, mem, notifier, bus, undefined, undefined, isStopped);
     const activity = new WorkstreamActivityTracker({
@@ -121,7 +124,7 @@ export function bootP0Harness(ws, opts = {}) {
     };
     let taskLane;
     const workstreamRuntime = new WorkstreamRuntime({
-      workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+      workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, lifecycle, actionRepo: store.actions,
       monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
       schedulerControl: store.schedulerControl, readToolScript: createMonitorScriptReader(ws),
       proactive, messageRepo: store.messages, schedule: store.schedule, proactiveRepo: store.proactive,
@@ -142,6 +145,7 @@ export function bootP0Harness(ws, opts = {}) {
         autonomy: (id) => store.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
         workstreamStatus: (id) => store.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
       },
+      lifecycle,
     );
     const actionGuard = new ExternalActionGuard({ repo: store.actions, eventBus: bus, notifier });
     actionGuard.reconcileOnStartup();
@@ -205,7 +209,7 @@ export function bootP0Harness(ws, opts = {}) {
     taskCompletion.start();
 
     taskLane = new TaskLaneManager({
-      workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks, workerProfiles: store.workers,
+      workspaceDir: ws, taskRepo: store.tasks, lifecycle, approvalRepo: store.approvals, locks, workerProfiles: store.workers,
       admission:opts.admission, scheduledTaskState:task=>scheduledTaskState(task,{events:store.events,monitors:store.monitors}), schedulerControl: store.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
       engine, sandbox, capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) },
       externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
@@ -250,7 +254,7 @@ export function bootP0Harness(ws, opts = {}) {
     });
 
     return {
-      ws, dbPath, bus, store, settings, secrets, mem, tasks, proactive, activity,
+      ws, dbPath, bus, store, lifecycle, settings, secrets, mem, tasks, proactive, activity,
       workstreams, runtime: workstreamRuntime, gate, actionGuard, discovery,
       handlers, specs, taskCompletion, taskLane, chatTaskRoutes, monitoringRoutes,
       deliveries, sandboxCalls, broadcasted,

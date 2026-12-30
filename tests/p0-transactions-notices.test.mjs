@@ -54,7 +54,11 @@ test('T11: Transaction A/B/C atomicity under SQLite fault injection & replay pro
       assert.equal(env.store.proactive.listNotices().length, 0);
 
       // 3. Complete Transaction C cleanly, then replay onTaskCompleted + reopen -> exact 1 notice delivery!
-      env.store.tasks.finish(receipt, rawAsk);
+      const currentTask = env.store.tasks.getById(res.task.id);
+      const attemptId = currentTask.status === 'queued'
+        ? env.lifecycle.claim(currentTask).attempt.id
+        : currentTask.activeAttemptId;
+      env.lifecycle.complete(res.task.id, attemptId, receipt, rawAsk);
       env.bus.emit('task.completed', { receipt, rawOutput: rawAsk });
       await until(() => env.deliveries.length === 1);
       assert.equal(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');

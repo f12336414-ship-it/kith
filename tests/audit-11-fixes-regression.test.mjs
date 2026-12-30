@@ -15,6 +15,7 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
@@ -36,7 +37,7 @@ test('orphaned resource locks clear on startup reconciliation and cancelTask of 
       kind: 'research', title: 'Locked task A', sideEffect: true, resourceKeys: ['browser:default', 'project:csdn'], payload: {},
     });
     assert.equal(locks1.acquire(taskA.id, ['browser:default', 'project:csdn']).acquired, true);
-    s1.tasks.claim(taskA);
+    new TaskLifecycleService(s1.tasks).claim(taskA);
     // Simulate SIGKILL leaving dead lock rows behind
     s1.close();
 
@@ -106,8 +107,9 @@ test('workstream startup recovery preserves needs_human_check when redispatch fa
       sandbox: { name: 'mock', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
     });
     try {
+      const lifecycle = new TaskLifecycleService(storage.tasks);
       const { task: tFail } = rt.triggerStep('fail-ws', { source: 'user', actor: 'user', summary: 'Critical job' });
-      storage.tasks.claim(tFail);
+      lifecycle.claim(tFail);
       tasks.reconcileOnStartup();
 
       const origDispatch = tasks.dispatchTask.bind(tasks);
@@ -129,8 +131,8 @@ test('workstream startup recovery preserves needs_human_check when redispatch fa
       assert.equal(storage.tasks.getById(tFail.id)?.status, 'needs_human_check');
 
       const { task: tEff } = rt.triggerStep('eff-ws', { source: 'user', actor: 'user', summary: 'Mutated job' });
-      storage.tasks.claim(tEff);
-      storage.tasks.markSideEffect(tEff.id);
+      const effClaim = lifecycle.claim(tEff);
+      lifecycle.markSideEffect(tEff.id, effClaim.attempt.id);
       tasks.reconcileOnStartup();
 
       const rec = rt.recoverInterruptedOnStartup();

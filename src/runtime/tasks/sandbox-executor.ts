@@ -21,18 +21,18 @@ export async function executeSandboxTask(
     allowNetwork: Boolean(payload.allowNetwork),
   };
   const { signal: _callerSignal, scopeId: _scopeId, monitorPlatform: _monitorPlatform, ...approvalInput } = request;
-  const approval = await deps.gate.authorizeToolCall(task.id, 'kith_sandbox_exec', approvalInput);
+  const approval = await deps.gate.authorizeToolCall(task.id, 'kith_sandbox_exec', approvalInput, attempt.attemptId);
   if (!approval.approved) return { ok: false, summary: approval.reason ?? 'Sandbox execution denied.' };
 
   let result: SandboxExecResult;
   const startedAt = Date.now();
   try {
     signal.throwIfAborted();
-    deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({
+    (deps.lifecycle ?? deps.taskRepo).updateCheckpoint(task.id, JSON.stringify({
       stage: 'sandbox_exec', workDir: request.workDir, command: redactSecrets(request.command),
-    }));
+    }), attempt.attemptId);
     deps.eventBus.emit('task.progress', { taskId: task.id, scopeId: task.scopeId, stage: 'sandbox_exec', detail: `Running in ${deps.sandbox.name}` });
-    if (!deps.gate.getTaskSignal(task.id)) throw new Error('Task or plan no longer active');
+    if (!deps.gate.getTaskSignal(task.id, attempt.attemptId)) throw new Error('Task or plan no longer active');
     signal.throwIfAborted();
     result = await deps.sandbox.exec({ ...request, signal });
   } finally {

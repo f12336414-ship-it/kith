@@ -16,6 +16,7 @@ import { buildMailAction } from '../dist/runtime/permissions/mail-intent.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
@@ -49,13 +50,14 @@ function fixture(t, missingPolicy=false) {
   const h=createInternalToolHandlers({tasks, workspaceDir:dir, email:{senderIdentity:()=>config.sender,sendEmail:sendTransport},
     actionGuard:guard,authorizeToolCall:gate.authorizeToolCall.bind(gate),getTaskSignal:id=>gate.getTaskSignal(id)});
   const issue=patch=>s.mailMandates.issue(spec(patch),'owner:'+ ++config.seq);
+  const lifecycle=new TaskLifecycleService(s.tasks);
   const task=(m,recipients=m?.recipients,parent=null,over={})=>{
     const ctx=parent?{origin:'subtask',parentTaskId:parent.id}:{origin:'user_web'};
     const r=tasks.dispatchTask({kind:'agent-job',title:'mail #'+ ++config.seq,scopeId:'main',sideEffect:true,
       payload:m?{mailRequest:{mandateId:m.id,recipients}}:{},...over},undefined,ctx).task;
-    s.tasks.claim(r);
-    active.set(r.id,{task:r,resourceKeys:[],traceEvents:[],signal:new AbortController().signal,onLocksReleased(){}});
-    return r;
+    const claimed=lifecycle.claim(r);
+    active.set(r.id,{task:claimed.task,attemptId:claimed.attempt.id,resourceKeys:[],traceEvents:[],signal:new AbortController().signal,onLocksReleased(){}});
+    return claimed.task;
   };
   const send=(task,payload)=>h.emailSend(payload,{lane:'task',taskId:task.id});
   const pending=()=>gate.listPending()[0];

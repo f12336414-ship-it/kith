@@ -15,6 +15,7 @@ import { DiscoveryService } from '../dist/runtime/discovery-service.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { PermissionSession } from '../dist/runtime/permissions/permission-session.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { discoveryCardHtml } from '../web/growth-discovery.js';
@@ -376,8 +377,9 @@ test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-s
         finishedAt: new Date().toISOString(),
       };
       coord.start();
-      store.tasks.claim(store.tasks.getById(opsHandoff.taskId));
-      store.tasks.finish(opsReceipt, opsArtifactText);
+      const lifecycle = new TaskLifecycleService(store.tasks);
+      const opsClaim = lifecycle.claim(store.tasks.getById(opsHandoff.taskId));
+      lifecycle.complete(opsHandoff.taskId, opsClaim.attempt.id, opsReceipt, opsArtifactText);
       bus.emit('task.completed', { receipt: opsReceipt });
       await new Promise((r) => setTimeout(r, 30));
       const opsRow = store.discovery.getDelivery(opsHandoff.delivery.id);
@@ -391,10 +393,11 @@ test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-s
       // Startup reconcile settles orphaned pending deliveries, and transient failure retries cleanly without blocking.
       const retryHandoff = svc.handoffToCreation({ discoveryId: rustRec.id, angleKey: 'default' });
       assert.equal(retryHandoff.deduplicated, false);
-      store.tasks.updateStatus(retryHandoff.taskId, 'failed', JSON.stringify({
+      const retryClaim = lifecycle.claim(store.tasks.getById(retryHandoff.taskId));
+      lifecycle.complete(retryHandoff.taskId, retryClaim.attempt.id, {
         taskId: retryHandoff.taskId, scopeId: 'ws:douyin-ops', status: 'failed',
         summary: 'Worker stalled (no progress for 181s)', finishedAt: new Date().toISOString(),
-      }));
+      });
       assert.equal(svc.reconcilePendingDeliveries((id) => store.tasks.getById(id), (p) => store.maintenance.readArtifact(p)), 1);
       const failedRow = store.discovery.getDelivery(retryHandoff.delivery.id);
       assert.equal(failedRow.status, 'failed');

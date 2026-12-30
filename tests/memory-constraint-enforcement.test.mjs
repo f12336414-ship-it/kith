@@ -10,6 +10,7 @@ import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-
 import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { resolveMemoryServiceDist } from './helpers/memory-service-root.mjs';
@@ -71,10 +72,10 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank works
     fs.rmSync(wsDir, { recursive: true, force: true });
   });
 
+  const lifecycle = new TaskLifecycleService(store.tasks);
   const makeTask = (slug) => {
     const task = tasks.dispatchTask({ kind: 'workstream-step', project: slug, title: `run-${slug}`, payload: { autonomy: 'full' } }).task;
-    store.tasks.claim(task);
-    return task;
+    return lifecycle.claim(task).task;
   };
   const csdnTask = makeTask('csdn-ops');
   const xTask = makeTask('x-ops');

@@ -23,6 +23,7 @@ import { PermissionSession } from '../dist/runtime/permissions/permission-sessio
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { taskResources } from '../dist/runtime/tasks/task-resources.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { prepareTask } from '../dist/runtime/workstreams/workstream-context.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
@@ -42,9 +43,11 @@ function createHarness(ws, mapActions = rows => rows) {
   const bus = new EventBus();
   const mem = new MemoryService(ws, store.memory, bus, false);
   mem.init();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, undefined, {
     workstreams: store.workstreams,
     schedulerControl: store.schedulerControl,
+    lifecycle,
   });
   const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
   const workstreams = new WorkstreamService({
@@ -61,7 +64,7 @@ function createHarness(ws, mapActions = rows => rows) {
     tasks,
     cancelTask: async (taskId, caller) => {
       cancelledCalls.push({ taskId, caller });
-      store.tasks.updateStatus(taskId, 'cancelled');
+      lifecycle.cancel(taskId, { ignoreTerminal: true });
       bus.emit('task.cancelled', { taskId });
       return { taskId, status: 'cancelled' };
     },
@@ -97,16 +100,21 @@ function createHarness(ws, mapActions = rows => rows) {
   });
   coordinator.start();
 
+  const completeTask = (taskId, receipt, rawOutput) => {
+    const t = store.tasks.getById(taskId);
+    const attemptId = t.status === 'queued' ? lifecycle.claim(t).attempt.id : t.activeAttemptId;
+    return lifecycle.complete(taskId, attemptId, receipt, rawOutput);
+  };
+
   const finishTask = (taskId, status, summary, artifactPath) => {
     if (artifactPath) {fs.mkdirSync(path.dirname(path.join(ws,artifactPath)),{recursive:true});fs.writeFileSync(path.join(ws,artifactPath),summary);}
     const task = store.tasks.getById(taskId);
-    if (task?.status === 'queued') store.tasks.claim(task);
     const receipt = { taskId, scopeId: task.scopeId, status, summary, artifactPath, reportedOutcome:{status:'completed',summary}, finishedAt: new Date().toISOString() };
-    store.tasks.finish(receipt, summary);
+    completeTask(taskId, receipt, summary);
     bus.emit('task.completed', { receipt, rawOutput: summary });
   };
 
-  return { store, bus, mem, tasks, proactive, workstreams, missions, promotion, coordinator, cancelledCalls, followups, finishTask };
+  return { store, lifecycle, completeTask, bus, mem, tasks, proactive, workstreams, missions, promotion, coordinator, cancelledCalls, followups, finishTask };
 }
 
 test('DAG validation rejects cycles, self-dependencies, missing deps, duplicate keys, and >8 nodes', () => {
@@ -266,7 +274,7 @@ test('Scheme A: formal workstream can summon 1-hop temp worker, but temp worker 
         payload: { objective: '调研工具并写脚本' },
       }, undefined, { origin: 'user_workstream' });
 
-      h.store.tasks.updateStatus(wsTask.id,'running');
+      h.lifecycle.claim(wsTask);
       const beforePlans=h.missions.listMissions().length;
       const summoned = h.missions.summonTempWorker({
         title: '调研并发模型框架',
@@ -281,7 +289,7 @@ test('Scheme A: formal workstream can summon 1-hop temp worker, but temp worker 
       assert.equal(helper.capabilityCeiling.missionId,undefined);
       assert.equal(h.missions.listMissions().length,beforePlans);
       assert.equal(h.missions.isActiveTask(helper),true);
-      h.store.tasks.updateStatus(wsTask.id,'cancelled');
+      h.lifecycle.cancel(wsTask.id);
       assert.equal(h.missions.isActiveTask(helper),false);
 
       assert.throws(() => h.missions.summonTempWorker({
@@ -369,8 +377,7 @@ test('Single-node retry, sibling failure convergence, manual retryNode, and star
         ],
       });
       const s1TaskId = m3.nodes.find((n) => n.nodeKey === 's1').taskId;
-      h.store.tasks.claim(h.store.tasks.getById(s1TaskId));
-      h.store.tasks.finish({ taskId: s1TaskId, scopeId: h.store.tasks.getById(s1TaskId).scopeId, status: 'done', summary: 'pre-crash finish', reportedOutcome:{status:'completed',summary:'pre-crash finish'}, finishedAt: new Date().toISOString() }, 'pre-crash finish');
+      h.completeTask(s1TaskId, { taskId: s1TaskId, scopeId: h.store.tasks.getById(s1TaskId).scopeId, status: 'done', summary: 'pre-crash finish', reportedOutcome:{status:'completed',summary:'pre-crash finish'}, finishedAt: new Date().toISOString() }, 'pre-crash finish');
       h.missions.reconcileOnStartup();
       const d3 = h.missions.getMissionDetail(m3.mission.id);
       assert.equal(d3.nodes.find((n) => n.nodeKey === 's1').status, 'done');
@@ -451,8 +458,7 @@ test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTas
       });
       const t2Id = m2.nodes[0].taskId;
       const receipt2 = { taskId: t2Id, scopeId: h.store.tasks.getById(t2Id).scopeId, status: 'done', summary: 'ok', reportedOutcome:{status:'completed',summary:'ok'}, finishedAt: new Date().toISOString() };
-      h.store.tasks.claim(h.store.tasks.getById(t2Id));
-      h.store.tasks.finish(receipt2, 'ok');
+      h.completeTask(t2Id, receipt2, 'ok');
       // First settle via reconcileOnStartup, then drain via TaskCompletionCoordinator replay
       h.missions.reconcileOnStartup();
       h.missions.onTaskSettled(h.store.tasks.getById(t2Id), receipt2, 'ok');
@@ -475,8 +481,7 @@ test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTas
       const t4Id = m4.nodes[0].taskId;
       const laterIso = new Date(Date.now() + 5000).toISOString();
       const r4 = { taskId: t4Id, scopeId: h.store.tasks.getById(t4Id).scopeId, status: 'done', summary: 'second', reportedOutcome:{status:'completed',summary:'second'}, finishedAt: laterIso };
-      h.store.tasks.claim(h.store.tasks.getById(t4Id));
-      h.store.tasks.finish(r4, 'second');
+      h.completeTask(t4Id, r4, 'second');
       h.bus.emit('task.completed', { receipt: r4, rawOutput: 'second' });
       assert.equal(h.promotion.listTempRoleCandidates().find((r) => r.roleSlug === 'title-role').latestTitle, 'A-Latest');
 
@@ -490,8 +495,7 @@ test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTas
       });
       const oldTaskId = m5.nodes[0].taskId;
       const failReceipt = { taskId: oldTaskId, scopeId: h.store.tasks.getById(oldTaskId).scopeId, status: 'failed', summary: 'internal failure', reportedOutcome:{status:'completed',summary:'internal failure'}, finishedAt: new Date().toISOString() };
-      h.store.tasks.claim(h.store.tasks.getById(oldTaskId));
-      h.store.tasks.finish(failReceipt, 'internal failure');
+      h.completeTask(oldTaskId, failReceipt, 'internal failure');
       // Reconcile retries node -> node.taskId replaced; then coordinator drains stale pending delivery
       h.missions.reconcileOnStartup();
       h.coordinator.dispose();
@@ -553,7 +557,7 @@ test('Regression P0-3, P1-1, P1-2: partial cancel converges, paused needs_human_
       });
       const nodeA = m1.nodes.find((n) => n.nodeKey === 'a');
       const nodeB = m1.nodes.find((n) => n.nodeKey === 'b');
-      h.store.tasks.updateStatus(nodeA.taskId, 'cancelled');
+      h.lifecycle.cancel(nodeA.taskId);
       h.bus.emit('task.cancelled', { taskId: nodeA.taskId });
       const d1 = h.missions.getMissionDetail(m1.mission.id);
       assert.equal(d1.mission.status, 'cancelled');
@@ -569,7 +573,8 @@ test('Regression P0-3, P1-1, P1-2: partial cancel converges, paused needs_human_
         steps: [{ nodeKey: 's1', title: 'S1', objective: 'o', workerType: 'temp', tempRole: 'r1' }],
       });
       const s1 = m2.nodes[0];
-      h.store.tasks.updateStatus(s1.taskId, 'needs_human_check', undefined, 'crash_interrupted');
+      const s1Claim = h.lifecycle.claim(h.store.tasks.getById(s1.taskId));
+      h.lifecycle.pauseForReview(s1.taskId, 'crash_interrupted', { attemptId: s1Claim.attempt.id, recovery: true });
       h.bus.emit('task.updated', { taskId: s1.taskId, scopeId: h.store.tasks.getById(s1.taskId).scopeId, status: 'needs_human_check', summary: 'interrupted' });
       assert.equal(h.missions.getMissionDetail(m2.mission.id).mission.status, 'paused');
 
@@ -851,10 +856,12 @@ test('revision: durable plan criteria, receipt evidence, real artifacts, review 
           try{db.prepare('DELETE FROM tasks WHERE id=?').run(t.id);}finally{db.close();}
           h.missions.reconcileOnStartup();
         }else if(mode==='missing-receipt'){
-          h.store.tasks.updateStatus(t.id,'done');
+          const db=new DatabaseSync(path.join(ws,'kith.db'));
+          try{db.prepare("UPDATE tasks SET status='done', receipt_json=NULL WHERE id=?").run(t.id);}finally{db.close();}
           h.missions.reconcileOnStartup();
         }else{
-          if(mode==='effect') h.store.tasks.markSideEffect(t.id);
+          const c = h.lifecycle.claim(h.store.tasks.getById(t.id));
+          if(mode==='effect') h.lifecycle.markSideEffect(t.id, c.attempt.id);
           if(['reserved','uncertain','confirmed'].includes(mode)){
             const id='act_'+t.id;
             assert.equal(h.store.actions.reserve({id,taskId:t.id,scopeId:t.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:'synthetic-'+t.id}).allowed,true);
@@ -864,8 +871,7 @@ test('revision: durable plan criteria, receipt evidence, real artifacts, review 
             status:mode==='platform-issue'||mode==='artifact-missing'||mode==='reserved'?'done':'failed',
             ...(mode==='platform-issue'?{platformIssues:[{platform:'x',status:'failed',detail:'synthetic failure'}]}:{}),
             ...(mode==='artifact-missing'?{artifactPath:`artifacts/missions/${created.mission.id}/source/fake.md`}:{})};
-          h.store.tasks.claim(h.store.tasks.getById(t.id));
-          h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+          h.lifecycle.complete(t.id, c.attempt.id, receipt, receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
         }
         const current=h.missions.getMissionDetail(created.mission.id), paused=current.nodes.find(n=>n.nodeKey==='source');
         assert.equal(current.mission.status,'paused',mode);
@@ -895,11 +901,11 @@ test('explicit worker incomplete/blocked outcomes override done receipts and ver
         const node=plan.nodes.find(n=>n.nodeKey==='source'), task=h.store.tasks.getById(node.taskId);
         const artifactPath=`artifacts/missions/${plan.mission.id}/source/partial.md`;
         fs.writeFileSync(path.join(ws,artifactPath),'Partial real result');
-        if(effect)h.store.tasks.markSideEffect(task.id);
+        const c = h.lifecycle.claim(h.store.tasks.getById(task.id));
+        if(effect)h.lifecycle.markSideEffect(task.id, c.attempt.id);
         const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker stopped normally',
           finishedAt:new Date().toISOString(),artifactPath,reportedOutcome:{status:outcome,summary:'Missing source',...(outcome==='blocked'?{blocker:'Missing source'}:{})}};
-        h.store.tasks.claim(h.store.tasks.getById(task.id));
-        h.store.tasks.finish(receipt,receipt.summary);
+        h.lifecycle.complete(task.id, c.attempt.id, receipt, receipt.summary);
         assert.deepEqual(h.store.tasks.getById(task.id).receipt.reportedOutcome,receipt.reportedOutcome);
         assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:'done',outputArtifacts:[artifactPath]}),/not safe for settlement/);
         h.bus.emit('task.completed',{receipt,rawOutput:artifactPath});
@@ -934,8 +940,7 @@ test('only trusted SQLite external outcome provenance can settle/retry a plan',a
         assert.equal(h.missions.isActiveTask(task),status==='failed_safe'&&trusted,'queued admission requires proven replay safety');
         const receipt={taskId:task.id,scopeId:task.scopeId,status:status==='confirmed'?'done':'failed',
           summary:'Synthetic outcome',reportedOutcome:{status:'completed',summary:'Synthetic outcome'},finishedAt:new Date().toISOString()};
-        h.store.tasks.claim(h.store.tasks.getById(task.id));
-        h.store.tasks.finish(receipt,receipt.summary);
+        h.completeTask(task.id, receipt, receipt.summary);
         if(!trusted){
           assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:status==='confirmed'?'done':'pending'}),/not safe for settlement/,'DB proof gate');
         }
@@ -968,8 +973,7 @@ test('new mission acceptance marker requires valid report, legacy receipts remai
         const node=plan.nodes[0],task=h.store.tasks.getById(node.taskId);
         const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker run finished',
           finishedAt:new Date().toISOString(),reportedOutcome:report};
-        h.store.tasks.claim(h.store.tasks.getById(task.id));
-        h.store.tasks.finish(receipt,receipt.summary);
+        h.completeTask(task.id, receipt, receipt.summary);
         assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:'done'}),/not safe for settlement/);
         h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
         assert.equal(h.missions.getMissionDetail(plan.mission.id).nodes[0].status,'needs_review');
@@ -978,8 +982,7 @@ test('new mission acceptance marker requires valid report, legacy receipts remai
       const lnode=legacy.nodes[0],ltask=h.store.tasks.getById(lnode.taskId),db=new DatabaseSync(path.join(ws,'kith.db'));
       try{const p=JSON.parse(ltask.payloadJson);delete p.acceptanceCriteria;db.prepare('UPDATE tasks SET payload_json=? WHERE id=?').run(JSON.stringify(p),ltask.id);}finally{db.close();}
       const receipt={taskId:ltask.id,scopeId:ltask.scopeId,status:'done',summary:'Old durable receipt',finishedAt:new Date().toISOString()};
-      h.store.tasks.claim(h.store.tasks.getById(ltask.id));
-      h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+      h.completeTask(ltask.id, receipt, receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
       assert.equal(h.missions.getMissionDetail(legacy.mission.id).nodes[0].status,'done');
     }finally{h.coordinator.dispose();h.store.close();}
   });
@@ -1010,8 +1013,7 @@ test('mission artifact ownership rejects symlink ancestors, hardlinks, directori
         assert.equal(h.store.artifacts.verifyOwnedArtifact(rel,owner),valid,mode);
         const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker run finished',artifactPath:rel,
           finishedAt:new Date().toISOString(),reportedOutcome:{status:'completed',summary:'Reported complete'}};
-        h.store.tasks.claim(h.store.tasks.getById(task.id));
-        h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:rel});
+        h.completeTask(task.id, receipt, receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:rel});
         const after=h.missions.getMissionDetail(plan.mission.id).nodes[0];
         assert.equal(after.status,valid?'done':'needs_review',mode);
         assert.deepEqual(after.outputArtifacts,valid?[rel]:[],mode);
@@ -1027,8 +1029,7 @@ test('host-detected execution failure without worker report may safely retry a b
       const plan=h.missions.createMission({title:'Retry host failure',goal:'Verify',maxRetries:1,steps:[{nodeKey:'source',title:'Source',objective:'Read',workerType:'temp',tempRole:'reader'}]});
       const node=plan.nodes[0],task=h.store.tasks.getById(node.taskId);
       const receipt={taskId:task.id,scopeId:task.scopeId,status:'failed',summary:'Provider connection failed',finishedAt:new Date().toISOString()};
-      h.store.tasks.claim(h.store.tasks.getById(task.id));
-      h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+      h.completeTask(task.id, receipt, receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
       const retry=h.missions.getMissionDetail(plan.mission.id).nodes[0];
       assert.equal(retry.attempt,2);assert.notEqual(retry.taskId,task.id);
     }finally{h.coordinator.dispose();h.store.close();}
@@ -1044,14 +1045,14 @@ test('review verifies original unknown outcome after trusted recovery without re
         {nodeKey:'next',title:'Next',objective:'Consume',workerType:'temp',tempRole:'reader',dependsOn:['source']}
       ]});
       const node=plan.nodes.find(n=>n.nodeKey==='source'),task=h.store.tasks.getById(node.taskId),id='act_'+task.id;
-      h.store.tasks.markSideEffect(task.id);
+      const c = h.lifecycle.claim(task);
+      h.lifecycle.markSideEffect(task.id, c.attempt.id);
       assert.equal(h.store.actions.reserve({id,taskId:task.id,scopeId:task.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:task.id}).allowed,true);
       assert.equal(h.store.actions.finish({actionId:id,status:'uncertain',note:'unknown'},{taskId:task.id,scopeId:task.scopeId},'reserved','adapter')?.status,'uncertain');
       const artifactPath=h.store.artifacts.offloadArtifact(task.id,'result.md','Actual output');
       const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker finished',artifactPath,
         finishedAt:new Date().toISOString(),reportedOutcome:{status:'completed',summary:'Worker reported complete'}};
-      h.store.tasks.claim(h.store.tasks.getById(task.id));
-      h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+      h.lifecycle.complete(task.id, c.attempt.id, receipt, receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
       const initial=h.missions.getMissionDetail(plan.mission.id);
       assert.equal(initial.mission.status,'paused');
       assert.equal(h.missions.reviewNode(plan.mission.id,node.id).nodes.find(n=>n.id===node.id).status,'needs_review');
@@ -1081,8 +1082,7 @@ test('external evidence must match the bound task, scope and immutable operation
         assert.equal(h.missions.isActiveTask(task),false,mode);
         const receipt={taskId:task.id,scopeId:task.scopeId,status:status==='confirmed'?'done':'failed',summary:'Worker finished',
           finishedAt:new Date().toISOString(),reportedOutcome:{status:'completed',summary:'Worker report'}};
-        h.store.tasks.claim(h.store.tasks.getById(task.id));
-        h.store.tasks.finish(receipt,receipt.summary);
+        h.completeTask(task.id, receipt, receipt.summary);
         if(mode!=='wrong-task') assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:status==='confirmed'?'done':'pending'}),/not safe for settlement/);
         h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
         const after=h.missions.getMissionDetail(plan.mission.id);

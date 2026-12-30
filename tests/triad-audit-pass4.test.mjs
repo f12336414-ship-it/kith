@@ -14,6 +14,7 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { DEFAULT_CONTEXT_SLOTS } from '../dist/kernel/context-budget.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -59,8 +60,9 @@ function makeWorkstreamHarness(ws) {
   });
   rtRef = runtime;
   runtime.start();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, tasks, workstreams, runtime,
+    bus, store, lifecycle, mem, tasks, workstreams, runtime,
     close: () => { runtime.dispose(); activity.dispose(); store.close(); },
   };
 }
@@ -107,9 +109,9 @@ test('P0: manual trigger on receipt_unavailable/effectStarted keeps needs_human_
     try {
       h.workstreams.createWorkstream({ slug: 'pub-ops', title: 'Pub Ops', autonomy: 'full' });
       const { task: orig } = h.runtime.triggerStep('pub-ops', { source: 'user', actor: 'user', summary: 'Publish post' });
-      h.store.tasks.claim(orig);
-      h.store.tasks.markSideEffect(orig.id);
-      h.store.tasks.updateStatus(orig.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const oClaim = h.lifecycle.claim(orig);
+      h.lifecycle.markSideEffect(orig.id, oClaim.attempt.id);
+      h.lifecycle.pauseForReview(orig.id, 'receipt_unavailable', { attemptId: oClaim.attempt.id, recovery: true });
 
       h.tasks.reconcileOnStartup();
       h.runtime.recoverInterruptedOnStartup();
@@ -128,8 +130,8 @@ test('P0: manual trigger on receipt_unavailable/effectStarted keeps needs_human_
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
 
       // Simulate replacement failing -> original must still survive restart!
-      h.store.tasks.claim(r1.task);
-      h.store.tasks.finish({ taskId: r1.task.id, scopeId: 'ws:pub-ops', status: 'failed', summary: 'network down', finishedAt: new Date().toISOString() });
+      const r1Claim = h.lifecycle.claim(r1.task);
+      h.lifecycle.complete(r1.task.id, r1Claim.attempt.id, { taskId: r1.task.id, scopeId: 'ws:pub-ops', status: 'failed', summary: 'network down', finishedAt: new Date().toISOString() });
       h.tasks.reconcileOnStartup();
       h.runtime.recoverInterruptedOnStartup();
       const humanChecks = h.store.tasks.listActive().filter((t) => t.status === 'needs_human_check');
@@ -140,10 +142,10 @@ test('P0: manual trigger on receipt_unavailable/effectStarted keeps needs_human_
       const r2 = h.runtime.triggerStep('pub-ops', { source: 'user', actor: 'user', summary: '' });
       assert.equal(r2.accepted, true);
       assert.equal(JSON.parse(r2.task.payloadJson).supersedesTaskId, orig.id);
-      h.store.tasks.claim(r2.task);
+      const r2Claim = h.lifecycle.claim(r2.task);
       const doneAt = new Date().toISOString();
       const r2Done = { taskId: r2.task.id, scopeId: 'ws:pub-ops', status: 'done', summary: 'reconciled ok', finishedAt: doneAt };
-      h.store.tasks.finish(r2Done);
+      h.lifecycle.complete(r2.task.id, r2Claim.attempt.id, r2Done);
       h.runtime.onTaskCompleted(r2.task, r2Done);
       await Promise.resolve();
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
@@ -167,11 +169,11 @@ test('P0: manual trigger with two interrupted loop tasks never bulk-cancels both
         kind: 'workstream-step', title: 'Effect step', project: 'dual-ops', scopeId: 'ws:dual-ops',
         sideEffect: true, payload: { project: 'dual-ops', autonomy: 'full', trigger: { source: 'user', summary: 'eff' } },
       }).task;
-      h.store.tasks.claim(tAppr);
-      h.store.tasks.updateStatus(tAppr.id, 'needs_human_check', undefined, 'approval_interrupted');
-      h.store.tasks.claim(tEff);
-      h.store.tasks.markSideEffect(tEff.id);
-      h.store.tasks.updateStatus(tEff.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const aClaim = h.lifecycle.claim(tAppr);
+      h.lifecycle.pauseForReview(tAppr.id, 'approval_interrupted', { attemptId: aClaim.attempt.id, recovery: true });
+      const eClaim = h.lifecycle.claim(tEff);
+      h.lifecycle.markSideEffect(tEff.id, eClaim.attempt.id);
+      h.lifecycle.pauseForReview(tEff.id, 'receipt_unavailable', { attemptId: eClaim.attempt.id, recovery: true });
 
       const trig = h.runtime.triggerStep('dual-ops', { source: 'user', actor: 'user', summary: '' });
       assert.equal(trig.accepted, true);
@@ -183,10 +185,10 @@ test('P0: manual trigger with two interrupted loop tasks never bulk-cancels both
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
       assert.equal(h.store.tasks.getById(tEff.id).status, 'needs_human_check');
 
-      h.store.tasks.claim(trig.task);
+      const trigClaim = h.lifecycle.claim(trig.task);
       const doneAt = new Date().toISOString();
       const trigDone = { taskId: trig.task.id, scopeId: 'ws:dual-ops', status: 'done', summary: 'checked', finishedAt: doneAt };
-      h.store.tasks.finish(trigDone);
+      h.lifecycle.complete(trig.task.id, trigClaim.attempt.id, trigDone);
       h.runtime.onTaskCompleted(trig.task, trigDone);
       await Promise.resolve();
       assert.equal(h.store.tasks.getById(tEff.id).status, 'needs_human_check');
@@ -316,16 +318,16 @@ test('P0 pass5 (PROBE A): failed reconcile_readonly with ECONNRESET stays read-o
     try {
       h.workstreams.createWorkstream({ slug: 'esc-ws', title: 'Esc WS', autonomy: 'full' });
       const { task: orig } = h.runtime.triggerStep('esc-ws', { source: 'user', actor: 'user', summary: 'publish post' });
-      h.store.tasks.claim(orig);
-      h.store.tasks.markSideEffect(orig.id);
+      const oClaim = h.lifecycle.claim(orig);
+      h.lifecycle.markSideEffect(orig.id, oClaim.attempt.id);
       h.tasks.reconcileOnStartup();
       h.runtime.recoverInterruptedOnStartup();
 
       const rec1 = h.workstreams.getWorkstream('esc-ws').recentRuns[0];
       assert.equal(JSON.parse(rec1.payloadJson).recoveryMode, 'reconcile_readonly');
-      h.store.tasks.claim(rec1);
+      const rec1Claim = h.lifecycle.claim(rec1);
       const f1 = { taskId: rec1.id, scopeId: 'ws:esc-ws', status: 'failed', summary: 'ECONNRESET during reconcile', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(f1);
+      h.lifecycle.complete(rec1.id, rec1Claim.attempt.id, f1);
       h.runtime.onTaskCompleted(h.store.tasks.getById(rec1.id), f1, '');
 
       const pending1 = h.store.schedule.pendingActions().filter((a) => a.slug === 'esc-ws');
@@ -338,9 +340,9 @@ test('P0 pass5 (PROBE A): failed reconcile_readonly with ECONNRESET stays read-o
       const r2 = h.runtime.triggerStep('esc-ws', { source: 'retry', recoveryMode: 'reconcile_readonly', autonomyLimit: 'manual', retryCount: 2, summary: 'final read-only check' });
       assert.equal(r2.accepted, true);
       assert.equal(r2.task.sideEffect, false);
-      h.store.tasks.claim(r2.task);
+      const r2Claim = h.lifecycle.claim(r2.task);
       const f2 = { taskId: r2.task.id, scopeId: 'ws:esc-ws', status: 'failed', summary: 'ECONNRESET again', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(f2);
+      h.lifecycle.complete(r2.task.id, r2Claim.attempt.id, f2);
       h.runtime.onTaskCompleted(h.store.tasks.getById(r2.task.id), f2, '');
       assert.equal(h.store.schedule.getCircuit('esc-ws')?.reason, 'effect_started');
       assert.equal(h.store.schedule.pendingActions().filter((a) => a.slug === 'esc-ws' && a.key.startsWith('half_open:')).length, 0);
@@ -355,18 +357,18 @@ test('P1 pass5 (PROBE B/C/D): waitFor=user persists until done settlement, and n
       // PROBE B/C
       h.workstreams.createWorkstream({ slug: 'wait-ws', title: 'Wait WS', autonomy: 'full' });
       const { task: tEff } = h.runtime.triggerStep('wait-ws', { source: 'user', actor: 'user', summary: 'pub' });
-      h.store.tasks.claim(tEff);
-      h.store.tasks.markSideEffect(tEff.id);
-      h.store.tasks.updateStatus(tEff.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const eClaim = h.lifecycle.claim(tEff);
+      h.lifecycle.markSideEffect(tEff.id, eClaim.attempt.id);
+      h.lifecycle.pauseForReview(tEff.id, 'receipt_unavailable', { attemptId: eClaim.attempt.id, recovery: true });
       h.workstreams.updateWorkstream('wait-ws', { waitFor: 'user', waitReason: '回执缺失待核对' });
 
       const retry1 = h.runtime.triggerStep('wait-ws', { source: 'user', actor: 'user', summary: '' });
       assert.equal(retry1.accepted, true);
       assert.equal(h.workstreams.getWorkstream('wait-ws').waitFor, 'user');
-      h.store.tasks.claim(retry1.task);
+      const r1Claim = h.lifecycle.claim(retry1.task);
       const doneAt = new Date().toISOString();
       const retryDone = { taskId: retry1.task.id, scopeId: 'ws:wait-ws', status: 'done', summary: 'reconciled', finishedAt: doneAt };
-      h.store.tasks.finish(retryDone);
+      h.lifecycle.complete(retry1.task.id, r1Claim.attempt.id, retryDone);
       h.runtime.onTaskCompleted(retry1.task, retryDone);
       await Promise.resolve();
       assert.equal(h.store.tasks.getById(tEff.id).status, 'needs_human_check');
@@ -379,8 +381,8 @@ test('P1 pass5 (PROBE B/C/D): waitFor=user persists until done settlement, and n
       h.workstreams.createWorkstream({ slug: 'mix-ws', title: 'Mix WS', autonomy: 'full' });
       const tLoop = h.tasks.dispatchTask({ kind: 'workstream-step', title: 'Loop', project: 'mix-ws', scopeId: 'ws:mix-ws', sideEffect: true, payload: { project: 'mix-ws', autonomy: 'full' } }).task;
       const tRes = h.tasks.dispatchTask({ kind: 'research', title: 'Res', project: 'mix-ws', scopeId: 'ws:mix-ws', sideEffect: true, payload: { project: 'mix-ws' } }).task;
-      h.store.tasks.claim(tLoop); h.store.tasks.updateStatus(tLoop.id, 'needs_human_check', undefined, 'approval_interrupted');
-      h.store.tasks.claim(tRes); h.store.tasks.markSideEffect(tRes.id); h.store.tasks.updateStatus(tRes.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const lClaim = h.lifecycle.claim(tLoop); h.lifecycle.pauseForReview(tLoop.id, 'approval_interrupted', { attemptId: lClaim.attempt.id, recovery: true });
+      const resClaim = h.lifecycle.claim(tRes); h.lifecycle.markSideEffect(tRes.id, resClaim.attempt.id); h.lifecycle.pauseForReview(tRes.id, 'receipt_unavailable', { attemptId: resClaim.attempt.id, recovery: true });
       const m = h.runtime.triggerStep('mix-ws', { source: 'user', actor: 'user', summary: '' });
       assert.equal(m.accepted, true);
       assert.equal(m.task.sideEffect, false);

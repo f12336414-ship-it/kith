@@ -9,6 +9,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
 import { MemoryHttpClient } from '../dist/adapters/memory/memory-http-client.js';
 import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { resolveMemoryServiceDist } from './helpers/memory-service-root.mjs';
 
 const { MemoryCoreStore } = await import(resolveMemoryServiceDist('store.js'));
@@ -315,8 +316,9 @@ test('workstreams.work_id persists across content updates and mission hooks enqu
     );
     const m1Task = makeTask({ id: 'task_m1', kind:'mission-step', originKind:'mission', capabilityCeiling:{origin:'mission',autonomy:'manual',missionId:'mis_1',missionNodeId:'node_1',delegationDepth:1}, scopeId: 'ws:growth', idempotencyKey: 'mis:mis_1:n1:a1', createdAt: now, updatedAt: now });
     store.missions.bindNodeTaskInTx('node_1', 1, m1Task);
-    store.tasks.claim(m1Task);
-    store.tasks.finish({taskId:'task_m1',scopeId:'ws:growth',status:'done',summary:'Draft complete',finishedAt:now});
+    const lifecycle = new TaskLifecycleService(store.tasks);
+    const m1Claim = lifecycle.claim(m1Task);
+    lifecycle.complete('task_m1', m1Claim.attempt.id, {taskId:'task_m1',scopeId:'ws:growth',status:'done',summary:'Draft complete',finishedAt:now});
     store.missions.settleNodeAttempt({ nodeId: 'node_1', expectedTaskId: 'task_m1', status: 'done', outputSummary: 'Draft complete' });
     store.missions.updateMissionStatus('mis_1', 'done', { summary: 'All done' });
 

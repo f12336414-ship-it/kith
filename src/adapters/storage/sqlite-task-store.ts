@@ -1,9 +1,19 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { hasWorkerModelRequest, type WorkerAssignment } from '../../contracts/worker-types.js';
-import { reserveWorkerAttemptInTx } from './sqlite-worker-store.js';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import {
+  applyAttemptMutationInTx,
+  getActiveAttemptInTx,
+  getAttemptByIdInTx,
+  listTaskAttemptsInTx,
+} from './sqlite-worker-store.js';
 import { sanitizeMemoryDelegationLineage, type MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import type { TaskRepo } from '../../contracts/ports.js';
-import type { TaskRecord, TaskStatus, TaskReceipt, TaskHumanCheckReason } from '../../contracts/types.js';
+import {
+  TaskTransitionError,
+  type TaskAttemptRecord,
+  type TaskTransitionPlan,
+  type TaskTransitionResult,
+} from '../../contracts/task-lifecycle.js';
+import type { TaskRecord, TaskStatus, TaskReceipt } from '../../contracts/types.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { mapTaskRow } from './sqlite-schema.js';
 import { sliceMailGrantInTx } from './sqlite-mail-mandates.js';
@@ -67,11 +77,103 @@ export function createTaskInTx(db: DatabaseSync, task: TaskRecord, workspaceDir?
   }
 }
 
+export function applyTaskTransitionInTx(
+  db: DatabaseSync,
+  taskId: string,
+  plan: TaskTransitionPlan,
+  now: string,
+  workspaceDir?: string,
+): TaskTransitionResult {
+  const currentRow = db.prepare(SELECT_TASKS + ' WHERE id = ?').get(taskId) as Record<string, unknown> | undefined;
+  if (!currentRow) throw new TaskTransitionError('TASK_NOT_FOUND', `Task ${taskId} not found`);
+  const current = mapTaskRow(currentRow);
+  if ((current.stateVersion ?? 1) !== plan.expectedVersion) {
+    throw new TaskTransitionError('VERSION_CONFLICT', `Task ${taskId} stateVersion mismatch`);
+  }
+  if (TERMINAL_STATUSES.has(current.status)) {
+    throw new TaskTransitionError('TERMINAL_STATE', `Task ${taskId} is already terminal (${current.status})`);
+  }
+  if (current.status !== plan.expectedStatus) {
+    throw new TaskTransitionError('VERSION_CONFLICT', `Task ${taskId} status mismatch (${current.status} != ${plan.expectedStatus})`);
+  }
+  if (plan.expectedActiveAttemptId !== undefined && (current.activeAttemptId ?? null) !== plan.expectedActiveAttemptId) {
+    throw new TaskTransitionError('STALE_ATTEMPT', `Task ${taskId} active attempt mismatch`);
+  }
+  if (plan.receipt && current.receipt) {
+    throw new TaskTransitionError('RECEIPT_EXISTS', `Task ${taskId} already has a receipt`);
+  }
+
+  const { resolvedAssignment, touchedAttemptId } = applyAttemptMutationInTx(db, current, plan, now);
+  const setClauses = [
+    'status = ?',
+    'state_version = state_version + 1',
+    'active_attempt_id = ?',
+    'attempt_seq = COALESCE(?, attempt_seq)',
+    'human_check_reason = ?',
+    'payload_json = COALESCE(?, payload_json)',
+    'side_effect = COALESCE(?, side_effect)',
+    'receipt_json = COALESCE(?, receipt_json)',
+    'updated_at = ?',
+  ];
+  const params: SQLInputValue[] = [
+    plan.nextStatus,
+    plan.nextActiveAttemptId,
+    plan.nextAttemptSeq ?? null,
+    plan.humanCheckReason,
+    plan.payloadJson ?? null,
+    plan.sideEffect !== undefined ? (plan.sideEffect ? 1 : 0) : null,
+    plan.receipt ? JSON.stringify(plan.receipt) : null,
+    now,
+  ];
+  if (plan.clearWorkerAssignment) {
+    setClauses.push('worker_assignment_json = ?');
+    params.push(null);
+  } else if (resolvedAssignment !== undefined) {
+    setClauses.push('worker_assignment_json = ?');
+    params.push(resolvedAssignment ? JSON.stringify(resolvedAssignment) : null);
+  } else if (plan.workerAssignment !== undefined) {
+    setClauses.push('worker_assignment_json = ?');
+    params.push(plan.workerAssignment ? JSON.stringify(plan.workerAssignment) : null);
+  }
+
+  const whereClauses = ['id = ?', 'status = ?', 'state_version = ?'];
+  params.push(taskId, plan.expectedStatus, plan.expectedVersion);
+  if (plan.expectedActiveAttemptId !== undefined) {
+    whereClauses.push('active_attempt_id IS ?');
+    params.push(plan.expectedActiveAttemptId);
+  }
+  if (plan.receipt) whereClauses.push('receipt_json IS NULL');
+
+  const updRes = db.prepare(`UPDATE tasks SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' AND ')}`).run(...params);
+  if (Number(updRes.changes) !== 1) {
+    throw new TaskTransitionError('VERSION_CONFLICT', `Task ${taskId} CAS transition rejected`);
+  }
+
+  if (plan.enqueueDelivery && plan.receipt) {
+    db.prepare('INSERT INTO pending_task_deliveries (task_id, raw_output, attempt_id) VALUES (?, ?, ?)').run(
+      taskId,
+      plan.receipt.artifactPath ? null : plan.rawOutput ?? null,
+      plan.receipt.attemptId ?? touchedAttemptId ?? null,
+    );
+  }
+
+  const updatedTask = mapTaskRow(db.prepare(SELECT_TASKS + ' WHERE id = ?').get(taskId) as Record<string, unknown>);
+  if (plan.outboxKind !== 'none') {
+    enqueueTaskOutboxInTx(db, updatedTask, plan.outboxKind, {
+      workspaceDir,
+      rawOutput: plan.rawOutput,
+      occurredAt: plan.outboxKind === 'receipt' ? (plan.receipt?.finishedAt || now) : now,
+    });
+  }
+  const attempt = touchedAttemptId ? getAttemptByIdInTx(db, touchedAttemptId) : getActiveAttemptInTx(db, taskId);
+  return { task: updatedTask, attempt, changed: true };
+}
+
 export class SqliteTaskStore implements TaskRepo {
   constructor(
     private readonly db: DatabaseSync,
     private readonly archived?: (scope: string, key: string) => TaskRecord | null,
-    private readonly workspaceDir?: string
+    private readonly workspaceDir?: string,
   ) {}
 
   create(task: TaskRecord): void {
@@ -91,71 +193,43 @@ export class SqliteTaskStore implements TaskRepo {
   }
 
   findByActiveIdempotencyKey(key: string, scopeId = 'main'): TaskRecord | null {
-    const row = this.db
-      .prepare(
-        `${SELECT_TASKS}
-         WHERE scope_id = ? AND idempotency_key = ?
-           AND status IN ('queued', 'running', 'waiting_approval', 'needs_human_check', 'done')
-         LIMIT 1`
-      )
-      .get(scopeId, key) as Record<string, unknown> | undefined;
+    const row = this.db.prepare(
+      `${SELECT_TASKS} WHERE scope_id = ? AND idempotency_key = ? AND status IN ('queued', 'running', 'waiting_approval', 'needs_human_check', 'done') LIMIT 1`
+    ).get(scopeId, key) as Record<string, unknown> | undefined;
     return row ? mapTaskRow(row) : this.archived?.(scopeId, key) ?? null;
   }
 
-  claim(task: TaskRecord, assignment?: WorkerAssignment): boolean {
-    this.db.exec('BEGIN IMMEDIATE');
+  runTransitionTx(
+    taskId: string,
+    decide: (current: TaskRecord, activeAttempt: TaskAttemptRecord | null, now: string) => TaskTransitionPlan | null,
+  ): TaskTransitionResult {
+    this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const durable=this.getById(task.id), now=new Date().toISOString();
-      if (!durable || durable.status!=='queued' || durable.scopeId!==(task.scopeId??'main') || durable.kind!==task.kind) {this.db.exec('ROLLBACK');return false;}
-      let actual: WorkerAssignment | null = null;
-      if (assignment) {
-        actual=reserveWorkerAttemptInTx(this.db,durable,task,assignment,now);
-        if (!actual) {this.db.exec('ROLLBACK');return false;}
-      } else if (hasWorkerModelRequest(durable)||hasWorkerModelRequest(task)) {this.db.exec('ROLLBACK');return false;}
-      const changed=this.db.prepare(`UPDATE tasks SET status='running', human_check_reason=NULL, payload_json=?, side_effect=?, updated_at=?, worker_assignment_json=?
-        WHERE id=? AND status='queued'`).run(task.payloadJson, task.sideEffect?1:0,now,actual?JSON.stringify(actual):null,task.id).changes===1;
-      this.db.exec(changed?'COMMIT':'ROLLBACK');
-      if(changed)task.workerAssignment=actual??undefined;
-      return changed;
-    }catch(err){this.db.exec('ROLLBACK');throw err;}
-  }
-
-  markSideEffect(id: string): void {
-    this.db.prepare('UPDATE tasks SET side_effect = 1, effect_started = 1 WHERE id = ?').run(id);
-  }
-
-  finish(receipt: TaskReceipt, rawOutput?: string): void {
-    if (!TERMINAL_STATUSES.has(receipt.status)) {
-      throw new Error(`Invalid terminal receipt status: ${receipt.status}`);
-    }
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const task = this.getById(receipt.taskId);
-      if (!task || task.status !== 'running' || task.receipt) throw new Error('Task no longer running');
-      const scopedReceipt: TaskReceipt = { ...receipt, scopeId: task.scopeId };
+      const current = this.getById(taskId);
+      if (!current) throw new TaskTransitionError('TASK_NOT_FOUND', `Task ${taskId} not found`);
+      const activeAttempt = getActiveAttemptInTx(this.db, taskId);
       const now = new Date().toISOString();
-      const res = this.db
-        .prepare(
-          `UPDATE tasks SET status = ?, human_check_reason = NULL, receipt_json = ?, updated_at = ?
-           WHERE id = ? AND status = 'running' AND receipt_json IS NULL`
-        )
-        .run(receipt.status, JSON.stringify(scopedReceipt), now, task.id);
-      if (Number(res.changes) !== 1) throw new Error('Task no longer running');
-      enqueueTaskOutboxInTx(
-        this.db,
-        { ...task, status: receipt.status, receipt: scopedReceipt, updatedAt: now },
-        'receipt',
-        { workspaceDir: this.workspaceDir, rawOutput, occurredAt: receipt.finishedAt || now }
-      );
-      if (receipt.status === 'done' || receipt.status === 'failed') {
-        this.db.prepare('INSERT INTO pending_task_deliveries (task_id, raw_output) VALUES (?, ?)')
-          .run(task.id, receipt.artifactPath ? null : rawOutput ?? null);
+      const plan = decide(current, activeAttempt, now);
+      if (!plan) {
+        this.db.exec('COMMIT;');
+        return { task: current, attempt: activeAttempt, changed: false };
       }
-      this.db.exec('COMMIT');
+      const result = applyTaskTransitionInTx(this.db, taskId, plan, now, this.workspaceDir);
+      this.db.exec('COMMIT;');
+      return result;
     } catch (err) {
-      try { this.db.exec('ROLLBACK'); } catch {}
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
+  }
+
+  markSideEffect(id: string, attemptId?: string): boolean {
+    const res = attemptId !== undefined
+      ? this.db
+          .prepare("UPDATE tasks SET side_effect = 1, effect_started = 1 WHERE id = ? AND active_attempt_id = ? AND status IN ('running', 'waiting_approval')")
+          .run(id, attemptId)
+      : this.db.prepare('UPDATE tasks SET side_effect = 1, effect_started = 1 WHERE id = ?').run(id);
+    return Number(res.changes) === 1;
   }
 
   listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }> {
@@ -175,80 +249,38 @@ export class SqliteTaskStore implements TaskRepo {
   }
 
   list(limit = 50): TaskRecord[] {
-    const rows = this.db.prepare(SELECT_TASKS + ' ORDER BY updated_at DESC, rowid DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
-    return rows.map(mapTaskRow);
+    return (this.db.prepare(SELECT_TASKS + ' ORDER BY updated_at DESC, rowid DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>).map(mapTaskRow);
   }
 
   listProgressTasks(): TaskRecord[] {
-    return this.db.prepare(`${SELECT_TASKS}
-      WHERE status IN ('queued','running','waiting_approval','needs_human_check') OR pending
-      ORDER BY updated_at DESC`).all().map(mapTaskRow);
+    return (this.db.prepare(`${SELECT_TASKS} WHERE status IN ('queued','running','waiting_approval','needs_human_check') OR pending ORDER BY updated_at DESC`).all() as Array<Record<string, unknown>>).map(mapTaskRow);
   }
 
   listActive(): TaskRecord[] {
-    const rows = this.db
-      .prepare(
-        `${SELECT_TASKS}
-         WHERE status IN ('queued', 'running', 'waiting_approval', 'needs_human_check')
-         ORDER BY updated_at DESC`
-      )
-      .all() as Array<Record<string, unknown>>;
-    return rows.map(mapTaskRow);
+    return (this.db.prepare(`${SELECT_TASKS} WHERE status IN ('queued', 'running', 'waiting_approval', 'needs_human_check') ORDER BY updated_at DESC`).all() as Array<Record<string, unknown>>).map(mapTaskRow);
   }
 
-  updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void {
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      const current = this.getById(id);
-      if (!current) {
-        this.db.exec('ROLLBACK;');
-        return;
-      }
-      if (TERMINAL_STATUSES.has(current.status)) {
-        throw new Error(`Cannot overwrite terminal task ${id} (${current.status} -> ${status})`);
-      }
-      const protectReceipt = receiptJson !== undefined || status === 'done' || status === 'failed';
-      if (protectReceipt && current.receipt) {
-        throw new Error(`Cannot overwrite existing receipt on task ${id}`);
-      }
-      const now = new Date().toISOString();
-      const reason = status === 'needs_human_check' ? (humanCheckReason ?? null) : null;
-      const receiptGuard = protectReceipt ? ' AND receipt_json IS NULL' : '';
-      const res = receiptJson !== undefined
-        ? this.db
-          .prepare(
-            `UPDATE tasks SET status = ?, human_check_reason = ?, receipt_json = ?, updated_at = ?
-             WHERE id = ? AND status NOT IN ('done', 'failed', 'cancelled')${receiptGuard}`
-          )
-          .run(status, reason, receiptJson, now, id)
-        : this.db
-          .prepare(
-            `UPDATE tasks SET status = ?, human_check_reason = ?, updated_at = ?
-             WHERE id = ? AND status NOT IN ('done', 'failed', 'cancelled')${receiptGuard}`
-          )
-          .run(status, reason, now, id);
-      if (Number(res.changes) !== 1) throw new Error(`Task ${id} status update rejected`);
-      const updated = this.getById(id);
-      if (updated) {
-        enqueueTaskOutboxInTx(this.db, updated, 'status', { workspaceDir: this.workspaceDir, occurredAt: now });
-      }
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      try { this.db.exec('ROLLBACK;'); } catch {}
-      throw err;
-    }
-  }
-
-  updateCheckpoint(id: string, checkpointJson: string): void {
-    this.db
-      .prepare('UPDATE tasks SET checkpoint_json = ?, updated_at = ? WHERE id = ?')
-      .run(checkpointJson, new Date().toISOString(), id);
+  updateCheckpoint(id: string, checkpointJson: string, attemptId?: string): boolean {
+    const now = new Date().toISOString();
+    const res = attemptId !== undefined
+      ? this.db
+          .prepare("UPDATE tasks SET checkpoint_json = ?, updated_at = ? WHERE id = ? AND active_attempt_id = ? AND status IN ('running', 'waiting_approval')")
+          .run(checkpointJson, now, id, attemptId)
+      : this.db.prepare('UPDATE tasks SET checkpoint_json = ?, updated_at = ? WHERE id = ?').run(checkpointJson, now, id);
+    return Number(res.changes) === 1;
   }
 
   updateExecutionLineage(id: string, lineage: MemoryDelegationLineage | null): void {
     const clean = sanitizeMemoryDelegationLineage(lineage);
-    this.db
-      .prepare('UPDATE tasks SET execution_lineage_json = ?, updated_at = ? WHERE id = ?')
+    this.db.prepare('UPDATE tasks SET execution_lineage_json = ?, updated_at = ? WHERE id = ?')
       .run(clean ? JSON.stringify(clean) : null, new Date().toISOString(), id);
+  }
+
+  listAttempts(taskId: string): TaskAttemptRecord[] {
+    return listTaskAttemptsInTx(this.db, taskId);
+  }
+
+  getActiveAttempt(taskId: string): TaskAttemptRecord | null {
+    return getActiveAttemptInTx(this.db, taskId);
   }
 }

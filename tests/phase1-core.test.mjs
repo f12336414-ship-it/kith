@@ -20,6 +20,7 @@ import { buildPartnerBootstrapPrompt, shouldRotateSession } from '../dist/kernel
 import { redactSecrets, shouldOffloadArtifact } from '../dist/kernel/dlp.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function makeWritableTree(target) {
@@ -95,8 +96,9 @@ test('SqliteStorage configures WAL + incremental vacuum, dedupes tasks, offloads
     seedSys('sys_old_fail', 'failed', oldIso);
     seedSys('sys_fresh', 'done', nowIso);
     const wsOld = tasks.dispatchTask({ kind: 'workstream-step', project: 'blog-ops', title: 'ws old', payload: { project: 'blog-ops' } }).task;
-    store.tasks.claim(wsOld);
-    store.tasks.finish({ taskId: wsOld.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: oldIso });
+    const lifecycle = new TaskLifecycleService(store.tasks);
+    const wsClaim = lifecycle.claim(wsOld);
+    lifecycle.complete(wsOld.id, wsClaim.attempt.id, { taskId: wsOld.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: oldIso });
 
     const maint0 = store.maintenance.runMaintenance();
     assert.deepEqual(maint0, { checkpointed: true, vacuumed: true, optimized: true, prunedSystemTasks: 1 });

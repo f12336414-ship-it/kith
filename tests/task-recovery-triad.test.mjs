@@ -11,6 +11,7 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -72,8 +73,9 @@ function makeHarness(ws, opts = {}) {
     deliverFallback: () => {},
   });
   coordinator.start();
+  const lifecycle = new TaskLifecycleService(store.tasks);
   return {
-    bus, store, mem, tasks: baseTasks, proactive, activity, workstreams, runtime, coordinator,
+    bus, store, lifecycle, mem, tasks: baseTasks, proactive, activity, workstreams, runtime, coordinator,
     close() {
       coordinator.dispose();
       runtime.dispose();
@@ -98,8 +100,8 @@ test('P0: two independent research tasks killed in same full workstream both sta
         kind: 'research', title: '生成月报', project: 'report-ws', scopeId: 'ws:report-ws',
         sideEffect: true, payload: { project: 'report-ws' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.claim(weekly);
-      h.store.tasks.claim(monthly);
+      h.lifecycle.claim(weekly);
+      h.lifecycle.claim(monthly);
 
       h.tasks.reconcileOnStartup();
       const recovered = h.runtime.recoverInterruptedOnStartup();
@@ -124,7 +126,8 @@ test('P1: unrelated research completion does not cancel approval_interrupted tas
         kind: 'social-interact', title: '回复邮件与评论', project: 'ops', scopeId: 'ws:ops',
         sideEffect: true, payload: { project: 'ops' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(approvalTask.id, 'needs_human_check', undefined, 'approval_interrupted');
+      const aClaim = h.lifecycle.claim(approvalTask);
+      h.lifecycle.pauseForReview(approvalTask.id, 'approval_interrupted', { attemptId: aClaim.attempt.id, recovery: true });
       await delay(10);
 
       // 1) Live task.completed for unrelated research task
@@ -132,9 +135,9 @@ test('P1: unrelated research completion does not cancel approval_interrupted tas
         kind: 'research', title: '巡检竞品动态', project: 'ops', scopeId: 'ws:ops',
         sideEffect: false, payload: { project: 'ops' },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.claim(liveResearch);
+      const lClaim = h.lifecycle.claim(liveResearch);
       const liveReceipt = { taskId: liveResearch.id, scopeId: 'ws:ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(liveReceipt);
+      h.lifecycle.complete(liveResearch.id, lClaim.attempt.id, liveReceipt);
       h.bus.emit('task.completed', { receipt: liveReceipt, rawOutput: 'ok' });
       await delay(20);
 
@@ -161,8 +164,8 @@ test('P1: manual triggerStep dispatches before cancelling and keeps needs_human_
     try {
       h.workstreams.createWorkstream({ slug: 'manual-ops', title: 'Manual Ops', autonomy: 'full' });
       const { task: orig } = h.runtime.triggerStep('manual-ops', { source: 'user', actor: 'user', summary: 'Initial step' });
-      h.store.tasks.claim(orig);
-      h.store.tasks.updateStatus(orig.id, 'waiting_approval');
+      const oClaim = h.lifecycle.claim(orig);
+      h.lifecycle.requestApproval(orig.id, oClaim.attempt.id);
       h.tasks.reconcileOnStartup();
 
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
@@ -181,17 +184,17 @@ test('P1: manual triggerStep dispatches before cancelling and keeps needs_human_
       assert.equal(firstRetry.accepted, true);
       assert.equal(JSON.parse(firstRetry.task.payloadJson).supersedesTaskId, orig.id);
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
-      h.store.tasks.claim(firstRetry.task);
-      h.store.tasks.finish({ taskId: firstRetry.task.id, scopeId: 'ws:manual-ops', status: 'failed', summary: 'boom', finishedAt: new Date().toISOString() });
+      const r1Claim = h.lifecycle.claim(firstRetry.task);
+      h.lifecycle.complete(firstRetry.task.id, r1Claim.attempt.id, { taskId: firstRetry.task.id, scopeId: 'ws:manual-ops', status: 'failed', summary: 'boom', finishedAt: new Date().toISOString() });
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
 
       const secondRetry = h.runtime.triggerStep('manual-ops', { source: 'user', actor: 'user', summary: 'Retry step ok' });
       assert.equal(secondRetry.accepted, true);
       assert.equal(JSON.parse(secondRetry.task.payloadJson).supersedesTaskId, orig.id);
-      h.store.tasks.claim(secondRetry.task);
+      const r2Claim = h.lifecycle.claim(secondRetry.task);
       const doneAt = new Date().toISOString();
       const doneReceipt = { taskId: secondRetry.task.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'recovered', finishedAt: doneAt };
-      h.store.tasks.finish(doneReceipt);
+      h.lifecycle.complete(secondRetry.task.id, r2Claim.attempt.id, doneReceipt);
       h.runtime.onTaskCompleted(secondRetry.task, doneReceipt);
       await Promise.resolve();
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
@@ -213,8 +216,8 @@ test('P0/P1: fault isolation recovers workstream 2 when workstream 1 throws and 
       h.workstreams.createWorkstream({ slug: 'ws-ok', title: 'WS Ok', autonomy: 'full' });
       const { task: tFail } = h.runtime.triggerStep('ws-fail', { source: 'user', summary: 'Step A' });
       const { task: tOk } = h.runtime.triggerStep('ws-ok', { source: 'user', summary: 'Step B' });
-      h.store.tasks.claim(tFail);
-      h.store.tasks.claim(tOk);
+      h.lifecycle.claim(tFail);
+      h.lifecycle.claim(tOk);
 
       h.tasks.reconcileOnStartup();
       failSlug = 'ws-fail';
@@ -247,8 +250,8 @@ test('P0: multiple interrupted workstream-steps never bulk-cancel sibling via st
         kind: 'workstream-step', title: 'Newer step', project: 'dup-ws', scopeId: 'ws:dup-ws',
         sideEffect: true, payload: { project: 'dup-ws', autonomy: 'full', trigger: { source: 'user', summary: 'newer' } },
       }).task;
-      h.store.tasks.claim(older);
-      h.store.tasks.claim(newer);
+      h.lifecycle.claim(older);
+      h.lifecycle.claim(newer);
 
       h.tasks.reconcileOnStartup();
       assert.equal(h.store.tasks.getById(older.id).status, 'needs_human_check');

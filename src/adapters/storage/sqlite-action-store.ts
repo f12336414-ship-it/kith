@@ -25,6 +25,7 @@ function mapActionRow(row: Record<string, unknown>): ExternalActionRecord {
   return {
     id: String(row.id),
     taskId: typeof row.task_id === 'string' ? row.task_id : undefined,
+    attemptId: typeof row.attempt_id === 'string' && row.attempt_id ? row.attempt_id : undefined,
     scopeId: String(row.scope_id ?? 'main'),
     platform: String(row.platform),
     account: String(row.account),
@@ -69,8 +70,8 @@ export class SqliteActionStore implements ExternalActionRepo {
     const now = new Date().toISOString();
     const insStmt = this.db.prepare(
       `INSERT INTO external_actions
-       (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, target_key, publish_intent_id, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`,
+       (id, task_id, attempt_id, scope_id, platform, account, action_type, content_hash, title, target_hint, target_key, publish_intent_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`,
     );
 
     this.db.exec('BEGIN IMMEDIATE;');
@@ -90,6 +91,7 @@ export class SqliteActionStore implements ExternalActionRepo {
       insStmt.run(
         entry.id,
         entry.taskId ?? null,
+        entry.attemptId ?? null,
         entry.scopeId || 'main',
         entry.platform,
         entry.account,

@@ -8,13 +8,12 @@ import type {
   LessonRecord,
   LessonStatus,
   LessonUpsertInput,
-  TaskHumanCheckReason,
   TaskRecord,
   TaskReceipt,
-  TaskStatus,
   UsageRecord,
   UsageSummary,
 } from './types.js';
+import type { TaskAttemptRecord, TaskTransitionPlan, TaskTransitionResult } from './task-lifecycle.js';
 import type {
   ApprovalRecord,
   ApprovalStatus,
@@ -81,18 +80,18 @@ export interface MessageRepo {
 export interface TaskRepo {
   create(task: TaskRecord): void;
   getById(id: string): TaskRecord | null;
-  claim(task: TaskRecord, assignment?: import('./worker-types.js').WorkerAssignment): boolean;
-  markSideEffect(id: string): void;
-  finish(receipt: TaskReceipt, rawOutput?: string): void;
+  runTransitionTx(taskId: string, decide: (current: TaskRecord, activeAttempt: TaskAttemptRecord | null, now: string) => TaskTransitionPlan | null): TaskTransitionResult;
+  markSideEffect(id: string, attemptId?: string): boolean;
   listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }>;
   ackDelivery(taskId: string): void;
   findByActiveIdempotencyKey(key: string, scopeId?: string): TaskRecord | null;
   list(limit?: number): TaskRecord[];
   listActive(): TaskRecord[];
   listProgressTasks(): TaskRecord[];
-  updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void;
-  updateCheckpoint(id: string, checkpointJson: string): void;
+  updateCheckpoint(id: string, checkpointJson: string, attemptId?: string): boolean;
   updateExecutionLineage?(id: string, lineage: MemoryDelegationLineage | null): void;
+  listAttempts?(taskId: string): TaskAttemptRecord[];
+  getActiveAttempt?(taskId: string): TaskAttemptRecord | null;
 }
 
 export interface ApprovalRepo {

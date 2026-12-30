@@ -8,6 +8,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import {
@@ -165,8 +166,9 @@ test('WorkstreamService recovers trace self-recovery events across restart and e
       kind: 'workstream-step', title: 'Publish EP03', project: 'blog-ops',
       payload: { project: 'blog-ops', autonomy: 'full', retryCount: 1 },
     });
-    store.tasks.claim(task);
-    store.tasks.finish({
+    const lifecycle = new TaskLifecycleService(store.tasks);
+    const taskClaim = lifecycle.claim(task);
+    lifecycle.complete(task.id, taskClaim.attempt.id, {
       taskId: task.id, scopeId: 'ws:blog-ops', status: 'failed', summary: '博客园发布中断',
       platformIssues: [{ platform: '博客园', status: 'failed', detail: '登录超时' }],
       finishedAt: '2026-12-13T12:00:00Z',

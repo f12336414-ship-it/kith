@@ -8,6 +8,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
@@ -63,14 +64,17 @@ test('task recovery: unrelated research completion keeps parallel needs_human_ch
       const weekly = taskSvc.dispatchTask({ kind: 'research', title: '保存周报', project: 'ops', scopeId: 'ws:ops', sideEffect: true, payload: { project: 'ops' } }, undefined, { origin: 'user_workstream' }).task;
       const monthly = taskSvc.dispatchTask({ kind: 'research', title: '生成月报', project: 'ops', scopeId: 'ws:ops', sideEffect: true, payload: { project: 'ops' } }, undefined, { origin: 'user_workstream' }).task;
       const unrelated = taskSvc.dispatchTask({ kind: 'research', title: '查询本月页面访问情况', project: 'ops', scopeId: 'ws:ops', sideEffect: false, payload: { project: 'ops' } }, undefined, { origin: 'user_workstream' }).task;
+      const lifecycle = new TaskLifecycleService(storage.tasks);
       const finishAndGetReceipt = (t) => {
-        storage.tasks.claim(t);
+        const c = lifecycle.claim(t);
         const receipt = { taskId: t.id, scopeId: 'ws:ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
-        storage.tasks.finish(receipt);
+        lifecycle.complete(t.id, c.attempt.id, receipt);
         return receipt;
       };
-      storage.tasks.updateStatus(weekly.id, 'needs_human_check', undefined, 'approval interrupted');
-      storage.tasks.updateStatus(monthly.id, 'needs_human_check', undefined, 'SIGKILL');
+      const wClaim = lifecycle.claim(weekly);
+      lifecycle.pauseForReview(weekly.id, 'approval_interrupted', { attemptId: wClaim.attempt.id, recovery: true });
+      const mClaim = lifecycle.claim(monthly);
+      lifecycle.pauseForReview(monthly.id, 'crash_interrupted', { attemptId: mClaim.attempt.id, recovery: true });
       const unrelatedReceipt = finishAndGetReceipt(unrelated);
 
       const deps = { workstreams: wsSvc, taskRepo: storage.tasks, schedule: storage.schedule, enqueueTask: () => { throw new Error('unexpected enqueue'); } };

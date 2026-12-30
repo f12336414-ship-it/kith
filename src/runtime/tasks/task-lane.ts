@@ -3,6 +3,7 @@ import { SystemSandbox, type SystemSandboxRun } from './system-sandbox.js';
 import type { ApprovalRepo, ExternalActionRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SchedulerControlRepo, SchedulerControlState, TaskRepo, TaskCancellation, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
 import type { TaskQueueProfile, PlatformStep, TaskReceipt, TaskRecord } from '../../contracts/types.js';
+import { TaskTransitionError } from '../../contracts/task-lifecycle.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
 import type { PermissionServices } from '../permissions/permission-session.js';
@@ -10,6 +11,7 @@ import { TaskApprovalGate, type ActiveTaskContext } from '../permissions/task-ap
 import { executeSandboxTask } from './sandbox-executor.js';
 import { executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
 import { persistOutcome, settleTrialLessons } from './task-finalization.js';
+import { TaskLifecycleService } from './task-lifecycle-service.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from '../workstreams/workstream-context.js';
 import { resolveApprovedTaskCredentialEnv } from './task-site-credentials.js';
@@ -17,7 +19,7 @@ import { claimExecution, type WorkerQueueReason } from './worker-assignment.js';
 import type { WorkerRepo } from '../../contracts/worker-types.js';
 interface TaskLaneDeps extends WorkerServices {
   admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
-  taskRepo: TaskRepo; workerProfiles?: Pick<WorkerRepo, 'list'>;
+  taskRepo: TaskRepo; lifecycle?: TaskLifecycleService; workerProfiles?: Pick<WorkerRepo, 'list'>;
   approvalRepo: ApprovalRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   scheduleRepo?: Pick<WorkstreamScheduleRepo, 'getCircuit'>;
@@ -32,6 +34,7 @@ interface TaskLaneDeps extends WorkerServices {
   onResume?: () => void;
 }
 interface RunningTask extends ActiveTaskContext {
+  attemptId: string;
   controller: AbortController;
   servers: ReturnType<typeof taskResources>['servers'];
   desktopServers?: string[];
@@ -45,6 +48,7 @@ const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.
 export class TaskLaneManager {
   private readonly running = new Map<string, RunningTask>();
   private readonly workerWaiting = new Map<string, WorkerQueueReason>();
+  private readonly lifecycle: TaskLifecycleService;
   private readonly systemRuns: SystemSandbox;
   private readonly gate: TaskApprovalGate;
   private readonly unsubs: Array<() => void>;
@@ -52,27 +56,26 @@ export class TaskLaneManager {
   private queueRetry?: NodeJS.Timeout;
   private stopping = false; private kicking = false; private disposed = false;
   constructor(private readonly deps: TaskLaneDeps) {
+    this.lifecycle = deps.lifecycle ?? new TaskLifecycleService(deps.taskRepo);
     this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id), () => this.controlState().stopGeneration);
     this.gate = deps.approvalGate ??
-      new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath, deps.permissionServices);
+      new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath, deps.permissionServices, this.lifecycle);
     this.gate.bindActiveTaskLookup((taskId) => this.running.get(taskId));
     this.gate.bindSchedulerControl?.(() => this.controlState(), () => this.stopping || this.disposed);
     this.stopping = this.isStopped();
     this.unsubs = [
       deps.eventBus.on('task.created', (ev) => { if (!ev.deduplicated) this.kick(); }),
-      deps.eventBus.on('memory.updated', ev => {
-        if (ev.target === 'project' || ev.target === 'restore') queueMicrotask(this.resumeQueue);
-      }),
+      deps.eventBus.on('memory.updated', ev => { if (ev.target === 'project' || ev.target === 'restore') queueMicrotask(this.resumeQueue); }),
       deps.eventBus.on('task.cancelled', ({ taskId }) => this.stopAttempt(taskId, 'Task cancelled')),
     ];
     this.heartbeat = setInterval(() => {
-      try { deps.locks.renewHeld(); }
-      catch (err) { console.warn('[kith] Failed to renew task locks:', errorMessage(err)); }
+      try { deps.locks.renewHeld(); } catch (err) { console.warn('[kith] Failed to renew task locks:', errorMessage(err)); }
     }, deps.locks.renewalIntervalMs).unref();
   }
-  reportPlatform(taskId: string, step: PlatformStep): void {
+  reportPlatform(taskId: string, step: PlatformStep, attemptId?: string): void {
     const attempt = this.running.get(taskId);
     if (!attempt?.acceptingTools || !attempt.platforms || this.isStopped()) throw new Error('No active workstream task');
+    if (attemptId && attempt.attemptId !== attemptId) throw new Error('Stale task attempt');
     attempt.platforms.report(step);
   }
   controlState(): SchedulerControlState {
@@ -98,25 +101,17 @@ export class TaskLaneManager {
         if (this.running.has(queuedTask.id) || counts[queuedTask.queueProfile] >= PROFILE_LIMITS[queuedTask.queueProfile]) continue;
         if ((queuedTask.stopGeneration ?? 0) !== ctrlGen) continue;
         let task;
-        try {
-          task = prepareTask(queuedTask, this.deps);
-        } catch (err) {
+        try { task = prepareTask(queuedTask, this.deps); }
+        catch (err) {
           console.warn('[kith] Task context unavailable:', queuedTask.id, errorMessage(err));
-          retryMs = 15_000;
-          continue;
+          retryMs = 15_000; continue;
         }
         if (task === 'defer') continue;
-        if (task === 'cancel') {
-          void this.cancelTask(queuedTask.id);
-          continue;
-        }
+        if (task === 'cancel') { void this.cancelTask(queuedTask.id); continue; }
         if (!this.gate.isTaskPlanActive(task)) { void this.cancelTask(task.id); continue; }
         const decision = this.deps.admission?.(task, this.running.values());
         if (decision === 'wait') continue;
-        if (decision === 'review') {
-          this.pauseConnectionReview(task, '原模型或凭据版本不可用，请核对任务后再继续');
-          continue;
-        }
+        if (decision === 'review') { this.pauseConnectionReview(task, '原模型或凭据版本不可用，请核对任务后再继续'); continue; }
         let resources;
         try { resources = taskResources(task, this.deps.externalMcps); }
         catch (error) {
@@ -124,20 +119,20 @@ export class TaskLaneManager {
           else { console.warn('[kith] MCP configuration unavailable', task.id); retryMs = 15_000; }
           continue;
         }
-        const claim = claimExecution(task, resources.keys, this.running.values(), this.deps);
+        const claim = claimExecution(task, resources.keys, this.running.values(), { ...this.deps, lifecycle: this.lifecycle });
         if (!('task' in claim)) {
           if (claim.blockedKey) blockedKeys.add(claim.blockedKey);
           if (claim.reason) this.workerWaiting.set(task.id, claim.reason);
           if (claim.retry) retryMs = Math.min(retryMs, 250);
           continue;
         }
-        const { keys } = claim, { servers } = resources;
+        const { keys, attempt: claimed } = claim, { servers } = resources;
         task = claim.task;
         const controller = new AbortController();
         const attempt: RunningTask = {
-          task, servers, desktopServers: resources.desktopServers, managedBrowser: resources.managedBrowser, trustedBrowserServers: resources.trustedBrowserServers, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          task, attemptId: claimed.id, servers, desktopServers: resources.desktopServers, managedBrowser: resources.managedBrowser, trustedBrowserServers: resources.trustedBrowserServers, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
           allowedWriteRoots: task.capabilityCeiling?.allowedWriteRoots ?? [this.deps.workspaceDir],
-          traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
+          traceEvents: [{ step: 'start', at: new Date().toISOString(), attemptId: claimed.id, resourceKeys: keys }],
           onLocksReleased: () => this.kick(),
         };
         this.running.set(task.id, attempt);
@@ -170,12 +165,16 @@ export class TaskLaneManager {
       if (!self) await attempt?.completion;
       return { cancelled: false, task, cleanupPending: self };
     }
-    this.deps.taskRepo.updateStatus(taskId, 'cancelled');
+    const res = this.lifecycle.cancel(taskId, { reason: 'Task cancelled', ignoreTerminal: true });
+    if (!res.changed) {
+      if (!self) await attempt?.completion;
+      return { cancelled: false, task: res.task, cleanupPending: self };
+    }
     this.deps.eventBus.emit('task.cancelled', { taskId });
     this.deps.eventBus.emit('task.updated', { taskId, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled.' });
     if (!self) await attempt?.completion;
     if (!this.isStopped()) this.kick();
-    return { cancelled: true, task: this.deps.taskRepo.getById(taskId), cleanupPending: self };
+    return { cancelled: true, task: res.task, cleanupPending: self };
   }
   async emergencyStopAll(actor = 'user', reason = 'User stopped all tasks.'): Promise<number> {
     this.stopping = true;
@@ -217,7 +216,7 @@ export class TaskLaneManager {
     }
     attempt.acceptingTools = false;
     attempt.controller.abort(new Error(reason));
-    this.deps.capabilityServer.releaseTaskToken?.(taskId);
+    this.deps.capabilityServer.releaseTaskToken?.(taskId, attempt.attemptId);
     this.gate.cancelForTask(taskId);
   }
   private readonly resumeQueue = (): void => {
@@ -232,7 +231,7 @@ export class TaskLaneManager {
       try {
         attempt.controller.signal.throwIfAborted();
         const payload = JSON.parse(task.payloadJson) as Record<string, unknown>;
-        const deps = { ...this.deps, gate: this.gate };
+        const deps = { ...this.deps, lifecycle: this.lifecycle, gate: this.gate };
         if (attempt.desktopServers?.length && !await this.gate.approveDesktop(attempt, attempt.desktopServers)) {
           throw new Error('桌面控制未获批准，未启动桌面 MCP。');
         }
@@ -246,17 +245,19 @@ export class TaskLaneManager {
         traceEvents.push({ step: 'error', error: outcome.summary });
       }
       attempt.acceptingTools = false;
-      this.deps.capabilityServer.releaseTaskToken?.(task.id);
+      this.deps.capabilityServer.releaseTaskToken?.(task.id, attempt.attemptId);
       this.gate.cancelForTask(task.id);
       await this.gate.waitForTaskTools(task.id);
       if (this.disposed || (attempt.signal?.aborted && !outcome.cancelled)) {
         this.systemRuns.reject(task.id, 'Task cancelled');
       } else if (outcome.cancelled) await this.cancelTask(task.id, task.id);
       else {
-        const receipt = await persistOutcome(this.deps.taskRepo, task, outcome, this.deps.notifier, attempt.controller.signal);
+        const receipt = await persistOutcome(this.lifecycle, task, attempt.attemptId, outcome, this.deps.notifier, attempt.controller.signal);
         if (receipt) this.complete(task, receipt, outcome, system);
         else {
-          if (!attempt.signal?.aborted) this.deps.eventBus.emit('task.updated', {
+          let paused = false;
+          try { paused = this.deps.taskRepo.getById(task.id)?.status === 'needs_human_check'; } catch {}
+          if (!attempt.signal?.aborted && paused) this.deps.eventBus.emit('task.updated', {
             taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary: '无法保存任务结果，请核实后再继续',
           });
           this.systemRuns.reject(task.id, 'Task result unavailable');
@@ -265,24 +266,21 @@ export class TaskLaneManager {
     } finally {
       try {
         this.gate.cancelForTask(task.id);
-        this.deps.maintenance.offloadArtifact(
-          task.id, 'trace.json', JSON.stringify({ taskId: task.id, durationMs: Date.now() - startedAt, traceEvents }, null, 2)
-        );
-      } catch (err) {
-        console.warn('[kith] Failed to store task trace:', task.id, errorMessage(err));
-      } finally {
-        this.running.delete(task.id);
-        try {
-          this.deps.locks.releaseAll(task.id);
-        } finally {
-          this.kick();
+        this.deps.maintenance.offloadArtifact(task.id, 'trace.json', JSON.stringify({ taskId: task.id, attemptId: attempt.attemptId, durationMs: Date.now() - startedAt, traceEvents }, null, 2));
+      } catch (err) { console.warn('[kith] Failed to store task trace:', task.id, errorMessage(err)); }
+      finally {
+        if (this.running.get(task.id) === attempt) {
+          this.running.delete(task.id);
+          try { this.deps.locks.releaseAll(task.id); } finally { this.kick(); }
         }
       }
     }
   }
   private pauseConnectionReview(task: TaskRecord, summary: string): void {
-    this.deps.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, 'model_review');
-    this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary });
+    try {
+      const res = this.lifecycle.pauseForReview(task.id, 'model_review');
+      if (res.changed) this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary });
+    } catch (err) { if (!(err instanceof TaskTransitionError)) throw err; }
   }
   private complete(task: TaskRecord, receipt: TaskReceipt, outcome: TaskOutcome, system?: SystemSandboxRun): void {
     this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: receipt.status, summary: receipt.summary });

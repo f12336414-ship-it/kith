@@ -19,6 +19,7 @@ import { DiscoveryService } from '../dist/runtime/discovery-service.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -249,7 +250,8 @@ test('Event cancellation, pause/resume settlement, retry backoff protection, and
       assert.ok(t1);
       assert.equal(env.store.events.listPendingBySlug('alpha')[0].status, 'dispatched');
 
-      env.store.tasks.updateStatus(t1.id, 'cancelled', JSON.stringify({ taskId: t1.id, status: 'cancelled', summary: 'cancelled', finishedAt: new Date().toISOString() }));
+      const lifecycle = new TaskLifecycleService(env.store.tasks);
+      lifecycle.cancel(t1.id, { receipt: { taskId: t1.id, status: 'cancelled', summary: 'cancelled', finishedAt: new Date().toISOString() } });
       env.bus.emit('task.cancelled', { taskId: t1.id });
       await new Promise((r) => setImmediate(r));
       // Audit #4 invariant: single-task cancellation freezes event in needs_check and refuses automatic flush.
@@ -270,7 +272,8 @@ test('Event cancellation, pause/resume settlement, retry backoff protection, and
       const act2 = env.store.actions.reserve({ id: 'act_t2', taskId: t2.id, scopeId: 'ws:alpha', platform: 'github', account: 'gh', actionType: 'reply', targetKey: 'repo:1b', contentHash: 'h1' });
       env.store.actions.finish({ actionId: act2.actionId, status: 'confirmed', externalUrl: 'https://github.com/demo/repo/issues/1#1b' }, { taskId: t2.id, scopeId: 'ws:alpha' }, 'reserved', 'adapter');
       const r2 = { taskId: t2.id, scopeId: 'ws:alpha', status: 'done', summary: 'done t2', finishedAt: new Date().toISOString() };
-      env.store.tasks.updateStatus(t2.id, 'done', JSON.stringify(r2));
+      const c2 = lifecycle.claim(t2);
+      lifecycle.complete(t2.id, c2.attempt.id, r2);
       env.runtime.onTaskCompleted(env.store.tasks.getById(t2.id), r2, 'done t2');
       assert.equal(env.store.events.listBySlug('alpha').find((e) => e.id === ev1b.id).status, 'verified');
 
@@ -285,7 +288,8 @@ test('Event cancellation, pause/resume settlement, retry backoff protection, and
 
       // 3. Failed step scheduling delayed retry MUST NOT be stolen/bypassed by sweep flushWorkstream.
       const r3Fail = { taskId: t3.id, scopeId: 'ws:alpha', status: 'failed', summary: 'network timeout 503', finishedAt: new Date().toISOString() };
-      env.store.tasks.updateStatus(t3.id, 'failed', JSON.stringify(r3Fail));
+      const c3 = lifecycle.claim(t3);
+      lifecycle.complete(t3.id, c3.attempt.id, r3Fail);
       env.runtime.onTaskCompleted(env.store.tasks.getById(t3.id), r3Fail, 'network timeout 503');
       const retryPending = env.store.schedule.pendingActions().find((a) => a.slug === 'alpha' && a.key.startsWith('retry:'));
       assert.ok(retryPending && retryPending.dueAt > Date.now());

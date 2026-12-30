@@ -17,6 +17,7 @@ import { DEFAULT_CHAT_INTERNAL_TOOLS, decideTaskPermission, isL0ChatPermissionAl
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempDir(fn) {
@@ -113,7 +114,7 @@ test('Approval notifications never truncate IDs/instructions, persist into main 
         title: '非常非常长的多平台运维发布核验任务标题，用于验证即便前置标题和URL特别长，也不会把审批编号与回复指令截断掉 https://example.com/' + 'a'.repeat(160),
         payload: { sandboxCommand: 'echo hi && rm -rf /tmp/nonexistent-safe-demo' },
       }).task;
-      store.tasks.claim(t);
+      new TaskLifecycleService(store.tasks).claim(t);
 
       const longBody = formatApprovalNotification('appr_test9999', t.title, '操作摘要 '.repeat(80));
       assert.match(longBody, /审批编号：appr_test9999/);

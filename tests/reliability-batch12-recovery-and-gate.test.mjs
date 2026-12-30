@@ -15,6 +15,7 @@ import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -128,19 +129,19 @@ function seedInterruptedTask(store, { id, slug, title, reason = 'crash_interrupt
     title,
     queueProfile: 'workspace',
     scopeId: `ws:${slug}`,
-    status: 'needs_human_check',
-    humanCheckReason: reason,
+    status: 'queued',
     idempotencyKey: `idem_${Math.random().toString(36).slice(2, 10)}`,
     sideEffect: true,
-    effectStarted,
     payloadJson: JSON.stringify({ project: slug, autonomy: 'full', trigger: { source: 'user', summary: title } }),
     resourceKeys: [`ws:${slug}`],
     createdAt: now,
     updatedAt: now,
   };
   store.tasks.create(task);
-  if (effectStarted) store.tasks.markSideEffect(task.id);
-  store.tasks.updateStatus(task.id, 'needs_human_check', undefined, reason);
+  const lifecycle = new TaskLifecycleService(store.tasks);
+  const c = lifecycle.claim(task);
+  if (effectStarted) lifecycle.markSideEffect(task.id, c.attempt.id);
+  lifecycle.pauseForReview(task.id, reason, { attemptId: c.attempt.id, recovery: true });
   return store.tasks.getById(task.id);
 }
 

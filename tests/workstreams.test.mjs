@@ -12,6 +12,7 @@ import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskLifecycleService } from '../dist/runtime/tasks/task-lifecycle-service.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { DatabaseSync } from 'node:sqlite';
@@ -139,7 +140,9 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
     const tWait = tasks.dispatchTask({ kind: 'content-ops', title: 'Interrupted approval task', project: created.slug, payload: {} }).task;
     assert.equal(JSON.parse(tWait.payloadJson).project, created.slug);
     assert.equal(store.workstreams.findSlugByTaskId(tWait.id), created.slug);
-    store.tasks.updateStatus(tWait.id, 'waiting_approval');
+    const lifecycle = new TaskLifecycleService(store.tasks);
+    const waitClaim = lifecycle.claim(tWait);
+    lifecycle.requestApproval(tWait.id, waitClaim.attempt.id);
     const rec = tasks.reconcileOnStartup();
     assert.equal(rec.needsCheckIds.includes(tWait.id), true);
     assert.equal(tasks.inspectTask(tWait.id)?.status, 'needs_human_check');
@@ -253,11 +256,12 @@ test('An old active task remains counted and archived links never expand to a SQ
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha' });
       const enqueue = title => tasks.dispatchTask({ project: 'alpha', title, kind: 'research' }).task;
       const seed = enqueue('pending');
+      const lifecycle = new TaskLifecycleService(store.tasks);
       for (let i = 0; i < 100; i++) {
         const task = { ...seed, id: 'arch-' + i, idempotencyKey: 'k' + i, title: 'done ' + i };
         store.tasks.create(task);
-        store.tasks.claim(task);
-        store.tasks.finish({ taskId: task.id, summary: task.title, status: 'done', finishedAt: new Date().toISOString() });
+        const c = lifecycle.claim(task);
+        lifecycle.complete(task.id, c.attempt.id, { taskId: task.id, summary: task.title, status: 'done', finishedAt: new Date().toISOString() });
       }
       const one = workstreams.getWorkstream('alpha');
       assert.deepEqual([one.totalRunCount, one.activeRunCount, one.recentRuns.length], [101, 1, 15]);
