@@ -338,7 +338,15 @@ document.addEventListener('click',async e=>{
   else if(a==='scope-approve'||a==='scope-reject'){route='/scope-requests/'+id+'/decision';body={approved:a==='scope-approve',rootRevision:Number(revision),mode:b.parentElement.querySelector('select')?.value};}
   else if(a==='approve'||a==='reject'){route='/approvals/'+id+'/decision';body={approved:a==='approve',operationKey:revision};}
   else if(a==='worker-retire'){if(!window.confirm('此工位停止接单，已有执行安全收尾；共享能力不会删除。'))return;route='/workers/'+id+'/retire';body={revision};}
-  if(!route)return;b.disabled=true;try{await api(route,body);message('');await refresh(true);}catch(error){message(error.message);}finally{b.disabled=false;}
+  if(!route)return;b.disabled=true;try{
+    const res=await api(route,body);
+    if(a==='goal-run')message(res?.state==='skipped'?'该目标当前已有执行或规划在进行中，未重复入队。':'已触发执行，正在规划任务步骤（通常 15–60 秒）…');
+    else if(a==='retry-plan')message('已重新入队规划，请稍候…');
+    else if(a==='goal-authorize-auto')message('已切换为目标内全自动授权。');
+    else if(a==='goal-authorize')message('目标授权已更新。');
+    else message('');
+    await refresh(true);
+  }catch(error){message(error.message);}finally{b.disabled=false;}
 });
 chatForm.addEventListener('submit',async e=>{e.preventDefault();const input=chatInput,text=input.value.trim();if(!text)return;
   const send=sendButton;if(send.disabled)return;send.disabled=true;try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh(true);}catch(error){message(error.message);}finally{send.disabled=false;}

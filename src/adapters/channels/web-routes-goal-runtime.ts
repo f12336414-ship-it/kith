@@ -128,7 +128,10 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
         if(goal[2]==='run'){
           if(typeof body.requestId!=='string'||!body.requestId.trim())throw new HttpError(400,'缺少请求编号');
           const g=d.port.getGoal(id),trigger=g?.definition.kind==='once'?'manual':g?.definition.triggerSpec?.find(t=>t.kind==='manual')?.id;
-          accepted=!!trigger&&!!d.port.enqueue(id,body.requestId,trigger,now);
+          const occ=trigger?d.port.enqueue(id,body.requestId,trigger,now):null;
+          if(!occ){ctx.sendJson(409,{accepted:false});return true;}
+          ctx.sendJson(200,{accepted:true,queued:occ.state==='queued',state:occ.state,reason:occ.reason??null});
+          return true;
         }else if(goal[2]==='authorization'){
           const root=body.authorization as GoalAuthorization;
           if(!root||root.goalId!==id)throw new HttpError(400,'目标授权不匹配');

@@ -166,6 +166,36 @@ export function latestFailedRunIssue(snapshot, goalId) {
   return { runId: run.id, details };
 }
 
+/** Summarize live queued/planning/running state for a Goal row or detail panel. */
+export function activeTriggerStatus(snapshot, goalId) {
+  const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
+  if (run) {
+    return {
+      kind: 'running',
+      label: '后台执行中',
+      detail: '当前有执行正在后台推进，点击右侧按钮查看实时步骤与回执。',
+      runId: run.id,
+    };
+  }
+  const occ = (snapshot?.occurrences ?? []).find((o) => o.goalId === goalId && ['queued', 'planning'].includes(o.state));
+  if (occ) {
+    return occ.state === 'planning'
+      ? {
+          kind: 'planning',
+          label: '规划中…',
+          detail: '已触发执行，Kith 正在规划执行步骤（通常 15–60 秒），完成后自动开始。',
+          runId: null,
+        }
+      : {
+          kind: 'queued',
+          label: '排队中…',
+          detail: '已入队，正在等待规划调度…',
+          runId: null,
+        };
+  }
+  return null;
+}
+
 /** Detect paused or verification-blocked status on a Goal's latest active/verifying Run. */
 export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
   const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
@@ -430,8 +460,11 @@ export function createTasksController(deps) {
     const schedule = formatShortSchedule(g);
     const pills = goalHintPills(g, occReason);
     const runIssue = latestRunIssue(snapshot, g.id, blockers);
+    const liveStatus = activeTriggerStatus(snapshot, g.id);
     if (runIssue) {
       for (const text of runIssue.pills) pills.push({ text, cls: 'warn' });
+    } else if (liveStatus) {
+      pills.push({ text: liveStatus.label, cls: 'ok' });
     }
     const latestRunText = latestRun
       ? (runIssue?.paused ? ' · 最近执行已暂停' : runIssue?.blockedVerifications ? ' · 最近验收阻塞' : ` · 最近${states[latestRun.state] ?? latestRun.state}`)
@@ -439,7 +472,11 @@ export function createTasksController(deps) {
     const selected = g.id === selectedGoalId;
     const unresolvedLegacy = g.legacy && g.requiredCapabilities?.includes('capability.unresolved');
     const quickBtns = [];
-    if (g.kind === 'recurring' && g.state === 'active') quickBtns.push(btn('执行一次', 'goal-run', g.id));
+    if (g.kind === 'recurring' && g.state === 'active') {
+      if (liveStatus?.runId) quickBtns.push(`<button type="button" class="btn btn-sm" data-run-link="${esc(liveStatus.runId)}">查看执行</button>`);
+      else if (liveStatus) quickBtns.push(`<button type="button" class="btn btn-sm" disabled>${esc(liveStatus.label)}</button>`);
+      else quickBtns.push(btn('执行一次', 'goal-run', g.id));
+    }
     if (g.state === 'active') quickBtns.push(btn('暂停', 'goal-pause', g.id, g.revision));
     else if (g.state === 'paused' && unresolvedLegacy) {
       const rs = g.legacyReviewStatus;
@@ -519,8 +556,13 @@ export function createTasksController(deps) {
         ? (root.validUntil === 253402300799999 ? '已授权 · 直到撤销' : `已授权 · ${new Date(root.validUntil).toLocaleDateString()} 到期`)
         : '待你授权';
 
+    const liveStatus = activeTriggerStatus(snapshot, g.id);
     const actionButtons = [];
-    if (g.kind === 'recurring' && g.state === 'active') actionButtons.push(btn('执行一次', 'goal-run', g.id));
+    if (g.kind === 'recurring' && g.state === 'active') {
+      if (liveStatus?.runId) actionButtons.push(`<button type="button" class="btn btn-sm btn-primary" data-run-link="${esc(liveStatus.runId)}">查看实时执行</button>`);
+      else if (liveStatus) actionButtons.push(`<button type="button" class="btn btn-sm" disabled>${esc(liveStatus.label)}</button>`);
+      else actionButtons.push(btn('执行一次', 'goal-run', g.id));
+    }
     if (g.state === 'active' || (g.state === 'paused' && !unresolvedLegacy)) {
       actionButtons.push(btn(g.state === 'paused' ? '恢复目标' : '暂停目标', g.state === 'paused' ? 'goal-resume' : 'goal-pause', g.id, g.revision));
     }
@@ -573,7 +615,7 @@ export function createTasksController(deps) {
       </header>
 
       ${actionButtons.length ? `<div class="task-detail-actions">${actionButtons.join('')}</div>` : ''}
-      ${runIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${runIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(runIssue.runId)}">查看卡点执行</button></div>` : (() => {
+      ${runIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${runIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(runIssue.runId)}">查看卡点执行</button></div>` : liveStatus ? `<div class="task-callout compact" data-tone="ok"><div><p>${esc(liveStatus.detail)}</p></div>${liveStatus.runId ? `<button type="button" class="btn btn-sm" data-run-link="${esc(liveStatus.runId)}">查看实时执行</button>` : ''}</div>` : (() => {
         const failedIssue = latestFailedRunIssue(snapshot, g.id);
         return failedIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${failedIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(failedIssue.runId)}">查看失败执行</button></div>` : '';
       })()}

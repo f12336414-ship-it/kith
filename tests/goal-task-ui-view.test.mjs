@@ -9,6 +9,7 @@ import {
   findAdoptedGoal,
   matchesStateFilter,
   latestRunIssue,
+  activeTriggerStatus,
   latestFailedRunIssue,
   runFailureDetails,
   extractEditableSchedule,
@@ -305,6 +306,64 @@ test('latestFailedRunIssue and runFailureDetails surface incident reasons for fa
   assert.ok(issue.details[0].includes('limit hit at 24 calls'));
   assert.equal(runFailureDetails(snapshot, snapshot.runs[0]).length, 1);
   assert.ok(goalReasonText('goal_worker_tool_limit').includes('工具调用上限'));
+});
+
+test('activeTriggerStatus and POST /goals/:id/run report live queued, planning, running, and overlap skipped states', async () => {
+  assert.equal(activeTriggerStatus({ runs: [], occurrences: [] }, 'g1'), null);
+  assert.deepEqual(
+    activeTriggerStatus({ runs: [], occurrences: [{ goalId: 'g1', state: 'queued' }] }, 'g1'),
+    { kind: 'queued', label: '排队中…', detail: '已入队，正在等待规划调度…', runId: null },
+  );
+  assert.equal(
+    activeTriggerStatus({ runs: [], occurrences: [{ goalId: 'g1', state: 'planning' }] }, 'g1')?.label,
+    '规划中…',
+  );
+  assert.deepEqual(
+    activeTriggerStatus({ runs: [{ id: 'r1', goalId: 'g1', state: 'active' }], occurrences: [{ goalId: 'g1', state: 'planning' }] }, 'g1'),
+    { kind: 'running', label: '后台执行中', detail: '当前有执行正在后台推进，点击右侧按钮查看实时步骤与回执。', runId: 'r1' },
+  );
+
+  let callCount = 0;
+  const route = createGoalRuntimeRoutes({
+    port: {
+      getGoal: (id) => id === 'g1' ? { id, revision: 1, state: 'active', definition: { id, kind: 'recurring', triggerSpec: [{ id: 'manual', kind: 'manual', overlap: 'skip' }] } } : null,
+      enqueue: () => {
+        callCount++;
+        return callCount === 1
+          ? { goalId: 'g1', key: 'k1', state: 'queued', reason: null }
+          : { goalId: 'g1', key: 'k2', state: 'skipped', reason: 'overlap' };
+      },
+      listGoals: () => [], listRuns: () => [], listTasks: () => [], attempts: () => [],
+      workers: () => [], listOccurrences: () => [], events: () => [],
+    },
+    store: { cursor: () => null },
+    createGoal: () => {},
+    installRoot: () => false,
+    pendingApprovals: () => [],
+    resolveApproval: () => false,
+    isStopped: () => false,
+    emergencyStop: () => false,
+    sanitize: (s) => s,
+  });
+
+  let status = 0, payload = null;
+  const runReq = (reqId) => route.handle({
+    url: new URL('http://127.0.0.1:3190/api/goal-runtime/goals/g1/run'),
+    method: 'POST',
+    ownerSessionKey: 'owner-1',
+    authenticated: true,
+    readJson: async () => ({ requestId: reqId }),
+    res: { setHeader: () => {} },
+    sendJson: (s, p) => { status = s; payload = p; },
+  });
+
+  await runReq('req-1');
+  assert.equal(status, 200);
+  assert.deepEqual(payload, { accepted: true, queued: true, state: 'queued', reason: null });
+
+  await runReq('req-2');
+  assert.equal(status, 200);
+  assert.deepEqual(payload, { accepted: true, queued: false, state: 'skipped', reason: 'overlap' });
 });
 
 test('extractEditableSchedule and POST /goals/:id/revise handle daily schedule and full content edits', async () => {
