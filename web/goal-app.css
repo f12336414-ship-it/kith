@@ -77,3 +77,33 @@
 @media(max-width:620px){.candidate-task-metric{padding:11px;border-bottom:1px solid var(--border)}.candidate-task-metric strong{font-size:23px}#growth-list,#memory-results{grid-template-columns:1fr}.candidate-worker-page .worker-summary{grid-template-columns:repeat(3,minmax(0,1fr))}.memory-search-row{align-items:stretch}.memory-search-row button{padding:8px}.candidate-empty{padding:30px 16px}#approvals{max-height:42vh;padding:6px 9px}.candidate-new-goal{padding:12px}.notice-bar{padding:8px 12px}}
 
 .candidate-temp-seats{margin-top:18px;border-top:1px solid var(--office-baseboard);padding-top:9px}.candidate-temp-seats>p{padding-inline:8px;margin:0 0 6px}.worker-identity{display:flex;gap:9px;align-items:center}.worker-identity .worker-portrait{display:grid;place-items:center;width:44px;height:44px;flex-shrink:0}.worker-identity .worker-portrait svg{width:44px;height:44px}
+.task-kpi-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.task-kpi-pill[data-tone="info"] i{background:var(--accent)}
+.run-step[data-display-status="auto_recovering"] .run-step-dot,.run-step[data-display-status="verifying"] .run-step-dot{background:var(--warn)}
+.run-step[data-display-status="pending_action"] .run-step-dot{background:var(--danger)}
+.run-step[data-display-status="accepted"] .run-step-dot{background:var(--ok)}
+.run-step-progress{margin:0;font-size:12px;color:var(--text-muted);font-weight:500}
+.run-repair-badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.run-repair-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:color-mix(in srgb,var(--warn) 14%,var(--bg-surface));color:var(--warn);border:1px solid color-mix(in srgb,var(--warn) 40%,var(--border))}
+.run-repair-badge[data-tone="muted"]{background:var(--bg-muted);color:var(--text-muted);border-color:var(--border)}
+.run-evidence-list{list-style:none;margin:0;padding:8px 10px;display:grid;gap:5px;border:1px solid var(--border);border-radius:8px;background:var(--bg-canvas);font-size:12px}
+.run-evidence-item{display:flex;align-items:flex-start;gap:7px;line-height:1.45;color:var(--text-main)}
+.run-evidence-item[data-met="true"] .run-evidence-mark{color:var(--ok)}
+.run-evidence-item[data-met="false"]{color:var(--text-main)}
+.run-evidence-item[data-met="false"] .run-evidence-mark{color:var(--danger)}
+.run-evidence-mark{flex-shrink:0;width:14px;text-align:center;font-weight:700}
+.run-evidence-detail{color:var(--text-muted);margin-left:4px}
+.run-step-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.run-history-details{border:1px solid var(--border);border-radius:8px;background:var(--bg-canvas);padding:6px 10px;font-size:12px}
+.run-history-details>summary{cursor:pointer;font-weight:600;color:var(--text-muted)}
+.run-history-list{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:6px}
+.run-history-item{display:grid;gap:2px;padding-top:6px;border-top:1px dashed var(--border);line-height:1.45}
+.run-history-item:first-child{border-top:0;padding-top:0}
+.run-history-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;color:var(--text-main)}
+.run-history-reason{color:var(--text-muted);overflow-wrap:anywhere}
+.chip[data-status="auto_recovering"]{background:color-mix(in srgb,var(--warn) 14%,var(--bg-surface));color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--border))}
+.chip[data-status="pending_action"]{background:color-mix(in srgb,var(--danger) 10%,var(--bg-surface));color:var(--danger);border-color:color-mix(in srgb,var(--danger) 38%,var(--border))}
+.chip[data-status="active_running"]{background:var(--accent-soft);color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,var(--border))}
+.chip[data-status="accepted"]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 42%,var(--border))}
+@media(max-width:900px){.task-kpi-strip{grid-template-columns:repeat(3,minmax(0,1fr))}.task-kpi-pill{justify-content:space-between;min-width:0}}
+@media(max-width:520px){.task-kpi-strip{grid-template-columns:repeat(2,minmax(0,1fr))}}

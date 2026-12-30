@@ -20,9 +20,79 @@ const outputReasons={
   goal_provider_unavailable:'等待模型执行环境恢复',
   goal_budget_exhausted:'目标预算已达上限',
 };
+const issueCodeLabels={
+  missing_evidence:'缺少关键证据',
+  stale_evidence:'证据已过期或非当前轮次',
+  incomplete_output:'成果内容不完整',
+  quality_insufficient:'成果质量未达标',
+  effect_unknown:'外部操作结果待核实',
+  access_required:'需要补充访问权限或授权',
+  provider_unavailable:'执行环境或模型暂不可用',
+  goal_conflict:'与目标约束或定义冲突',
+  budget_exhausted:'目标预算已达上限',
+};
+const recoveryModeLabels={
+  reverify:'重新验收',
+  collect_evidence:'补充证据',
+  revise_output:'修订成果',
+  reconcile_effect:'核实外部结果',
+  wait_environment:'等待环境恢复',
+  human_review:'待人工复核',
+};
+const browserStatusLabels={
+  CONTENT_READY:'内容已就绪',
+  PARTIAL_CONTENT:'内容仅部分加载',
+  LOGIN_REQUIRED:'需要登录',
+  EMPTY_CONFIRMED:'已确认页面为空',
+  TAB_NOT_FOUND:'未找到目标标签页',
+  LOAD_TIMEOUT:'页面加载超时',
+};
+const displayStatusLabels={
+  active_running:'执行中',
+  auto_recovering:'自动修复中',
+  verifying:'验收中',
+  pending_action:'待处理',
+  paused:'已暂停',
+  accepted:'已验收',
+  failed:'失败',
+  cancelled:'已取消',
+};
+const blockerLabels={
+  dependencies:'等待上游成果',
+  execution_stopping:'等待实际停止',
+  effect_unverified:'外部回执待核实',
+  approval:'等待审批',
+  authorization:'等待目标授权恢复',
+  authorization_missing:'等待目标授权生效',
+  capability:'等待可用 Skill / MCP 能力',
+  provider:'等待模型执行环境恢复',
+  budget:'目标预算已达上限',
+  human_review:'待人工复核',
+};
+export function issueCodeText(code){
+  return Object.hasOwn(issueCodeLabels,code)?issueCodeLabels[code]:(code??'');
+}
+export function recoveryModeText(mode){
+  return Object.hasOwn(recoveryModeLabels,mode)?recoveryModeLabels[mode]:(mode??'');
+}
+export function browserStatusText(status){
+  return Object.hasOwn(browserStatusLabels,status)?browserStatusLabels[status]:(status??'');
+}
+export function displayStatusText(code){
+  return Object.hasOwn(displayStatusLabels,code)?displayStatusLabels[code]:(code??'');
+}
+export function blockerText(blocker){
+  return Object.hasOwn(blockerLabels,blocker)?blockerLabels[blocker]:(blocker??'');
+}
 export function goalReasonText(code){
   if(typeof code==='string'&&code.startsWith('acceptance_not_verified:'))return '独立验收未通过：'+code.slice('acceptance_not_verified:'.length).trim();
-  return Object.hasOwn(outputReasons,code)?outputReasons[code]:(code??'');
+  if(Object.hasOwn(outputReasons,code))return outputReasons[code];
+  if(Object.hasOwn(issueCodeLabels,code))return issueCodeLabels[code];
+  if(Object.hasOwn(recoveryModeLabels,code))return recoveryModeLabels[code];
+  if(Object.hasOwn(browserStatusLabels,code))return browserStatusLabels[code];
+  if(Object.hasOwn(displayStatusLabels,code))return displayStatusLabels[code];
+  if(Object.hasOwn(blockerLabels,code))return blockerLabels[code];
+  return code??'';
 }
 const diagnosticLabels={queued:'等待诊断',running:'正在检查',backoff:'冷却后重试',complete:'诊断已结束',exhausted:'自主诊断已达限额'};
 const labels={observed:'待诊断',investigating:'诊断中',reproduced:'已复现',mitigated:'已缓解',verifying:'核实恢复',resolved:'已解决',blocked:'条件不足',closed_unresolved:'未解决关闭',active:'全局可用',candidate:'候选',retired:'已退役',quarantined:'隔离',promote:'本模型启用',retain:'本模型保留',retire:'本模型不再绑定',quarantine:'本模型禁用',insufficient:'证据不足'};

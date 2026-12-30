@@ -1,6 +1,6 @@
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
-import {renderGrowth,bindMemory} from './goal-user-panels.js';
-import {createTasksController,buildAdoptDraft,findAdoptedGoal,extractEditableSchedule} from './goal-app-tasks.js';
+import {renderGrowth,bindMemory,goalReasonText} from './goal-user-panels.js';
+import {createTasksController,buildAdoptDraft,findAdoptedGoal,extractEditableSchedule,computeTaskMetrics} from './goal-app-tasks.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
 import {ICONS} from './icons.js';
@@ -20,8 +20,8 @@ const chatForm=requiredControl('chat-form',HTMLFormElement);
 const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
-const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
-let snapshot,view='chat',tab='once',loading=false,pendingForceRefresh=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null;const legacyCache=new Map();
+const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限',human_review:'待人工复核'};
+let snapshot,view='chat',tab='once',loading=false,pendingForceRefresh=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null;const legacyCache=new Map(),recoverFeedback=new Map();
 const btn=(text,action,id,revision='')=>`<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
 const permissionChoice=(risk,mode,id,allowDeny=false)=>{
@@ -188,7 +188,7 @@ function render(){
   $('status-dot').classList.toggle('busy',!!issue||snapshot.stopped);
   $('engine-label').textContent=chat?.label||'对话与后台模型';
   $('btn-composer-engine').textContent=chat?.label||'配置模型';
-  $('chat-active-label').textContent=(snapshot.runs??[]).filter(r=>['active','verifying'].includes(r.state)).length+' 项后台执行';
+  $('chat-active-label').textContent=computeTaskMetrics(snapshot).runningRuns+' 项执行中';
   const chatProblem=chat?.native?(chat.native.adapter!=='configured'?nativeAdapterLabel(chat)+' · 原连接记录已保留':chat.blocked?chat.status||'执行环境待恢复':chat.native.login==='verified'?null:'当前隔离、登录和模型仍待核实'):chat&&!chat.configured?'尚未完成对话模型配置':chat?.blocked?'对话模型或执行环境待恢复':null;
   $('chat-health').hidden=!chatProblem;
   if(chatProblem)$('chat-health').innerHTML='<div class="auth-banner-text"><strong>'+ICONS.alert+' '+esc(chatProblem)+'</strong></div><button type="button" class="btn btn-sm" data-settings-open="engines">模型与连接</button>';
@@ -214,6 +214,10 @@ function render(){
     $('approvals').insertAdjacentHTML('beforeend','<article class="card approval"><div class="card-head"><strong>需要扩大目标授权 · '+esc(q.risk)+'</strong></div><p>'+esc(q.capability)+' · '+esc(q.target)+'</p><details><summary>具体范围</summary><pre>'+esc(q.preview)+'</pre></details><div class="actions">'+permissionChoice(q.risk,defaultMode,q.id)+btn('允许此范围','scope-approve',q.id,q.rootRevision)+btn('拒绝','scope-reject',q.id,q.rootRevision)+'</div></article>');
   }
   tasks.render(snapshot,tab);
+  for(const [taskId,text] of recoverFeedback){
+    const feedbackEl=document.querySelector(`[data-recover-feedback="${CSS.escape(taskId)}"]`);
+    if(feedbackEl instanceof HTMLElement){feedbackEl.textContent=text;feedbackEl.hidden=!text;}
+  }
   $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.native?nativeStatusMarkup(m):'')+(m.policyBlocked?'<p class="meta">请恢复原隔离配置，禁止自动降级。</p>':m.blocked&&(!m.native||m.native.adapter==='configured')&&Number.isFinite(m.retryAt)?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+(snapshot.sandboxCandidates??[]).map(s=>'<p class="meta">'+esc(s.name)+' '+esc(s.version)+' · '+esc(s.status)+'</p>').join('')+'</details>':'';
   renderOffice(snapshot,esc,chip,btn);
   renderGrowth(snapshot,esc,chip);
@@ -299,9 +303,50 @@ document.addEventListener('click',async e=>{
   if(b.dataset.adoptLegacy){openAdoptLegacy(b.dataset.adoptLegacy);return;}
   if(b.dataset.editGoal){openEditGoal(b.dataset.editGoal);return;}
   if(b.dataset.runLink){switchView('tasks');taskFilter.value='';tasks.selectRun(b.dataset.runLink);return;}
+  if(b.dataset.authorizeGoal){
+    const targetGoal=snapshot?.goals.find(x=>x.id===b.dataset.authorizeGoal);
+    if(targetGoal){
+      switchView('tasks');
+      taskFilter.value='';
+      tasks.selectGoal(targetGoal.id,targetGoal.kind);
+      requestAnimationFrame(()=>{
+        const authBtn=document.querySelector('#task-detail [data-action="goal-authorize"]');
+        const details=authBtn?.closest('details');
+        if(details instanceof HTMLDetailsElement){details.open=true;details.scrollIntoView({behavior:'smooth',block:'nearest'});}
+      });
+    }
+    return;
+  }
   if(!snapshot)return;
   if(b.dataset.tab&&b.closest('#tabs')){selectTab(b.dataset.tab);return;}
   const a=b.dataset.action,id=encodeURIComponent(b.dataset.id??''),revision=b.dataset.revision;let route,body;
+  if(a==='recover-task'){
+    const taskId=b.dataset.taskId??'',mode=b.dataset.mode??'',expectedAttemptId=b.dataset.attemptId??'';
+    if(!taskId||!mode||b.disabled)return;
+    const requestKey=crypto.randomUUID();
+    b.disabled=true;
+    const feedbackEl=document.querySelector(`[data-recover-feedback="${CSS.escape(taskId)}"]`);
+    const showFeedback=text=>{
+      recoverFeedback.set(taskId,text);
+      if(feedbackEl instanceof HTMLElement){feedbackEl.textContent=text;feedbackEl.hidden=!text;}
+      message(text);
+    };
+    try{
+      const response=await fetch('/api/goal-runtime/recover-task',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({taskId,expectedAttemptId,mode,requestKey})});
+      if(response.status===401||response.status===403){location.reload();return;}
+      const value=await response.json();
+      const rawReason=value?.reason??value?.error??'';
+      if(response.ok&&value?.accepted){
+        showFeedback(rawReason==='duplicate_request_key'?'已提交过相同操作，未重复执行。':'已提交处理请求，正在刷新状态…');
+      }else{
+        const text=rawReason==='duplicate_request_key'?'操作已提交过，请勿重复点击。':rawReason==='stale_attempt'?'任务状态已更新，请刷新后重试。':rawReason==='use_run_cancel_endpoint'?'请使用「取消执行」停止整个运行。':goalReasonText(rawReason)||'当前无法执行该操作，请刷新后重试。';
+        showFeedback(text);
+      }
+      await refresh(true);
+    }catch(error){showFeedback(error.message||'请求未完成，请重试。');}
+    finally{b.disabled=false;}
+    return;
+  }
   if(a==='legacy-history'||a==='legacy-history-before'){try{legacyCache.set(b.dataset.id,await api('/legacy-history/'+id+(a==='legacy-history-before'?'?before='+encodeURIComponent(revision):'')));render();}catch(error){message(error.message);}return;}
   if(b.id==='emergency'){if(!snapshot.stopped&&!window.confirm('停止新的后台调度并安全停止当前执行？已发生的外部操作不会撤回。'))return;route='/emergency-stop';body={stopped:!snapshot.stopped};}
   else if(a==='budget-run'||a==='budget-occurrence'){let run;if(a==='budget-run')run=snapshot.runs.find(r=>r.id===b.dataset.id);else{const [g,k]=JSON.parse(b.dataset.id);const o=snapshot.occurrences.find(o=>o.goalId===g&&o.key===k);if(o)run={...o,goalRevision:o.goalRevision};}const u=run?.budget;if(!u)return;
