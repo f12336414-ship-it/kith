@@ -3,8 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
+import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { createMonitoringRoutes } from '../dist/adapters/channels/web-routes-monitoring.js';
+import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
 import {
@@ -28,10 +32,13 @@ import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { planEventSettlement } from '../dist/runtime/workstreams/event-settlement.js';
 import { scheduledExecutionOp } from '../dist/runtime/workstreams/scheduled-evidence.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
+import { prepareTask } from '../dist/runtime/workstreams/workstream-context.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
+import { listScopeUnverifiedActions } from '../dist/runtime/workstreams/workstream-state-machine.js';
 import { taskExecutionSlice } from '../dist/runtime/workstreams/workstream-task-contract.js';
 import { evaluateRootVerification } from '../dist/runtime/workstreams/workstream-verification.js';
+import { renderMonitoringPanel } from '../web/work-monitoring-panel.js';
 
 const ALLOW_OPTIONS = [
   { optionId: 'allow', kind: 'allow_once', name: 'Allow once' },
@@ -190,7 +197,7 @@ function createRealHarness(ws, opts = {}) {
   coord?.start();
 
   return {
-    bus, dbPath, store, mem, tasks, workstreams, runtime, taskLane, coord, actionGuard, calls, deliveredReceipts,
+    bus, dbPath, store, mem, tasks, proactive, workstreams, runtime, taskLane, coord, actionGuard, calls, deliveredReceipts,
     async close() {
       coord?.dispose();
       actionGuard.dispose();
@@ -611,15 +618,15 @@ test('P1-2: untrusted failed_safe blocks reserve on content_hash, target_key, an
         assert.equal(dupAfterRestart.actionId, actionId, tag);
       }
 
-      // Verify DB-level v32 partial unique indexes also enforce blocking against raw duplicate inserts
+      // Verify DB-level v32 external_action_locks PK enforces blocking against raw duplicate lock inserts
       const sample = store.actions.getById(untrustedCases[0].actionId);
       const rawDb = new DatabaseSync(dbPath);
       try {
         assert.throws(() => {
           rawDb.prepare(
-            `INSERT INTO external_actions (id, task_id, scope_id, platform, account, action_type, content_hash, status, created_at, updated_at)
-             VALUES ('act_raw_dup', 't_raw', 'ws:dedup', ?, ?, ?, ?, 'reserved', ?, ?)`,
-          ).run(sample.platform, sample.account, sample.actionType, sample.contentHash, sample.createdAt, sample.updatedAt);
+            `INSERT INTO external_action_locks (platform, account, action_type, lock_kind, lock_key, action_id, created_at)
+             VALUES (?, ?, ?, 'content_hash', ?, ?, ?)`,
+          ).run(sample.platform, sample.account, sample.actionType, sample.contentHash, sample.id, sample.createdAt);
         }, /UNIQUE/i);
       } finally {
         rawDb.close();
@@ -804,33 +811,121 @@ test('P1-2: untrusted confirmed/failed_safe can be upgraded or corrected by trus
     }
   });
 
-  // v31 -> v32 migration safely deduplicates legacy duplicate untrusted failed_safe rows without crashing
+  // P0 hardening: v31 -> v32 migration preserves 100% of external_actions rows (zero deletion),
+  // populates external_action_locks across independent keys, and atomically backfills on release.
   await withTempDir(async (ws) => {
     const dbPath = path.join(ws, 'legacy-v31.db');
     const raw = new DatabaseSync(dbPath);
     try {
       runSqliteMigrations(raw, { projectSlug }, 31);
-      raw.prepare(
-        `INSERT INTO external_actions (id, task_id, scope_id, platform, account, action_type, content_hash, target_key, publish_intent_id, evidence_source, status, created_at, updated_at)
-         VALUES (?, ?, 'ws:mig', 'csdn', 'me', 'publish', 'h_dup', 'tk_dup', 'pi_dup', 'model_reported', 'failed_safe', ?, ?)`,
-      ).run('act_old', 't_old', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
-      raw.prepare(
-        `INSERT INTO external_actions (id, task_id, scope_id, platform, account, action_type, content_hash, target_key, publish_intent_id, evidence_source, status, created_at, updated_at)
-         VALUES (?, ?, 'ws:mig', 'csdn', 'me', 'publish', 'h_dup', 'tk_dup', 'pi_dup', 'model_reported', 'failed_safe', ?, ?)`,
-      ).run('act_new', 't_new', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z');
+      const ins = raw.prepare(
+        `INSERT INTO external_actions
+         (id, task_id, scope_id, platform, account, action_type, content_hash, target_key, publish_intent_id, evidence_source, status, external_url, created_at, updated_at)
+         VALUES (?, ?, 'ws:mig', 'csdn', 'me', 'publish', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      // 1) Confirmed historical publish sharing publish_intent_id='pi_shared' with row #2, distinct content_hash='h_conf_1'
+      ins.run('act_1_confirmed', 't_1', 'h_conf_1', 'tk_conf_1', 'pi_shared', 'adapter', 'confirmed', 'https://blog.csdn.net/me/p/1', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z');
+      // 2) Untrusted failed_safe sharing publish_intent_id='pi_shared', but owning independent content_hash='h_fs_indep' & target_key='tk_fs_indep'
+      ins.run('act_2_untrusted_fs_shared_pi', 't_2', 'h_fs_indep', 'tk_fs_indep', 'pi_shared', 'model_reported', 'failed_safe', null, '2026-01-01T01:00:00.000Z', '2026-01-01T01:00:00.000Z');
+      // 3) Second untrusted failed_safe (older duplicate sharing content_hash='h_dup_pair' with row #4)
+      ins.run('act_3_untrusted_fs_older', 't_3', 'h_dup_pair', 'tk_dup_pair', 'pi_dup_pair', 'model_reported', 'failed_safe', null, '2026-01-01T02:00:00.000Z', '2026-01-01T02:00:00.000Z');
+      // 4) Newer uncertain record sharing keys with row #3 (wins initial lock; once verified failed_safe, lock MUST backfill to row #3!)
+      ins.run('act_4_uncertain_newer', 't_4', 'h_dup_pair', 'tk_dup_pair', 'pi_dup_pair', 'adapter', 'uncertain', null, '2026-01-01T03:00:00.000Z', '2026-01-03T00:00:00.000Z');
+      // 5) Trusted adapter failed_safe (must remain preserved in ledger without acquiring any lock)
+      ins.run('act_5_trusted_fs', 't_5', 'h_safe_free', 'tk_safe_free', 'pi_safe_free', 'adapter', 'failed_safe', null, '2026-01-01T04:00:00.000Z', '2026-01-04T00:00:00.000Z');
+      // 6) Standalone reserved record
+      ins.run('act_6_reserved', 't_6', 'h_res_6', 'tk_res_6', 'pi_res_6', null, 'reserved', null, '2026-01-01T05:00:00.000Z', '2026-01-05T00:00:00.000Z');
     } finally { raw.close(); }
 
     const upgraded = createSqliteStorage(dbPath, ws, { projectSlug });
     try {
       assert.equal(upgraded.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-      assert.equal(upgraded.actions.getById('act_old'), null);
-      assert.equal(upgraded.actions.getById('act_new')?.status, 'failed_safe');
-      const blocked = upgraded.actions.reserve({
-        id: 'act_after_mig', taskId: 't_after', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
-        actionType: 'publish', contentHash: 'h_dup', targetKey: 'tk_dup', publishIntentId: 'pi_dup',
+      // All 6 rows MUST be 100% preserved (zero deletion!)
+      const checkRaw = new DatabaseSync(dbPath);
+      try {
+        const total = checkRaw.prepare('SELECT COUNT(*) AS c FROM external_actions').get().c;
+        const untrustedFs = checkRaw.prepare(
+          "SELECT COUNT(*) AS c FROM external_actions WHERE status = 'failed_safe' AND (evidence_source IS NULL OR evidence_source NOT IN ('adapter','verified_readonly','user_reconcile'))",
+        ).get().c;
+        assert.equal(total, 6, 'v32 migration must preserve 100% of external_actions rows');
+        assert.equal(untrustedFs, 2, 'v32 migration must keep both untrusted failed_safe rows intact');
+      } finally { checkRaw.close(); }
+
+      for (const id of ['act_1_confirmed', 'act_2_untrusted_fs_shared_pi', 'act_3_untrusted_fs_older', 'act_4_uncertain_newer', 'act_5_trusted_fs', 'act_6_reserved']) {
+        assert.ok(upgraded.actions.getById(id), `row ${id} must survive v32 migration`);
+      }
+
+      // Independent content_hash of row #2 MUST STILL block even with a brand-new publish_intent_id
+      const blockedByIndepHash = upgraded.actions.reserve({
+        id: 'act_try_indep_hash', taskId: 't_try1', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_fs_indep', targetKey: 'tk_brand_new', publishIntentId: 'pi_brand_new',
       });
-      assert.equal(blocked.allowed, false);
-      assert.equal(blocked.actionId, 'act_new');
+      assert.equal(blockedByIndepHash.allowed, false, 'independent content_hash of untrusted failed_safe must remain locked after v32 migration');
+      assert.equal(blockedByIndepHash.actionId, 'act_2_untrusted_fs_shared_pi');
+      assert.equal(blockedByIndepHash.status, 'failed_safe');
+
+      // Shared publish_intent_id is owned by higher-priority confirmed row #1
+      const blockedBySharedPi = upgraded.actions.reserve({
+        id: 'act_try_shared_pi', taskId: 't_try2', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_completely_new', publishIntentId: 'pi_shared',
+      });
+      assert.equal(blockedBySharedPi.allowed, false);
+      assert.equal(blockedBySharedPi.actionId, 'act_1_confirmed');
+
+      // Trusted failed_safe row #5 never held a lock -> reserve succeeds immediately
+      const allowedOnTrustedFs = upgraded.actions.reserve({
+        id: 'act_try_safe_free', taskId: 't_try3', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_safe_free', targetKey: 'tk_safe_free', publishIntentId: 'pi_safe_free',
+      });
+      assert.equal(allowedOnTrustedFs.allowed, true);
+
+      // Reconciling row #2 as trusted failed_safe releases its independent content_hash lock -> reserve now succeeds
+      const verRow2 = upgraded.actions.finish(
+        { actionId: 'act_2_untrusted_fs_shared_pi', status: 'failed_safe', note: 'user verified absent' },
+        { taskId: 't_reviewer', scopeId: 'ws:mig' }, 'uncertain', 'user_reconcile',
+      );
+      assert.ok(verRow2);
+      assert.equal(verRow2.status, 'failed_safe');
+      assert.equal(verRow2.evidenceSource, 'user_reconcile');
+      const allowedAfterRow2Release = upgraded.actions.reserve({
+        id: 'act_retry_indep_hash', taskId: 't_try4', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_fs_indep', targetKey: 'tk_fs_indep', publishIntentId: 'pi_brand_new_2',
+      });
+      assert.equal(allowedAfterRow2Release.allowed, true, 'releasing sole holder of h_fs_indep must unlock reserve');
+
+      // Backfill test: row #4 initially holds lock for h_dup_pair/tk_dup_pair/pi_dup_pair over row #3
+      const blockedByRow4 = upgraded.actions.reserve({
+        id: 'act_try_dup_1', taskId: 't_try5', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_dup_pair', targetKey: 'tk_dup_pair', publishIntentId: 'pi_dup_pair',
+      });
+      assert.equal(blockedByRow4.allowed, false);
+      assert.equal(blockedByRow4.actionId, 'act_4_uncertain_newer');
+
+      // Once row #4 is reconciled to trusted failed_safe, lock MUST automatically backfill to still-blocking row #3!
+      const verRow4 = upgraded.actions.finish(
+        { actionId: 'act_4_uncertain_newer', status: 'failed_safe', note: 'row 4 verified absent' },
+        { taskId: 't_reviewer', scopeId: 'ws:mig' }, 'uncertain', 'user_reconcile',
+      );
+      assert.ok(verRow4);
+      const stillBlockedByBackfill = upgraded.actions.reserve({
+        id: 'act_try_dup_2', taskId: 't_try6', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_dup_pair', targetKey: 'tk_dup_pair', publishIntentId: 'pi_dup_pair',
+      });
+      assert.equal(stillBlockedByBackfill.allowed, false, 'releasing row #4 must backfill lock to still-blocking historical row #3');
+      assert.equal(stillBlockedByBackfill.actionId, 'act_3_untrusted_fs_older');
+      assert.equal(stillBlockedByBackfill.status, 'failed_safe');
+
+      // After row #3 is ALSO reconciled to trusted failed_safe, no blocking row remains -> reserve finally unlocks!
+      const verRow3 = upgraded.actions.finish(
+        { actionId: 'act_3_untrusted_fs_older', status: 'failed_safe', note: 'row 3 also verified absent' },
+        { taskId: 't_reviewer', scopeId: 'ws:mig' }, 'uncertain', 'user_reconcile',
+      );
+      assert.ok(verRow3);
+      const allowedAfterBothCleared = upgraded.actions.reserve({
+        id: 'act_try_dup_3', taskId: 't_try7', scopeId: 'ws:mig', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_dup_pair', targetKey: 'tk_dup_pair', publishIntentId: 'pi_dup_pair',
+      });
+      assert.equal(allowedAfterBothCleared.allowed, true, 'after both blocking rows are verified failed_safe, reserve unlocks');
     } finally {
       upgraded.close();
     }
@@ -1188,6 +1283,585 @@ test('P1-4 review follow-up: confirmVerification ignores healthy live sibling re
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
       assert.equal(h.store.tasks.getById(sibling.id).status, 'running');
       assert.equal(h.store.actions.getById(liveAct.actionId).status, 'reserved');
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test('Hardening P1-1: paired-owner verification HTTP APIs enforce 403/400/409/200, protect email, settle ws & main actions, and UI drops kith_action_reconcile prompt', async () => {
+  await withTempDir(async (ws) => {
+    const h = createRealHarness(ws, { startTaskLane: false, startCoordinator: false });
+    const sessions = new WebSessions(ws, path.join(ws, 'sessions'));
+    const monitoring = createMonitoringRoutes({
+      monitors: h.store.monitors,
+      subscriptions: h.store.subscriptions,
+      events: h.store.events,
+      actions: h.store.actions,
+      tasks: h.store.tasks,
+      getDetail: (s) => h.workstreams.getWorkstreamDetail(s),
+      runPlanNow: async (id) => ({ plan: h.store.monitors.getPlan(id), inserted: 0, deduplicated: 0 }),
+      confirmVerification: (slug, input) => h.runtime.confirmVerification(slug, input),
+      reconcileMainAction: (input, owner) => h.actionGuard.reconcileByUser(input, owner),
+    });
+    const web = new WebChannel(
+      fileURLToPath(new URL('../web/', import.meta.url)),
+      [monitoring],
+      h.bus,
+      { port: 0, sessions, getHealthStatus: () => ({ online: true }) },
+    );
+    await web.start();
+    try {
+      const origin = `http://127.0.0.1:${web.getPort()}`;
+      async function call(method, url, headers = {}, body) {
+        const r = await fetch(origin + url, {
+          method,
+          headers: {
+            ...headers,
+            ...(method === 'GET' ? {} : { Origin: origin, 'Content-Type': 'application/json' }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+        return { status: r.status, body: await r.json(), cookie: r.headers.get('set-cookie') };
+      }
+
+      const pair = await call('POST', '/api/session/pair', {}, { code: sessions.issue() });
+      assert.equal(pair.status, 200);
+      const owner = { Cookie: pair.cookie.split(';')[0] };
+      const bearer = { Authorization: `Bearer ${web.getAuthToken()}` };
+
+      h.workstreams.createWorkstream({ slug: 'verify-api', title: 'Verify API', autonomy: 'full', platforms: ['CSDN', 'X'] });
+
+      // Seed task with a model_reconcile confirmed action (still untrusted) + an untrusted failed_safe action + a controlled email action
+      const orig = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Publish CSDN', project: 'verify-api', queueProfile: 'workspace', sideEffect: true,
+        payload: { project: 'verify-api', autonomy: 'full' },
+      }).task;
+      assert.equal(h.store.tasks.claim(orig), true);
+      h.store.tasks.markSideEffect(orig.id);
+
+      const actModelRec = h.actionGuard.reserve({
+        platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'pi_csdn_1',
+        title: 'CSDN Post', content: 'body csdn', taskId: orig.id, scopeId: 'ws:verify-api',
+      });
+      h.actionGuard.finish({ actionId: actModelRec.actionId, status: 'uncertain', note: 'timeout' }, { taskId: orig.id, scopeId: 'ws:verify-api' }, 'reserved', 'adapter');
+      const mr = h.actionGuard.finish(
+        { actionId: actModelRec.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/42', note: 'model checked' },
+        { taskId: orig.id, scopeId: 'ws:verify-api' }, 'uncertain', 'model_reconcile',
+      );
+      assert.equal(mr.updated, true);
+      assert.equal(mr.action.evidenceSource, 'model_reconcile');
+      h.store.tasks.updateStatus(orig.id, 'needs_human_check', undefined, 'crash_interrupted');
+
+      const actUntrustedFs = h.actionGuard.reserve({
+        platform: 'x', account: 'me', actionType: 'publish', publishIntentId: 'pi_x_untrusted_fs',
+        title: 'X Draft', content: 'body x', taskId: 't_x_old', scopeId: 'ws:verify-api',
+      });
+      h.actionGuard.finish(
+        { actionId: actUntrustedFs.actionId, status: 'failed_safe', note: 'model claimed absent' },
+        { taskId: 't_x_old', scopeId: 'ws:verify-api' }, 'reserved', 'model_reported',
+      );
+
+      // Controlled email action (inserted directly via store.actions.reserve as SMTP adapter does)
+      const mailActId = 'act_mail_protected_1';
+      h.store.actions.reserve({
+        id: mailActId, taskId: 't_mail_1', scopeId: 'ws:verify-api', platform: 'email',
+        account: 'u@example.test', actionType: 'send', contentHash: 'h_mail_1', title: 'Weekly mail',
+      });
+      h.store.actions.markAllReservedUncertain('smtp timeout');
+
+      // Main-scope non-email action
+      const mainAct = h.actionGuard.reserve({
+        platform: 'github', account: 'me', actionType: 'reply', targetKey: 'comment:main_99',
+        title: 'Main reply', content: 'main reply body', taskId: 't_main_1', scopeId: 'main',
+      });
+      h.actionGuard.finish({ actionId: mainAct.actionId, status: 'uncertain', note: 'socket drop' }, { taskId: 't_main_1', scopeId: 'main' }, 'reserved', 'adapter');
+
+      // Main-scope controlled email action
+      const mainMailId = 'act_main_mail_1';
+      h.store.actions.reserve({
+        id: mainMailId, taskId: 't_main_mail', scopeId: 'main', platform: 'email',
+        account: 'u@example.test', actionType: 'send', contentHash: 'h_mail_main', title: 'Main mail',
+      });
+      h.store.actions.markAllReservedUncertain('smtp timeout');
+
+      // GET /api/workstreams/:slug/monitoring surfaces unverifiedActions
+      const monGet = await call('GET', '/api/workstreams/verify-api/monitoring', bearer);
+      assert.equal(monGet.status, 200);
+      const listedIds = (monGet.body.unverifiedActions || []).map((a) => a.id);
+      assert.ok(listedIds.includes(actModelRec.actionId));
+      assert.ok(listedIds.includes(actUntrustedFs.actionId));
+      assert.ok(listedIds.includes(mailActId));
+
+      // 1. Unpaired requests (Bearer token only, no ownerSessionKey) MUST get 403 on both verification endpoints
+      const wsConfirmUrl = '/api/workstreams/verify-api/verifications/confirm';
+      assert.equal((await call('POST', wsConfirmUrl, bearer, { actionId: actModelRec.actionId, outcome: 'confirmed', note: 'ok' })).status, 403);
+      assert.equal((await call('POST', `/api/actions/${mainAct.actionId}/reconcile`, bearer, { outcome: 'confirmed', note: 'ok' })).status, 403);
+      // Even with both Cookie + Authorization header, non-browser programmatic mix is rejected by WebChannel
+      assert.equal((await call('POST', wsConfirmUrl, { ...owner, ...bearer }, { actionId: actModelRec.actionId, outcome: 'confirmed', note: 'ok' })).status, 403);
+
+      // 2. Empty note / invalid outcome / invalid externalUrl MUST return 400
+      for (const badBody of [
+        { actionId: actModelRec.actionId, outcome: 'confirmed', note: '' },
+        { actionId: actModelRec.actionId, outcome: 'confirmed', note: '   ' },
+        { actionId: actModelRec.actionId, outcome: 'uncertain', note: 'bad outcome' },
+        { actionId: actModelRec.actionId, outcome: 'invalid', note: 'bad outcome' },
+        { actionId: actModelRec.actionId, outcome: 'confirmed', note: 'bad url', externalUrl: 'javascript:alert(1)' },
+      ]) {
+        assert.equal((await call('POST', wsConfirmUrl, owner, badBody)).status, 400, `ws confirm 400: ${JSON.stringify(badBody)}`);
+        assert.equal((await call('POST', `/api/actions/${mainAct.actionId}/reconcile`, owner, badBody)).status, 400, `action reconcile 400: ${JSON.stringify(badBody)}`);
+      }
+
+      // 3. Controlled email/send records MUST return 409 on both endpoints (cannot bypass mail mandate review)
+      assert.equal((await call('POST', wsConfirmUrl, owner, { actionId: mailActId, outcome: 'confirmed', note: 'bypass attempt' })).status, 409);
+      assert.equal((await call('POST', `/api/actions/${mailActId}/reconcile`, owner, { outcome: 'confirmed', note: 'bypass attempt' })).status, 409);
+      assert.equal((await call('POST', `/api/actions/${mainMailId}/reconcile`, owner, { outcome: 'confirmed', note: 'bypass attempt' })).status, 409);
+      assert.equal(h.store.actions.getById(mailActId).status, 'uncertain');
+      assert.equal(h.store.actions.getById(mainMailId).status, 'uncertain');
+
+      // 4. Paired owner verifies untrusted failed_safe via ws confirm -> unlocks dedup
+      assert.equal(
+        h.actionGuard.reserve({
+          platform: 'x', account: 'me', actionType: 'publish', publishIntentId: 'pi_x_untrusted_fs',
+          content: 'retry before verify', taskId: 't_x_retry_1', scopeId: 'ws:verify-api',
+        }).allowed,
+        false,
+      );
+      const unlockRes = await call('POST', wsConfirmUrl, owner, {
+        actionId: actUntrustedFs.actionId, outcome: 'failed_safe', note: '人工确认 X 未发布，解除防重',
+      });
+      assert.equal(unlockRes.status, 200);
+      assert.equal(unlockRes.body.ok, true);
+      assert.equal(h.store.actions.getById(actUntrustedFs.actionId).status, 'failed_safe');
+      assert.equal(h.store.actions.getById(actUntrustedFs.actionId).evidenceSource, 'user_reconcile');
+      const retryAfterUnlock = h.actionGuard.reserve({
+        platform: 'x', account: 'me', actionType: 'publish', publishIntentId: 'pi_x_untrusted_fs',
+        content: 'retry after verify', taskId: 't_x_retry_2', scopeId: 'ws:verify-api',
+      });
+      assert.equal(retryAfterUnlock.allowed, true, 'user_reconcile failed_safe must unlock dedup');
+      // Settle the retry action so only mailActId or actModelRec remain
+      h.actionGuard.finish({ actionId: retryAfterUnlock.actionId, status: 'failed_safe', note: 'cleanup' }, { taskId: 't_x_retry_2', scopeId: 'ws:verify-api' }, 'reserved', 'adapter');
+
+      // Clear mailActId via trusted mail-mandate equivalent so actModelRec can settle orig cleanly
+      h.store.actions.finish({ actionId: mailActId, status: 'confirmed', note: 'verified via mail panel' }, { taskId: 't_mail_1', scopeId: 'ws:verify-api' }, 'uncertain', 'user_reconcile');
+
+      // 5. Paired owner upgrades model_reconcile confirmed -> user_reconcile confirmed and settles needs_human_check
+      const confirmRes = await call('POST', wsConfirmUrl, owner, {
+        taskId: orig.id, actionId: actModelRec.actionId, outcome: 'confirmed',
+        externalUrl: 'https://blog.csdn.net/me/article/details/42', note: '人工打开线上页面确认已发布',
+      });
+      assert.equal(confirmRes.status, 200);
+      assert.equal(confirmRes.body.ok, true);
+      assert.equal(confirmRes.body.settled, true);
+      assert.equal(h.store.actions.getById(actModelRec.actionId).evidenceSource, 'user_reconcile');
+      assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
+
+      // 6. Paired owner reconciles main-scope non-email action via POST /api/actions/:id/reconcile
+      const mainRes = await call('POST', `/api/actions/${mainAct.actionId}/reconcile`, owner, {
+        outcome: 'confirmed', externalUrl: 'https://github.com/org/repo/issues/1#99', note: '人工确认 GitHub 回复已生效',
+      });
+      assert.equal(mainRes.status, 200);
+      assert.equal(mainRes.body.ok, true);
+      assert.equal(mainRes.body.action.evidenceSource, 'user_reconcile');
+      assert.equal(h.store.actions.getById(mainAct.actionId).evidenceSource, 'user_reconcile');
+      // Re-reconciling an already trusted action with opposite status MUST fail 409
+      assert.equal((await call('POST', `/api/actions/${mainAct.actionId}/reconcile`, owner, { outcome: 'failed_safe', note: 'flip' })).status, 409);
+
+      // 7. Frontend UI static + render assertions:
+      //    - web/work-inspector-pane.js & workstream-diagnostics MUST NOT guide the user to tell the model to call kith_action_reconcile
+      //    - workstream-diagnostics uncertain_action routes primary CTA directly to open_monitoring
+      //    - web/work-monitoring-panel.js renders confirm/unlock buttons for non-email unverified actions and redirects email
+      const inspectorSrc = fs.readFileSync(fileURLToPath(new URL('../web/work-inspector-pane.js', import.meta.url)), 'utf8');
+      assert.doesNotMatch(inspectorSrc, /kith_action_reconcile/, 'web/work-inspector-pane.js must not instruct model to call kith_action_reconcile');
+      assert.match(inspectorSrc, /data-unverified-action/, 'web/work-inspector-pane.js must navigate to unverified actions section');
+
+      const diagUnv = h.actionGuard.reserve({
+        platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'pi_diag_check',
+        title: 'Diag Post', content: 'diag body', taskId: 't_diag_1', scopeId: 'ws:verify-api',
+      });
+      h.actionGuard.finish({ actionId: diagUnv.actionId, status: 'uncertain', note: 'timeout' }, { taskId: 't_diag_1', scopeId: 'ws:verify-api' }, 'reserved', 'adapter');
+      const diagDetail = h.workstreams.getWorkstreamDetail('verify-api');
+      assert.equal(diagDetail.workstream.diagnosis?.code, 'uncertain_action');
+      assert.equal(diagDetail.workstream.diagnosis?.actions?.[0]?.kind, 'open_monitoring', 'uncertain_action primary CTA must open monitoring panel for human verification');
+      assert.doesNotMatch(JSON.stringify(diagDetail.workstream.diagnosis), /kith_action_reconcile/, 'uncertain_action diagnosis must not instruct model to call kith_action_reconcile');
+
+      // Orphan actionId (no taskId) verified without explicit taskId MUST NOT settle an unrelated needs_human_check task in the same scope
+      const unrelatedHc = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Unrelated HC', project: 'verify-api', queueProfile: 'workspace', sideEffect: true,
+        payload: { project: 'verify-api', autonomy: 'full' },
+      }).task;
+      assert.equal(h.store.tasks.claim(unrelatedHc), true);
+      h.store.tasks.updateStatus(unrelatedHc.id, 'needs_human_check', undefined, 'approval_interrupted');
+      const orphanActionId = 'act_orphan_no_task';
+      h.store.actions.reserve({
+        id: orphanActionId, scopeId: 'ws:verify-api', platform: 'csdn', account: 'me',
+        actionType: 'publish', contentHash: 'h_orphan_no_task', title: 'Orphan post',
+      });
+      h.store.actions.markAllReservedUncertain('orphan timeout');
+      // Clear diagUnv first so orphanActionId is the sole unverified action
+      h.actionGuard.reconcileByUser({ actionId: diagUnv.actionId, status: 'confirmed', note: 'cleanup' }, { taskId: 't_diag_1', scopeId: 'ws:verify-api' });
+      const orphanRes = await call('POST', wsConfirmUrl, owner, { actionId: orphanActionId, outcome: 'confirmed', note: 'verified orphan only' });
+      assert.equal(orphanRes.status, 200);
+      assert.equal(h.store.actions.getById(orphanActionId).evidenceSource, 'user_reconcile');
+      assert.equal(h.store.tasks.getById(unrelatedHc.id).status, 'needs_human_check', 'verifying orphan actionId must not cancel unrelated needs_human_check task');
+
+      const panelHtml = renderMonitoringPanel({
+        workstream: { slug: 'verify-api', businessHealth: [] },
+        unverifiedActions: [
+          {
+            id: 'act_ui_csdn', platform: 'csdn', account: 'me', actionType: 'publish', status: 'confirmed',
+            evidenceSource: 'model_reconcile', title: 'CSDN Post', taskId: 't_ui_1',
+            externalUrl: 'https://blog.csdn.net/me/p/9', updatedAt: new Date().toISOString(),
+          },
+          {
+            id: 'act_ui_mail', platform: 'email', account: 'u@example.test', actionType: 'send', status: 'uncertain',
+            evidenceSource: 'adapter', title: 'Protected Mail', taskId: 't_ui_2', updatedAt: new Date().toISOString(),
+          },
+        ],
+      });
+      assert.match(panelHtml, /data-unverified-actions/);
+      assert.match(panelHtml, /data-unverified-action="act_ui_csdn"/);
+      assert.match(panelHtml, /data-action-verify="act_ui_csdn"[^>]*data-outcome="confirmed"[^>]*>确认已生效/);
+      assert.match(panelHtml, /data-action-verify="act_ui_csdn"[^>]*data-outcome="failed_safe"[^>]*>确认未发出（解除防重）/);
+      assert.doesNotMatch(panelHtml, /data-action-verify="act_ui_mail"/, 'controlled email must not render generic verify buttons');
+      assert.match(panelHtml, /邮件委托/, 'controlled email must direct user to mail mandate review');
+    } finally {
+      await web.stop();
+      await h.close();
+    }
+  });
+});
+
+test('Hardening P1-2: auto triggers (wakeup, monitor, webhook, signal, continue) and claim-stage prepareTask stay blocked with waiting_verification while unverified action exists, and resume after user confirmation', async () => {
+  await withTempDir(async (ws) => {
+    const h = createRealHarness(ws, { startTaskLane: false, startCoordinator: false });
+    try {
+      const slug = 'auto-vs-manual';
+      h.workstreams.createWorkstream({
+        slug, title: 'Auto vs Manual', autonomy: 'full', platforms: ['CSDN'], nextStep: '发布并回复评论',
+      });
+
+      // Seed an unverified action (model_reported confirmed) with NO needs_human_check and NO circuit
+      const unv = h.actionGuard.reserve({
+        platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'pi_unv_gate',
+        content: 'unverified post', taskId: 't_done_prev', scopeId: `ws:${slug}`,
+      });
+      h.actionGuard.finish(
+        { actionId: unv.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/77', note: 'model self report' },
+        { taskId: 't_done_prev', scopeId: `ws:${slug}` }, 'reserved', 'model_reported',
+      );
+      assert.equal(h.store.tasks.listActive().length, 0);
+      assert.equal(h.store.schedule.getCircuit(slug), null);
+
+      // 1. Direct automatic triggers MUST all return waiting_verification without creating any task
+      for (const source of ['monitor', 'wakeup', 'webhook', 'signal', 'continue']) {
+        const res = h.runtime.triggerStep(slug, { source, actor: 'system', summary: `auto ${source}` });
+        assert.equal(res.accepted, false, `${source} must be blocked while unverified action exists`);
+        assert.equal(res.reason, 'waiting_verification', `${source} reason must be waiting_verification`);
+      }
+      assert.equal(h.store.tasks.listActive().length, 0, 'no writable task may be created by auto triggers');
+
+      // 2. Scheduled wakeup onWakeup MUST return 'defer' and create 0 tasks
+      const wakeDisp = h.runtime.onWakeup({
+        topicKey: `ws:${slug}`, note: 'scheduled check', wakeAtIso: new Date(Date.now() - 1000).toISOString(),
+      });
+      assert.equal(wakeDisp, 'defer', 'onWakeup must defer while unverified action exists');
+      assert.equal(h.store.tasks.listActive().length, 0);
+
+      // 3. Monitor event routed / flushed MUST stay safely queued (not dropped, not dispatched into writable task)
+      const ev = h.store.events.ingest({
+        source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'raw_gate_1', businessKey: 'csdn:comment:gate1', targetSlug: slug,
+        title: 'New Comment', summary: 'Reader asked question', payload: {},
+      }).record;
+      h.runtime.getEventRouter().flushWorkstream(slug);
+      assert.equal(h.store.tasks.listActive().length, 0, 'flushWorkstream must not dispatch writable task while unverified action exists');
+      assert.equal(h.store.events.listBySlug(slug).find((e) => e.id === ev.id)?.status, 'queued', 'monitor event must stay safely queued');
+
+      // 4. Claim-stage guard (prepareTask): even if a writable task was already queued BEFORE the unverified action appeared,
+      //    prepareTask MUST defer it instead of letting TaskLaneManager claim & execute it!
+      const preQueued = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Pre-queued writable', project: slug, queueProfile: 'workspace', sideEffect: true,
+        payload: { project: slug, autonomy: 'full', trigger: { source: 'monitor', summary: 'pre-queued' } },
+      }).task;
+      const prepBlocked = prepareTask(preQueued, {
+        workstreams: h.workstreams,
+        taskRepo: h.store.tasks,
+        actionRepo: h.store.actions,
+        scheduleRepo: h.store.schedule,
+        schedulerControl: h.store.schedulerControl,
+        memory: h.mem,
+      });
+      assert.equal(prepBlocked, 'defer', 'claim-stage prepareTask must defer writable task when unverified action exists');
+      h.store.tasks.updateStatus(preQueued.id, 'cancelled');
+
+      // 5. Manual trigger is forced into strictly read-only reconcile mode (never writable)
+      const manual = h.runtime.triggerStep(slug, { source: 'user', actor: 'user', summary: '手动点运行' });
+      assert.equal(manual.accepted, true);
+      assert.equal(manual.task.sideEffect, false, 'manual trigger under unverified action must have sideEffect=false');
+      assert.equal(manual.task.capabilityCeiling?.readOnly, true, 'manual trigger must set capabilityCeiling.readOnly=true');
+      assert.equal(JSON.parse(manual.task.payloadJson).recoveryMode, 'reconcile_readonly');
+      h.store.tasks.updateStatus(manual.task.id, 'cancelled');
+
+      // 6. Once user confirms the unverified action, deferred monitor event & scheduled wakeup resume cleanly!
+      const confirmed = h.runtime.confirmVerification(slug, {
+        actionId: unv.actionId, outcome: 'confirmed', note: '人工核验已发布',
+      });
+      assert.equal(confirmed.ok, true);
+      assert.equal(confirmed.settled, true);
+
+      // confirmVerification flushed the pending monitor event -> now dispatched into a writable task!
+      const evAfter = h.store.events.listBySlug(slug).find((e) => e.id === ev.id);
+      assert.equal(evAfter?.status, 'dispatched', 'deferred monitor event must resume and dispatch after verification settles');
+      const resumedTask = h.store.tasks.listActive().find((t) => t.scopeId === `ws:${slug}` && t.kind === 'workstream-step');
+      assert.ok(resumedTask, 'monitor event must create writable task after verification settles');
+      assert.equal(resumedTask.sideEffect, true);
+      h.store.tasks.claim(resumedTask);
+      h.store.tasks.finish({ taskId: resumedTask.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
+
+      // Scheduled wakeup onWakeup now succeeds (returns true) and dispatches writable task!
+      const wakeAfter = h.runtime.onWakeup({
+        topicKey: `ws:${slug}`, note: 'scheduled check resumed', wakeAtIso: new Date(Date.now() - 500).toISOString(),
+      });
+      assert.equal(wakeAfter, true, 'onWakeup must resume and return true once verification settles');
+      const wakeTask = h.store.tasks.listActive().find((t) => t.scopeId === `ws:${slug}` && t.kind === 'workstream-step');
+      assert.ok(wakeTask);
+      assert.equal(wakeTask.sideEffect, true);
+      h.store.tasks.claim(wakeTask);
+      h.store.tasks.finish({ taskId: wakeTask.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done', finishedAt: new Date().toISOString() });
+
+      // 7. End-to-end ProactiveEngine wake_when deferral -> automatic resume on confirmVerification (without extra manual tick)
+      const unv2 = h.actionGuard.reserve({
+        platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'pi_unv_proactive_wake',
+        content: 'unverified post 2', taskId: 't_done_prev_2', scopeId: `ws:${slug}`,
+      });
+      h.actionGuard.finish(
+        { actionId: unv2.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/78', note: 'model claim' },
+        { taskId: 't_done_prev_2', scopeId: `ws:${slug}` }, 'reserved', 'model_reported',
+      );
+      const dueIso = new Date(Date.now() - 1000).toISOString();
+      h.store.proactive.setWakeWhen(`ws:${slug}`, 'auto resume wake', dueIso);
+      await h.proactive.checkTransitionWindow(new Date());
+      assert.equal(h.store.tasks.listActive().length, 0, 'due wake_when must stay deferred while unverified action exists');
+      assert.equal(h.store.proactive.listDueWakeups(new Date().toISOString()).length, 1, 'deferred wake_when must not be cleared');
+
+      const c2 = h.runtime.confirmVerification(slug, { actionId: unv2.actionId, outcome: 'confirmed', note: 'user confirmed' });
+      assert.equal(c2.ok, true);
+      assert.equal(c2.settled, true);
+      await until(
+        () => h.store.tasks.listActive().some((t) => t.scopeId === `ws:${slug}` && t.kind === 'workstream-step'),
+        2000,
+        'deferred proactive wake_when must automatically fire once confirmVerification settles',
+      );
+      assert.equal(h.store.proactive.listDueWakeups(new Date().toISOString()).length, 0);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test('Hardening P1-3: 120 newer trusted confirmed records cannot push an old unverified action out of scope detection or execution gates', async () => {
+  await withTempDir(async (ws) => {
+    const h = createRealHarness(ws, { startTaskLane: false, startCoordinator: false });
+    try {
+      const slug = 'buried-unverified';
+      const scopeId = `ws:${slug}`;
+      h.workstreams.createWorkstream({ slug, title: 'Buried Unverified', autonomy: 'full', platforms: ['CSDN'] });
+
+      // Insert 1 old unverified action (model_reported confirmed)
+      const oldUnv = h.actionGuard.reserve({
+        platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'pi_old_buried',
+        content: 'old unverified post', taskId: 't_old_buried', scopeId,
+      });
+      h.actionGuard.finish(
+        { actionId: oldUnv.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/p/1', note: 'model claim' },
+        { taskId: 't_old_buried', scopeId }, 'reserved', 'model_reported',
+      );
+
+      // Append 120 newer trusted adapter confirmed records in the exact same scope (>100 old limit)
+      for (let i = 1; i <= 120; i += 1) {
+        const r = h.actionGuard.reserve({
+          platform: 'csdn', account: 'me', actionType: 'reply', targetKey: `comment:buried_${i}`,
+          content: `trusted reply #${i}`, taskId: `t_trusted_${i}`, scopeId,
+        });
+        assert.equal(r.allowed, true);
+        const f = h.actionGuard.finish(
+          { actionId: r.actionId, status: 'confirmed', externalId: `ext_${i}`, externalUrl: `https://blog.csdn.net/me/p/100#${i}` },
+          { taskId: `t_trusted_${i}`, scopeId }, 'reserved', 'adapter',
+        );
+        assert.equal(f.updated, true);
+      }
+
+      // Sanity check: listRecent({ scopeId, limit: 100 }) no longer contains oldUnv
+      assert.equal(h.store.actions.listRecent({ scopeId, limit: 100 }).some((a) => a.id === oldUnv.actionId), false);
+
+      // 1. Direct SQLite listUnverifiedByScope & listScopeUnverifiedActions MUST 100% detect oldUnv
+      const fromRepo = h.store.actions.listUnverifiedByScope(scopeId);
+      assert.deepEqual(fromRepo.map((a) => a.id), [oldUnv.actionId]);
+      const fromHelper = listScopeUnverifiedActions(h.store.actions, scopeId);
+      assert.deepEqual(fromHelper.map((a) => a.id), [oldUnv.actionId]);
+
+      // 2. Detail view unverifiedActions MUST surface oldUnv
+      const detail = h.workstreams.getWorkstreamDetail(slug);
+      assert.deepEqual((detail.unverifiedActions || []).map((a) => a.id), [oldUnv.actionId]);
+
+      // 3. Auto trigger MUST still return waiting_verification (zero blind bypass!)
+      const autoTrig = h.runtime.triggerStep(slug, { source: 'monitor', actor: 'system', summary: 'new monitor event' });
+      assert.equal(autoTrig.accepted, false);
+      assert.equal(autoTrig.reason, 'waiting_verification');
+
+      // 4. Manual trigger MUST still be forced strictly read-only
+      const manualTrig = h.runtime.triggerStep(slug, { source: 'user', actor: 'user', summary: 'manual run' });
+      assert.equal(manualTrig.accepted, true);
+      assert.equal(manualTrig.task.sideEffect, false);
+      assert.equal(manualTrig.task.capabilityCeiling?.readOnly, true);
+      assert.equal(JSON.parse(manualTrig.task.payloadJson).recoveryMode, 'reconcile_readonly');
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test('Hardening P1-4: verifying task A never clears task B effect_started circuit across confirmVerification, step-commit, and startup-recovery until B itself is verified', async () => {
+  // Subcase 1: confirmVerification(A) must preserve B's effect_started circuit & waitFor='circuit_open' until B is verified
+  await withTempDir(async (ws) => {
+    const h = createRealHarness(ws, { startTaskLane: false, startCoordinator: false });
+    try {
+      const slug = 'dual-circuit-confirm';
+      h.workstreams.createWorkstream({ slug, title: 'Dual Circuit', autonomy: 'full', platforms: ['CSDN', 'X'] });
+
+      // Task A: needs_human_check (interrupted with sideEffect)
+      const taskA = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Task A', project: slug, queueProfile: 'workspace', sideEffect: true,
+        payload: { project: slug, autonomy: 'full' },
+      }).task;
+      assert.equal(h.store.tasks.claim(taskA), true);
+      h.store.tasks.markSideEffect(taskA.id);
+      h.store.tasks.updateStatus(taskA.id, 'needs_human_check', undefined, 'crash_interrupted');
+
+      // Task B: failed after effectStarted and owns the workstream's effect_started circuit (with NO trusted verification)
+      const taskB = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Task B', project: slug, queueProfile: 'workspace', sideEffect: true,
+        payload: { project: slug, autonomy: 'full' },
+      }).task;
+      assert.equal(h.store.tasks.claim(taskB), true);
+      h.store.tasks.markSideEffect(taskB.id);
+      h.store.tasks.finish({ taskId: taskB.id, scopeId: `ws:${slug}`, status: 'failed', summary: 'ECONNRESET after click', finishedAt: new Date().toISOString() });
+      h.store.schedule.openCircuit(slug, taskB.id, 'effect_started');
+      h.workstreams.updateWorkstream(slug, { waitFor: 'circuit_open', waitReason: 'Task B effect_started' });
+
+      // Operator verifies ONLY Task A
+      const resA = h.runtime.confirmVerification(slug, { taskId: taskA.id, outcome: 'confirmed', note: 'verified A live' });
+      assert.equal(resA.ok, true);
+      assert.equal(resA.settled, true);
+      assert.equal(h.store.tasks.getById(taskA.id).status, 'cancelled', 'Task A is settled cleanly');
+
+      // Task B's effect_started circuit & waitFor='circuit_open' MUST remain intact!
+      assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'confirming A must NOT clear B effect_started circuit');
+      assert.equal(h.store.schedule.getCircuit(slug)?.reason, 'effect_started');
+      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open', 'confirming A must NOT clear circuit_open waitFor');
+
+      // Now operator verifies Task B -> B's circuit and circuit_open finally clear (while B remains failed terminal!)
+      const resB = h.runtime.confirmVerification(slug, { taskId: taskB.id, outcome: 'failed_safe', note: 'verified B did not post' });
+      assert.equal(resB.ok, true);
+      assert.equal(resB.settled, true);
+      assert.equal(h.store.schedule.getCircuit(slug), null, 'confirming B clears B effect_started circuit');
+      assert.notEqual(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+      assert.equal(h.store.tasks.getById(taskB.id).status, 'failed', 'terminal failed status of B is preserved');
+    } finally {
+      await h.close();
+    }
+  });
+
+  // Subcase 2: workstream-step-commit (onTaskCompleted) & startup-recovery (clearCircuitOnWorkstreamRecovery & recoverInterruptedOnStartup)
+  //            must NOT clear B's effect_started circuit when reconciling/completing A!
+  await withTempDir(async (ws) => {
+    const h = createRealHarness(ws, { startTaskLane: false, startCoordinator: false });
+    try {
+      const slug = 'dual-circuit-commit-startup';
+      h.workstreams.createWorkstream({ slug, title: 'Dual Commit Startup', autonomy: 'full', platforms: ['CSDN'] });
+
+      // Task A: needs_human_check
+      const taskA = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Task A', project: slug, queueProfile: 'workspace', sideEffect: true,
+        payload: { project: slug, autonomy: 'full' },
+      }).task;
+      assert.equal(h.store.tasks.claim(taskA), true);
+      h.store.tasks.markSideEffect(taskA.id);
+      h.store.tasks.updateStatus(taskA.id, 'needs_human_check', undefined, 'crash_interrupted');
+
+      // Task B: failed after effectStarted and owns effect_started circuit (unverified)
+      const taskB = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Task B', project: slug, queueProfile: 'workspace', sideEffect: true,
+        payload: { project: slug, autonomy: 'full' },
+      }).task;
+      assert.equal(h.store.tasks.claim(taskB), true);
+      h.store.tasks.markSideEffect(taskB.id);
+      h.store.tasks.finish({ taskId: taskB.id, scopeId: `ws:${slug}`, status: 'failed', summary: 'failed mid-publish', finishedAt: new Date().toISOString() });
+      h.store.schedule.openCircuit(slug, taskB.id, 'effect_started');
+      h.workstreams.updateWorkstream(slug, { waitFor: 'circuit_open', waitReason: 'Task B effect_started' });
+
+      // A readonly reconcile step superseding ONLY Task A finishes done with trusted verification for A (NOT B)
+      const recA = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Reconcile A', project: slug, queueProfile: 'workspace', sideEffect: false,
+        payload: { project: slug, autonomy: 'manual', recoveryMode: 'reconcile_readonly', supersedesTaskId: taskA.id, trigger: { source: 'user', summary: 'reconcile A' } },
+      }).task;
+      assert.equal(h.store.tasks.claim(recA), true);
+      h.store.verifications.upsert({
+        taskId: taskA.id, operationKey: '__task__', scopeId: `ws:${slug}`,
+        status: 'confirmed', evidenceSource: 'verified_readonly', verifiedAt: new Date().toISOString(),
+      });
+      const doneRecA = { taskId: recA.id, scopeId: `ws:${slug}`, status: 'done', summary: 'A reconciled', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
+      h.runtime.onTaskCompleted(h.store.tasks.getById(recA.id), doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
+
+      // Task A settled, but Task B's circuit & circuit_open MUST survive onTaskCompleted!
+      assert.equal(h.store.tasks.getById(taskA.id).status, 'cancelled');
+      assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'step-commit settling A must NOT clear B effect_started circuit');
+      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+
+      // Also verify incomplete & blocked reports from another step cannot overwrite B's waitFor='circuit_open'
+      for (const [idx, kithResult] of [
+        '{"status":"incomplete","summary":"partial"}',
+        '{"status":"blocked","blocker":"monitor","summary":"wait monitor"}',
+        '{"status":"blocked","blocker":"user","summary":"ask user"}',
+      ].entries()) {
+        const extraStep = h.tasks.dispatchTask({
+          kind: 'workstream-step', title: `Extra Step ${idx}`, project: slug, queueProfile: 'workspace', sideEffect: false,
+          payload: { project: slug, autonomy: 'manual', recoveryMode: 'reconcile_readonly', trigger: { source: 'user', summary: 'check' } },
+        }).task;
+        assert.equal(h.store.tasks.claim(extraStep), true);
+        const recExtra = { taskId: extraStep.id, scopeId: `ws:${slug}`, status: 'done', summary: `extra ${idx}`, finishedAt: new Date().toISOString() };
+        const rawExtra = `out\n\`\`\`kith-result\n${kithResult}\n\`\`\``;
+        h.store.tasks.finish(recExtra, rawExtra);
+        h.runtime.onTaskCompleted(h.store.tasks.getById(extraStep.id), recExtra, rawExtra);
+        assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, `extra step ${idx} must keep B circuit`);
+        assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open', `extra step ${idx} must not overwrite waitFor=circuit_open`);
+      }
+
+      // Non-workstream recovery task finishing done MUST NOT clear B's unverified effect_started circuit via settleCompletedWorkstreamRecovery
+      const nonStep = h.tasks.dispatchTask({
+        kind: 'research', title: 'Unrelated research', project: slug, queueProfile: 'workspace', sideEffect: false,
+        payload: { project: slug },
+      }).task;
+      assert.equal(h.store.tasks.claim(nonStep), true);
+      const nonStepReceipt = { taskId: nonStep.id, scopeId: `ws:${slug}`, status: 'done', summary: 'done research', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(nonStepReceipt);
+      h.runtime.settleCompletedWorkstreamRecovery(nonStepReceipt);
+      assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'settleCompletedWorkstreamRecovery must NOT clear B unverified effect_started circuit');
+      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+
+      // Startup recovery Loop #1 MUST NOT clear B's effect_started circuit just because latest run is done
+      h.runtime.recoverInterruptedOnStartup();
+      assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'recoverInterruptedOnStartup must NOT clear B unverified effect_started circuit');
+      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+
+      // Once B itself is verified by user, B's circuit finally clears
+      const resB = h.runtime.confirmVerification(slug, { taskId: taskB.id, outcome: 'confirmed', note: 'verified B live' });
+      assert.equal(resB.ok, true);
+      assert.equal(resB.settled, true);
+      assert.equal(h.store.schedule.getCircuit(slug), null);
+      assert.notEqual(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
     } finally {
       await h.close();
     }

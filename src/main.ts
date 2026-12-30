@@ -275,7 +275,7 @@ async function bootstrap(): Promise<void> {
   registerWebRoutes({
     routes, storage, settings, secrets, memory, skillLoader, localTools, externalMcps, billing, evolution,
     proactive, doctor, backup, observability, observabilityUi, authService, models, discovery,
-    chatLane, taskLane, tasks, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
+    chatLane, taskLane, tasks, actionGuard, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
     missions, missionPromotion, loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
     qqBotChannel, qqQrBind, weixinChannel, memoryService,
     getPermissionAudit: workstreamSync.getPermissionAudit,

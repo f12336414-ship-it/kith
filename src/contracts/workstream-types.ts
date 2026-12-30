@@ -1,3 +1,4 @@
+import type { ExternalActionRecord } from './external-action-types.js';
 import type { TaskRecord } from './types.js';
 import type { SkillSummary } from './runtime-types.js';
 import type {
@@ -139,6 +140,7 @@ export interface WorkstreamDetailRecord {
   monitorPlans?: MonitorPlanRecord[];
   subscriptions?: EventSubscriptionRecord[];
   pendingEvents?: EventInboxRecord[];
+  unverifiedActions?: ExternalActionRecord[];
 }
 
 interface WorkstreamSettings {

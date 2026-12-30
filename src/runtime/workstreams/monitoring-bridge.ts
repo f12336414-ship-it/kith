@@ -24,7 +24,7 @@ export interface WorkstreamRuntimeDeps {
   events: EventInboxRepo;
   schedulerControl?: SchedulerControlRepo;
   readToolScript?: (relPath: string) => { content: string; sha256: string } | null;
-  proactive: Pick<ProactivePort, 'recordDirectNotice'> & { kickDeliveries?: () => void };
+  proactive: Pick<ProactivePort, 'recordDirectNotice'> & { kickDeliveries?: () => void; checkTransitionWindow?: () => Promise<unknown> };
   proactiveRepo: ProactiveRepo;
   schedule: WorkstreamScheduleRepo;
   sandbox: SandboxPort;

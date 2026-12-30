@@ -16,7 +16,7 @@ import { clearCircuitOnWorkstreamRecovery, recoverInterruptedWorkstreams } from 
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
-import { confirmWorkstreamVerification, collectRootActions } from './workstream-verification.js';
+import { canClearEffectCircuit, collectRootActions, confirmWorkstreamVerification, type ConfirmWorkstreamVerificationInput } from './workstream-verification.js';
 import { commitWorkstreamStep, decideWorkstreamStepSettlement, evaluateRootVerification, type StepCommitEffect } from './workstream-step-commit.js';
 export type { WorkstreamRuntimeDeps };
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -165,7 +165,7 @@ export class WorkstreamRuntime {
     const evData = (effectiveOpts.data as { eventIds?: unknown } | undefined)?.eventIds;
     if (Array.isArray(evData) && !effectiveOpts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) return { accepted: false, reason: 'duplicate_event' };
     const reconcileAuth: ReconcileAuthContext | undefined = effectiveOpts.reconcileAuth ?? (gate.reconcileRecovery ? { rootTaskId: effectiveOpts.supersedesTaskId, initiatedBy: humanInitiated ? 'user' : effectiveOpts.source === 'login' ? 'login' : 'system', initiatedControlRevision: ws.controlRevision ?? 1, initiatedWaitFor: ws.waitFor, initiatedStopGeneration: stopState?.stopGeneration ?? 0 } : undefined);
-    const dispatchOpts: WorkstreamTriggerOptions = { ...effectiveOpts, ...(reconcileAuth ? { reconcileAuth } : {}) };
+    const dispatchOpts: WorkstreamTriggerOptions = { ...effectiveOpts, ...(gate.reconcileRecovery && !effectiveOpts.recoveryMode ? { recoveryMode: 'reconcile_readonly' as const } : {}), ...(reconcileAuth ? { reconcileAuth } : {}) };
     const parent = dispatchOpts.parentTaskId && this.deps.taskRepo?.getById?.(dispatchOpts.parentTaskId);
     const inherited = parent && parent.scopeId === 'ws:' + ws.slug ? taskExecutionSlice(parent) : undefined;
     if (inherited?.planBodyRevision && inherited.planBodyRevision !== ws.bodyRevision && !gate.readOnly) return { accepted: false, reason: 'superseded_by_user_control' };
@@ -185,8 +185,13 @@ export class WorkstreamRuntime {
     this.deps.activity?.recordTrigger(ws.slug, dispatchOpts.source, summary, task.id);
     return { accepted: true, task };
   }
-  confirmVerification(slug: string, input: { taskId?: string; operationKey?: string; actionId?: string; outcome: 'confirmed' | 'failed_safe'; actor?: string; note?: string }) {
-    return confirmWorkstreamVerification(this.deps, slug, input);
+  confirmVerification(slug: string, input: ConfirmWorkstreamVerificationInput) {
+    const res = confirmWorkstreamVerification(this.deps, slug, input);
+    if (res.ok && res.settled && !this.isStopped()) {
+      this.monitorBridge.router?.flushWorkstream(slug); this.schedule.wake();
+      queueMicrotask(() => { if (!this.isStopped()) void this.deps.proactive.checkTransitionWindow?.()?.catch(() => {}); });
+    }
+    return res;
   }
 
   ingestEvent(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): WebhookOccurrenceResult {
@@ -259,13 +264,14 @@ export class WorkstreamRuntime {
       const scopePending = pendingScopeActions(this.deps.actionRepo, slug, activeTasks, task.id);
       const taskVers = rootTask && this.deps.verifications ? this.deps.verifications.listByTask(rootTask.id) : [];
       const verification = evaluateRootVerification({ rootTask, rootActions, scopePendingActions: scopePending, taskVerifications: taskVers, circuit });
+      const circuitClearAllowed = canClearEffectCircuit({ circuit, settledTaskId: rootTask?.id, settledCanClose: verification.canSettleRoot, taskRepo: this.deps.taskRepo, actionRepo: this.deps.actionRepo, verifications: this.deps.verifications, scopePendingActions: scopePending });
       const otherHumanCheckCount = activeTasks.filter((t) => t.status === 'needs_human_check' && t.scopeId === `ws:${slug}` && t.id !== rootTask?.id && !parseWorkstreamTaskMeta(t).isReadOnlyReconcile).length;
       const roSettled = isReconcileTask(task) && verification.canSettleRoot && receipt.status === 'done' && current.autonomy !== 'manual';
       const ws = { ...current, autonomy: roSettled ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
       if (ws.autonomy === 'manual' && !(isReconcileTask(task) || verification.requiresVerification || (receipt.status === 'failed' && task.effectStarted))) { this.commitStep(task.id, slug, plan); return; }
       if (current.status === 'paused' && (executionReportForTask(task,receipt,rawOutput??''))?.status !== 'incomplete') { this.commitStep(task.id, slug, plan); return; }
       const effect: StepCommitEffect = (receipt.status === 'done' || receipt.status === 'failed')
-        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, hasRecurringMonitor: this.deps.monitors?.listPlans(slug).some(p => p.status === 'active' || p.status === 'error') || this.deps.subscriptions?.listSubscriptions(slug).some(s=>s.enabled) || (JSON.parse(task.payloadJson).trigger?.source==='webhook'), circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
+        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, hasRecurringMonitor: this.deps.monitors?.listPlans(slug).some(p => p.status === 'active' || p.status === 'error') || this.deps.subscriptions?.listSubscriptions(slug).some(s=>s.enabled) || (JSON.parse(task.payloadJson).trigger?.source==='webhook'), circuit, circuitClearAllowed, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
         : {};
       const stalePlan = taskExecutionSlice(task)?.planBodyRevision && taskExecutionSlice(task)?.planBodyRevision !== current.bodyRevision;
       const mustCommitSafety = receipt.status === 'failed' || (verification.requiresVerification && !verification.canSettleRoot) || Boolean(effect.settleHumanCheckTasks) || Boolean(effect.clearCircuitSlug);

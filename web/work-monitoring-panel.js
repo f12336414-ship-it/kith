@@ -18,6 +18,24 @@ const EVENT_STATUS = {
   needs_check: { label: '待核实', cls: 'mon-pill-err' },
 };
 
+const ACTION_STATUS_LABELS = {
+  reserved: '待确认（未收口）',
+  uncertain: '结果待核实',
+  confirmed: '模型自报已发出（未核验）',
+  failed_safe: '模型自报未发出（未核验）',
+};
+
+function safeHttpUrl(raw) {
+  const url = typeof raw === 'string' ? raw.trim() : '';
+  return /^https?:\/\//i.test(url) ? url : '';
+}
+
+function escapeAttrSelector(val) {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(String(val))
+    : String(val).replace(/["\\]/g, '\\$&');
+}
+
 function extractEventUrl(payloadJson) {
   if (typeof payloadJson !== 'string' || !payloadJson) return '';
   try {
@@ -68,6 +86,36 @@ export function renderMonitoringPanel(detail) {
   const plans = detail.monitorPlans || [];
   const subs = detail.subscriptions || [];
   const events = detail.pendingEvents || [];
+  const unverifiedActions = detail.unverifiedActions || [];
+
+  const unverifiedSection = unverifiedActions.length
+    ? `<section class="mon-section" data-unverified-actions>
+        <div class="mon-sec-title">待人工核验外发记录 (${unverifiedActions.length})</div>
+        <div class="stack-list">${unverifiedActions.map((a) => {
+          const stLabel = ACTION_STATUS_LABELS[a.status] || a.status || '待核验';
+          const extUrl = safeHttpUrl(a.externalUrl);
+          const isEmailSend = a.platform === 'email' && a.actionType === 'send';
+          const actionControls = isEmailSend
+            ? '<div class="field-hint">受控邮件请前往设置 → 目标与授权（邮件委托）核验。</div>'
+            : `<div class="row-actions" style="margin-top:6px">
+                <button type="button" class="btn btn-sm btn-primary" data-action-verify="${escapeHtml(a.id)}" data-outcome="confirmed" data-task-id="${escapeHtml(a.taskId || '')}" data-external-url="${escapeHtml(extUrl)}">确认已生效</button>
+                <button type="button" class="btn btn-sm" data-action-verify="${escapeHtml(a.id)}" data-outcome="failed_safe" data-task-id="${escapeHtml(a.taskId || '')}">确认未发出（解除防重）</button>
+                ${extUrl ? `<a class="btn btn-sm" href="${escapeHtml(extUrl)}" target="_blank" rel="noopener noreferrer">查看链接 ↗</a>` : ''}
+              </div>`;
+          return `
+            <div class="mon-event-row" data-unverified-action="${escapeHtml(a.id)}">
+              <div class="mon-event-head">
+                <span><span class="badge-pill mon-pill-err">${escapeHtml(stLabel)}</span> <span class="badge-pill">${escapeHtml(a.platform)}</span> <span class="badge-pill">${escapeHtml(a.actionType)}</span> <strong>${escapeHtml(a.title || a.targetHint || a.id)}</strong></span>
+                <span class="field-hint">${escapeHtml(fmtAgo(a.updatedAt || a.createdAt))}</span>
+              </div>
+              <div class="field-hint">ID: ${escapeHtml(a.id)} · 账号: ${escapeHtml(a.account)} · 证据来源: ${escapeHtml(a.evidenceSource || 'unverified')}${a.taskId ? ` · 任务: ${escapeHtml(a.taskId)}` : ''}</div>
+              ${a.note ? `<div class="muted small">${escapeHtml(a.note)}</div>` : ''}
+              ${isEmailSend && extUrl ? `<div class="row-actions" style="margin-top:4px"><a class="btn btn-sm" href="${escapeHtml(extUrl)}" target="_blank" rel="noopener noreferrer">查看链接 ↗</a></div>` : ''}
+              ${actionControls}
+            </div>`;
+        }).join('')}</div>
+      </section>`
+    : '';
 
   const healthRows = health.length
     ? health.map((h) => {
@@ -144,6 +192,7 @@ export function renderMonitoringPanel(detail) {
 
   return `
     <div class="mon-panel">
+      ${unverifiedSection}
       <section class="mon-section">
         <div class="mon-sec-title">平台业务健康状态</div>
         <div tabindex="0" role="region" aria-label="平台业务健康表" class="table-wrapper">
@@ -209,6 +258,60 @@ export function bindMonitoringPanel(container, { slug, api, showToast, onRefresh
         await onRefresh?.();
       } finally {
         btn.disabled = false;
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-action-verify]').forEach((el) => {
+    const btn = /** @type {HTMLButtonElement} */ (el);
+    btn.addEventListener('click', async () => {
+      const actionId = btn.dataset.actionVerify;
+      const outcome = btn.dataset.outcome;
+      const taskId = btn.dataset.taskId || undefined;
+      if (!actionId || (outcome !== 'confirmed' && outcome !== 'failed_safe')) return;
+      const promptMsg = outcome === 'confirmed'
+        ? '请填写人工核验依据（必填，例如：已打开线上页面确认已发布）：'
+        : '请填写确认未发出的核验依据（必填，解除防重后将允许重新发布）：';
+      const rawNote = window.prompt(promptMsg, '');
+      if (rawNote === null) return;
+      const note = rawNote.trim();
+      if (!note) {
+        showToast?.('核验依据不能为空');
+        return;
+      }
+      let externalUrl;
+      if (outcome === 'confirmed') {
+        const rawUrl = window.prompt('可选：填写线上可核验链接（http/https，留空则保持原值）：', btn.dataset.externalUrl || '');
+        if (rawUrl === null) return;
+        const cleanUrl = rawUrl.trim();
+        if (cleanUrl) {
+          if (!/^https?:\/\//i.test(cleanUrl)) {
+            showToast?.('链接必须以 http:// 或 https:// 开头');
+            return;
+          }
+          externalUrl = cleanUrl;
+        }
+      }
+      const siblingBtns = [...container.querySelectorAll(`[data-action-verify="${escapeAttrSelector(actionId)}"]`)];
+      siblingBtns.forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
+      try {
+        const res = await api(`/api/workstreams/${encodeURIComponent(slug)}/verifications/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            actionId,
+            ...(taskId ? { taskId } : {}),
+            outcome,
+            note,
+            ...(externalUrl ? { externalUrl } : {}),
+          }),
+        });
+        const label = outcome === 'confirmed' ? '已人工确认外发已生效' : '已人工确认未发出并解除防重';
+        showToast?.(res?.settled ? `${label}，工位核验已收口` : label);
+        await onRefresh?.();
+      } catch (err) {
+        showToast?.(err instanceof Error ? err.message : '人工核验提交失败');
+        siblingBtns.forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = false; });
       }
     });
   });

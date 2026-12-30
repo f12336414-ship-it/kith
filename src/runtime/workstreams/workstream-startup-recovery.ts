@@ -19,7 +19,7 @@ import {
   readSupersedesTaskId,
   resolveRootHumanCheckTarget,
 } from './workstream-human-check.js';
-import { evaluateRootVerification } from './workstream-verification.js';
+import { canClearEffectCircuit, collectRootActions, evaluateRootVerification } from './workstream-verification.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 
 function readOriginScopeId(task: TaskRecord): string | undefined {
@@ -59,7 +59,7 @@ export function clearCircuitOnWorkstreamRecovery(
   deps: {
     workstreams: WorkstreamService;
     schedule: WorkstreamScheduleRepo;
-    actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
+    actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'> & Partial<Pick<ExternalActionRepo, 'getById'>>;
     verifications?: TaskVerificationRepo;
     taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
     events?: Pick<EventInboxRepo, 'resolveByTask'>;
@@ -78,7 +78,7 @@ export function clearCircuitOnWorkstreamRecovery(
   const targetId = task ? readSupersedesTaskId(task) : undefined;
   const targetTask = targetId ? deps.taskRepo?.getById?.(targetId) : undefined;
   const scopePending = pendingScopeActions(deps.actionRepo, slug, activeTasks, receipt.taskId);
-  const rootActions = targetTask && deps.actionRepo?.listByTask ? deps.actionRepo.listByTask(targetTask.id) : [];
+  const rootActions = collectRootActions(targetTask, deps.actionRepo);
   const taskVers = targetTask && deps.verifications ? deps.verifications.listByTask(targetTask.id) : [];
   const ver = evaluateRootVerification({ rootTask: targetTask, rootActions, scopePendingActions: scopePending, taskVerifications: taskVers, circuit });
   if (!ver.canSettleRoot) return false;
@@ -86,10 +86,16 @@ export function clearCircuitOnWorkstreamRecovery(
   let recovered = false;
   if (circuit || ws.waitFor === 'circuit_open') {
     if (circuit && circuit.taskId === receipt.taskId) return false;
-    if (circuit) deps.schedule.clearCircuit(slug);
-    transitionWorkstreamWait(deps.workstreams, slug, { type: 'circuit_cleared', ws });
-    deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
-    recovered = true;
+    const allowClear = !circuit || canClearEffectCircuit({
+      circuit, settledTaskId: targetId, settledCanClose: ver.canSettleRoot,
+      taskRepo: deps.taskRepo, actionRepo: deps.actionRepo, verifications: deps.verifications, scopePendingActions: scopePending,
+    });
+    if (allowClear) {
+      if (circuit) deps.schedule.clearCircuit(slug);
+      transitionWorkstreamWait(deps.workstreams, slug, { type: 'circuit_cleared', ws });
+      deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
+      recovered = true;
+    }
   }
   if (task && deps.taskRepo) {
     const cancelledCount = targetId
@@ -101,7 +107,7 @@ export function clearCircuitOnWorkstreamRecovery(
       recovered = true;
     }
     const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
-    if ((isUserTask || cancelledCount > 0) && latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记') && !hasRemainingHumanCheck(deps.taskRepo, slug)) {
+    if (!deps.schedule.getCircuit(slug) && (isUserTask || cancelledCount > 0) && latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记') && !hasRemainingHumanCheck(deps.taskRepo, slug)) {
       transitionWorkstreamWait(deps.workstreams, slug, { type: 'user_wait_resolved', ws: latestWs });
       deps.activity?.recordRecovery(slug, '工位后续任务已完成且无待核对任务，自动解除等待确认状态', 'ok', receipt.taskId);
       recovered = true;
@@ -133,10 +139,10 @@ function readCheckpointDetail(task: TaskRecord): string {
 }
 
 export function recoverInterruptedWorkstreams(deps: {
-  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>;
+  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'> & Partial<Pick<TaskRepo, 'getById'>>;
   workstreams: WorkstreamService;
   schedule: WorkstreamScheduleRepo;
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'> & Partial<Pick<ExternalActionRepo, 'getById'>>;
   verifications?: TaskVerificationRepo;
   schedulerControl?: SchedulerControlRepo;
   messageRepo?: Pick<MessageRepo, 'append' | 'getById'>;
@@ -165,14 +171,18 @@ export function recoverInterruptedWorkstreams(deps: {
     if (latest.receipt?.platformIssues?.length || (circuit && latest.id === circuit.taskId)) continue;
     const scopePending = pendingScopeActions(deps.actionRepo, ws.slug, activeTasks);
     if (scopePending.length > 0) continue;
+    const latestRootId = readSupersedesTaskId(latest);
+    const lookupTask = (id: string) => deps.taskRepo.getById?.(id) ?? ws.recentRuns.find((r) => r.id === id) ?? null;
+    const latestRoot = latestRootId ? lookupTask(latestRootId) : null;
     const loopVer = evaluateRootVerification({
-      rootTask: ws.recentRuns.find((r) => r.id === readSupersedesTaskId(latest)) ?? null,
-      rootActions: readSupersedesTaskId(latest) && deps.actionRepo?.listByTask ? deps.actionRepo.listByTask(readSupersedesTaskId(latest)!) : [],
-      scopePendingActions: scopePending,
-      taskVerifications: readSupersedesTaskId(latest) && deps.verifications ? deps.verifications.listByTask(readSupersedesTaskId(latest)!) : [],
-      circuit,
+      rootTask: latestRoot, rootActions: collectRootActions(latestRoot, deps.actionRepo),
+      scopePendingActions: scopePending, taskVerifications: latestRootId && deps.verifications ? deps.verifications.listByTask(latestRootId) : [], circuit,
     });
     if (!loopVer.canSettleRoot) continue;
+    if (circuit && !canClearEffectCircuit({
+      circuit, settledTaskId: latestRootId, settledCanClose: loopVer.canSettleRoot,
+      taskRepo: { getById: lookupTask }, actionRepo: deps.actionRepo, verifications: deps.verifications, scopePendingActions: scopePending,
+    })) continue;
     if (circuit) deps.schedule.clearCircuit(ws.slug);
     transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'circuit_cleared', ws });
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
@@ -206,7 +216,8 @@ export function recoverInterruptedWorkstreams(deps: {
     }
     const latest = ws.recentRuns[0];
     const freshWs = deps.workstreams.getWorkstream(ws.slug) ?? ws;
-    if (latest?.status === 'done' && !latest.receipt?.platformIssues?.length && freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && ((latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox') || settledAny) && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
+    const freshPending = pendingScopeActions(deps.actionRepo, ws.slug, deps.taskRepo.listActive());
+    if (!deps.schedule.getCircuit(ws.slug) && freshPending.length === 0 && latest?.status === 'done' && !latest.receipt?.platformIssues?.length && freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && ((latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox') || settledAny) && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
       transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws: freshWs });
       deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成且无待核对任务，自动解除历史等待确认状态', 'ok', latest.id);
       if (!recovered.includes(ws.slug)) recovered.push(ws.slug);

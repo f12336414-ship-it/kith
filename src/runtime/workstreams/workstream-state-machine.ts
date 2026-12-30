@@ -32,12 +32,15 @@ export function collectLiveTaskIds(
   return ids;
 }
 
-/** Fetch all unverified actions in a scope without letting >100 settled rows hide old reserved/uncertain entries. */
+/** Fetch all unverified actions in a scope without letting >100 settled rows hide old entries. */
 export function listScopeUnverifiedActions(
-  repo: Pick<ExternalActionRepo, 'listRecent'> | undefined,
+  repo: Pick<ExternalActionRepo, 'listRecent' | 'listUnverifiedByScope'> | undefined,
   scopeId: string,
 ): ExternalActionRecord[] {
   if (!repo) return [];
+  if (repo.listUnverifiedByScope) {
+    return repo.listUnverifiedByScope(scopeId).filter((a) => a.scopeId === scopeId && isUnverifiedExternalAction(a));
+  }
   const byId = new Map<string, ExternalActionRecord>();
   for (const a of repo.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 })) {
     if (a.scopeId === scopeId && isUnverifiedExternalAction(a)) byId.set(a.id, a);

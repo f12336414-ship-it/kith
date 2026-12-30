@@ -227,10 +227,10 @@ export function buildWorkstreamDiagnosis(
     return {
       code: 'uncertain_action', severity: 'warn', title: `有 ${unresolvedActions.length} 条外发结果待核实`,
       cause: `未决记录：${ids}`,
-      guide: '防重台账已阻断后续发帖。点下方一键核对，让 Kith 打开线上页面确认是否发布成功。',
+      guide: '防重台账已阻断后续自动外发。请打开线上页面确认实际状态后，在监控面板手动确认已生效或未发出。',
       platforms: sites, recoverySummary,
       actions: [
-        { kind: 'ask_fix', label: '让 Kith 核验线上结果', primary: true, prompt: `请只读检查未决外发记录（${ids}）对应的平台线上页面，核实后调用 kith_action_reconcile 完成收口。` },
+        { kind: 'open_monitoring', label: '去监控面板人工核验', primary: true },
         { kind: 'open_live_browser', label: '打开浏览器自查' },
       ],
     };

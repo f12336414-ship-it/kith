@@ -30,7 +30,7 @@ export interface ExecutionGateInput {
   circuit?: { taskId?: string; reason?: string } | null;
   stopState?: Pick<SchedulerControlState, 'state' | 'stopGeneration'>;
   activeTasks?: readonly TaskRecord[];
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listUnverifiedByScope'>;
   excludeTaskId?: string;
 }
 
@@ -70,9 +70,9 @@ export function evaluateWorkstreamExecutionGate(input: ExecutionGateInput): Exec
     return { status: 'wait', reason: 'not_active', wakeCondition: 'workstream_resumed' };
   }
 
-  const safety = input.activeTasks
+  const safety = (input.activeTasks || input.actionRepo)
     ? assessWorkstreamSafety(ws.slug, {
-        activeTasks: input.activeTasks,
+        activeTasks: input.activeTasks ?? [],
         actionRepo: input.actionRepo,
         circuit,
         excludeTaskId: input.excludeTaskId,
@@ -80,7 +80,7 @@ export function evaluateWorkstreamExecutionGate(input: ExecutionGateInput): Exec
     : null;
   const requiresReadOnly = safety ? safety.requiresReadOnly : circuit?.reason === 'effect_started';
   const hasHumanCheck = safety ? safety.allHumanChecks.length > 0 : false;
-  const effectiveReconcile = reconcileRecovery || (humanInitiated && requiresReadOnly);
+  const effectiveReconcile = reconcileRecovery || (stage === 'dispatch' && humanInitiated && requiresReadOnly);
   const effectiveAutonomy: WorkstreamAutonomy = effectiveReconcile
     ? 'manual'
     : clampAutonomy(input.autonomyLimit ?? ws.autonomy, ws.autonomy);
@@ -133,8 +133,12 @@ export function evaluateWorkstreamExecutionGate(input: ExecutionGateInput): Exec
         return { status: 'wait', reason: 'already_running', wakeCondition: 'human_check_resolved' };
       }
     }
-  } else if (stage === 'dispatch' && (ws.activeRunCount ?? 0) > 0 && !effectiveReconcile && !humanInitiated) {
+  }
+  if (!input.activeTasks && stage === 'dispatch' && (ws.activeRunCount ?? 0) > 0 && !effectiveReconcile && !humanInitiated) {
     return { status: 'wait', reason: 'already_running', wakeCondition: 'active_task_finished' };
+  }
+  if (requiresReadOnly && !effectiveReconcile) {
+    return { status: 'wait', reason: 'waiting_verification', wakeCondition: 'verification_settled' };
   }
 
   return {

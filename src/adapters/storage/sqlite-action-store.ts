@@ -8,7 +8,13 @@ import type {
   ExternalActionReserveResult,
   ExternalActionStatus,
 } from '../../contracts/ports.js';
-import { BLOCKING_EXTERNAL_ACTION_SQL } from './sqlite-v32-schema.js';
+import {
+  ensureActionLocksInTx,
+  findLockedActionRowInTx,
+  insertActionLocksInTx,
+  releaseAndBackfillActionLocksInTx,
+  UNVERIFIED_EXTERNAL_ACTION_SQL,
+} from './sqlite-v32-schema.js';
 
 const ACTION_ROWS = `SELECT external_actions.*, (SELECT CASE external_actions.status
   WHEN 'reserved' THEN CASE WHEN r.started_at IS NULL THEN 'reserved' ELSE 'sending' END
@@ -61,39 +67,15 @@ export class SqliteActionStore implements ExternalActionRepo {
     recordInTx?: (actionId: string) => void,
   ): ExternalActionReserveResult {
     const now = new Date().toISOString();
-    const findStmt = this.db.prepare(
-      `SELECT * FROM external_actions
-       WHERE platform = ? AND account = ? AND action_type = ? AND content_hash = ?
-         AND ${BLOCKING_EXTERNAL_ACTION_SQL}
-       LIMIT 1`
-    );
-    const findTargetStmt = this.db.prepare(
-      `SELECT * FROM external_actions
-       WHERE platform = ? AND account = ? AND action_type = ? AND target_key = ?
-         AND ${BLOCKING_EXTERNAL_ACTION_SQL}
-       LIMIT 1`
-    );
-    const findIntentStmt = this.db.prepare(
-      `SELECT * FROM external_actions
-       WHERE platform = ? AND account = ? AND action_type = ? AND publish_intent_id = ?
-         AND ${BLOCKING_EXTERNAL_ACTION_SQL}
-       LIMIT 1`
-    );
     const insStmt = this.db.prepare(
       `INSERT INTO external_actions
        (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, target_key, publish_intent_id, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`,
     );
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const intentDup = entry.publishIntentId
-        ? (findIntentStmt.get(entry.platform, entry.account, entry.actionType, entry.publishIntentId) as Record<string, unknown> | undefined)
-        : undefined;
-      const targetDup = entry.targetKey
-        ? (findTargetStmt.get(entry.platform, entry.account, entry.actionType, entry.targetKey) as Record<string, unknown> | undefined)
-        : undefined;
-      const active = intentDup ?? targetDup ?? (findStmt.get(entry.platform, entry.account, entry.actionType, entry.contentHash) as Record<string, unknown> | undefined);
+      const active = findLockedActionRowInTx(this.db, entry);
       if (active) {
         this.db.exec('COMMIT;');
         const existing = mapActionRow(active);
@@ -118,8 +100,9 @@ export class SqliteActionStore implements ExternalActionRepo {
         entry.targetKey ?? null,
         entry.publishIntentId ?? null,
         now,
-        now
+        now,
       );
+      insertActionLocksInTx(this.db, entry, now);
       recordInTx?.(entry.id);
       this.db.exec('COMMIT;');
       return { allowed: true, actionId: entry.id, status: 'reserved' };
@@ -133,7 +116,24 @@ export class SqliteActionStore implements ExternalActionRepo {
     input: ExternalActionFinishInput,
     owner: { taskId: string; scopeId: string },
     expected: 'reserved' | 'uncertain',
-    evidenceSource?: string
+    evidenceSource?: string,
+  ): ExternalActionRecord | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const updated = this.finishInTx(input, owner, expected, evidenceSource);
+      this.db.exec('COMMIT;');
+      return updated;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+
+  private finishInTx(
+    input: ExternalActionFinishInput,
+    owner: { taskId: string; scopeId: string },
+    expected: 'reserved' | 'uncertain',
+    evidenceSource?: string,
   ): ExternalActionRecord | null {
     const previous = this.getById(input.actionId);
     if (!previous || previous.scopeId !== owner.scopeId || !owner.taskId) return null;
@@ -161,7 +161,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         `UPDATE external_actions
          SET status = ?, external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
              note = COALESCE(?, note), evidence_source = ?, updated_at = ?
-         WHERE id = ? AND status = ? AND task_id IS ? AND scope_id = ? AND updated_at = ?`
+         WHERE id = ? AND status = ? AND task_id IS ? AND scope_id = ? AND updated_at = ?`,
       )
       .run(
         input.status,
@@ -170,10 +170,21 @@ export class SqliteActionStore implements ExternalActionRepo {
         input.note ?? null,
         evidenceSource ?? null,
         now,
-        input.actionId, previous.status, previous.taskId ?? null, owner.scopeId, previous.updatedAt
+        input.actionId,
+        previous.status,
+        previous.taskId ?? null,
+        owner.scopeId,
+        previous.updatedAt,
       );
     if (res.changes === 0) return null;
-    return this.getById(input.actionId);
+    const updated = this.getById(input.actionId);
+    if (!updated) return null;
+    if (updated.status === 'failed_safe' && trustedSource) {
+      releaseAndBackfillActionLocksInTx(this.db, updated, now);
+    } else {
+      ensureActionLocksInTx(this.db, updated, now);
+    }
+    return updated;
   }
 
   getById(actionId: string): ExternalActionRecord | null {
@@ -184,33 +195,24 @@ export class SqliteActionStore implements ExternalActionRepo {
   listRecent(query: ExternalActionListQuery = {}): ExternalActionRecord[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
-    if (query.taskId) {
-      clauses.push('task_id = ?');
-      params.push(query.taskId);
-    }
-    if (query.scopeId) {
-      clauses.push('scope_id = ?');
-      params.push(query.scopeId);
-    }
-    if (query.platform) {
-      clauses.push('platform = ?');
-      params.push(query.platform.trim().toLowerCase());
-    }
-    if (query.account) {
-      clauses.push('account = ?');
-      params.push(query.account.trim().toLowerCase());
-    }
-    if (query.status) {
-      clauses.push('status = ?');
-      params.push(query.status);
+    const filters: Array<[string, string | undefined]> = [
+      ['task_id = ?', query.taskId],
+      ['scope_id = ?', query.scopeId],
+      ['platform = ?', query.platform?.trim().toLowerCase()],
+      ['account = ?', query.account?.trim().toLowerCase()],
+      ['status = ?', query.status],
+    ];
+    for (const [clause, val] of filters) {
+      if (!val) continue;
+      clauses.push(clause);
+      params.push(val);
     }
     if (query.statuses?.length) {
       clauses.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
       params.push(...query.statuses);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = Math.min(100, Math.max(1, query.limit ?? 30));
-    params.push(limit);
+    params.push(Math.min(100, Math.max(1, query.limit ?? 30)));
     return this.db
       .prepare(`${ACTION_ROWS} ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
       .all(...params)
@@ -224,8 +226,15 @@ export class SqliteActionStore implements ExternalActionRepo {
       .map((r) => mapActionRow(r as Record<string, unknown>));
   }
 
+  listUnverifiedByScope(scopeId: string): ExternalActionRecord[] {
+    return this.db
+      .prepare(`${ACTION_ROWS} WHERE scope_id = ? AND ${UNVERIFIED_EXTERNAL_ACTION_SQL} ORDER BY updated_at DESC, rowid DESC`)
+      .all(scopeId)
+      .map((r) => mapActionRow(r as Record<string, unknown>));
+  }
+
   markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[] {
-    return this.transitionReserved('WHERE task_id = ? AND status = \'reserved\'', [taskId], note);
+    return this.transitionReserved("WHERE task_id = ? AND status = 'reserved'", [taskId], note);
   }
 
   markAllReservedUncertain(note: string): ExternalActionRecord[] {
@@ -237,8 +246,18 @@ export class SqliteActionStore implements ExternalActionRepo {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       // A reserved-but-not-dispatched controlled email provably never crossed the SMTP boundary.
-      this.db.prepare(`UPDATE external_actions SET status='failed_safe', evidence_source='adapter', note='Mail not committed to SMTP', updated_at=? ${whereSql}
-        AND EXISTS (SELECT 1 FROM mail_reservations r WHERE r.action_id=external_actions.id AND r.started_at IS NULL)`).run(now, ...params);
+      const safeMailWhere = `${whereSql} AND EXISTS (SELECT 1 FROM mail_reservations r WHERE r.action_id=external_actions.id AND r.started_at IS NULL)`;
+      const safeMailRows = this.db
+        .prepare(`SELECT * FROM external_actions ${safeMailWhere}`)
+        .all(...params) as Array<Record<string, unknown>>;
+      if (safeMailRows.length > 0) {
+        this.db
+          .prepare(`UPDATE external_actions SET status='failed_safe', evidence_source='adapter', note='Mail not committed to SMTP', updated_at=? ${safeMailWhere}`)
+          .run(now, ...params);
+        for (const row of safeMailRows) {
+          releaseAndBackfillActionLocksInTx(this.db, mapActionRow(row), now);
+        }
+      }
       const rows = this.db.prepare(`SELECT * FROM external_actions ${whereSql}`).all(...params) as Array<Record<string, unknown>>;
       if (rows.length === 0) {
         this.db.exec('COMMIT;');

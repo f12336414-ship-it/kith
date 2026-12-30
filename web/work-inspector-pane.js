@@ -243,7 +243,9 @@ export function initWorkInspectorPane({
     if (action.kind === 'open_monitoring') {
       currentTab = 'monitoring';
       render();
-      panel.querySelector('[data-event-needs-check]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const first = ws.diagnosis?.code === 'uncertain_action' ? '[data-unverified-actions]' : '[data-event-needs-check]';
+      const fallback = first === '[data-unverified-actions]' ? '[data-event-needs-check]' : '[data-unverified-actions]';
+      (panel.querySelector(first) || panel.querySelector(fallback))?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
     if (action.kind === 'open_trace') {
@@ -266,7 +268,9 @@ export function initWorkInspectorPane({
     if (action.kind === 'open_monitoring') {
       currentTab = 'monitoring';
       render();
-      panel.querySelector('[data-event-needs-check]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const first = ws.diagnosis?.code === 'uncertain_action' ? '[data-unverified-actions]' : '[data-event-needs-check]';
+      const fallback = first === '[data-unverified-actions]' ? '[data-event-needs-check]' : '[data-unverified-actions]';
+      (panel.querySelector(first) || panel.querySelector(fallback))?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
     if (action.kind === 'jump_trace' && action.taskId) {
@@ -274,9 +278,16 @@ export function initWorkInspectorPane({
       return openTask?.(action.taskId);
     }
     if (action.kind === 'reconcile') {
-      currentTab = 'chat';
+      currentTab = 'monitoring';
       render();
-      return chat.sendQuick(ws.slug, `请只读检查未决外发记录（${action.platform}:${action.actionId}）对应的平台线上页面，核实后调用 kith_action_reconcile 完成收口。`, detail?.chatMessages || []);
+      const escId = action.actionId
+        ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(String(action.actionId))
+          : String(action.actionId).replace(/["\\]/g, '\\$&'))
+        : '';
+      const target = escId ? panel.querySelector(`[data-unverified-action="${escId}"]`) : null;
+      (target || panel.querySelector('[data-unverified-actions]'))?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
     }
     if (action.kind === 'diagnose') {
       currentTab = 'chat';
@@ -325,7 +336,7 @@ export function initWorkInspectorPane({
       ${renderPlatforms(vm, detail.activity || [])}
       <div class="work-tablist drawer-tablist" role="tablist" aria-label="选中打工人详情标签">
         <button type="button" role="tab" class="work-tab" data-insp-tab="activity" aria-selected="${currentTab === 'activity'}">实时动态</button>
-        <button type="button" role="tab" class="work-tab" data-insp-tab="monitoring" aria-selected="${currentTab === 'monitoring'}">监控与事件 (${(detail.monitorPlans || []).length})</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="monitoring" aria-selected="${currentTab === 'monitoring'}">监控与事件 (${(detail.monitorPlans || []).length}${(detail.unverifiedActions || []).length ? ` · 待核验 ${(detail.unverifiedActions || []).length}` : ''})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(detail.chatMessages || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="runs" aria-selected="${currentTab === 'runs'}">执行步骤 (${(ws.recentRuns || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">档案与产出</button>
