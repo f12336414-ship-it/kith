@@ -11,7 +11,7 @@ import {agyAuthorizationCode,agyAuthorizationMetadataDigest} from '../adapters/s
 import {GoalAgyPrivateTerminal,type AgyOwnerTerminal} from '../adapters/sandbox/goal-agy-private-terminal.js';
 import {openGoalAgyQualificationStore,type SqliteGoalAgyOwnerTickets} from '../adapters/storage/sqlite-goal-agy-owner-ticket.js';
 import type {SqliteGoalAgyQualificationResources} from '../adapters/storage/sqlite-goal-agy-qualification.js';
-import {AGY_LOGIN_HOSTS,agyArtifact,newAgyProtocolProbeVolume,type AgyQualificationPlatform} from './goal-native-agy-qualification.js';
+import {AGY_LOGIN_HOSTS,agyArtifact,type AgyQualificationPlatform} from './goal-native-agy-qualification.js';
 import {reviewedNativeAuthVolume} from './goal-native-config.js';
 import {GoalAgyQualificationController,type AgyQualificationResult} from './goal-agy-qualification-controller.js';
 
@@ -163,8 +163,6 @@ interface ActiveWebLogin{
   status:'starting'|'awaiting_code'|'submitting';
 }
 
-const AGY_DIST_MODULES=['goal-agy-qualification-entry.js','goal-agy-qualification-protocol.js','goal-acp-guest-relay.js','goal-acp-guest-proxy.js','goal-acp-guest-tunnels.js','goal-acp-relay-frame.js'] as const;
-const currentAgyPlatform=():AgyQualificationPlatform=>process.arch==='arm64'?'linux/arm64':'linux/amd64';
 async function createAndBootstrapAuthVolume(cli:GoalAcpDockerCli,volume:ReturnType<typeof reviewedNativeAuthVolume>,imageId:string):Promise<boolean>{
   const existing=await cli.command(['volume','ls','--filter','name=^'+volume.name+'$','--format','{{.Name}}']);
   let created=false;
@@ -178,17 +176,9 @@ async function createAndBootstrapAuthVolume(cli:GoalAcpDockerCli,volume:ReturnTy
   if(attached)throw new HttpError(409,'该账号隔离卷正被容器占用，请待其完全停止后重试');
   return created;
 }
-function distModulesDigest():Record<string,string>{
-  const out:Record<string,string>={};
-  for(const name of AGY_DIST_MODULES){
-    try{out[name]=createHash('sha256').update(readFileSync(new URL(`../adapters/sandbox/${name}`,import.meta.url))).digest('hex');}
-    catch{out[name]='missing';}
-  }
-  return out;
-}
 const SAFE_CONN_ID=/^[A-Za-z0-9_-]{1,128}$/;
-function hasValidImageAudit(review:AgyReviewedOwnerLogin,expectedImageId:string):boolean{
-  if(!review||review.imageId!==expectedImageId)return false;
+function hasValidImageAudit(review:AgyReviewedOwnerLogin):boolean{
+  if(!review)return false;
   if(![review.imageId,review.baseImageId,review.buildManifestDigest,review.reviewDigest].every(v=>hex.test(v)))return false;
   try{if(agyArtifact(review.platform).sha256!==review.artifactSha256)return false;}catch{return false;}
   if(!review.daemonId||review.daemonId.length>128||!Array.isArray(review.metadata)||review.metadata.length!==2)return false;
@@ -206,7 +196,7 @@ export class GoalAgyWebLoginManager{
   constructor(
     private readonly workspace:string,
     private readonly settings:SettingsStore,
-    private readonly deps?:{cli?:GoalAcpDockerCli;now?:()=>number;urlTimeoutMs?:number;agyImageId?:string},
+    private readonly deps?:{cli?:GoalAcpDockerCli;now?:()=>number;urlTimeoutMs?:number},
   ){}
   private readReviewFile(file:string):AgyReviewedOwnerLogin|null{
     try{
@@ -224,17 +214,16 @@ export class GoalAgyWebLoginManager{
     if(!connectionId||legacy?.connectionId===connectionId)return legacy;
     return null;
   }
+  /** Load the host's audited setup-only qualification login image review (distinct from the worker runtime image). */
   private loadBaseImageReview():AgyReviewedOwnerLogin|null{
-    const expectedImageId=this.deps?.agyImageId;
-    if(!expectedImageId||!hex.test(expectedImageId))return null;
     const legacy=this.readReviewFile(join(this.workspace,'agy-qualification-review.json'));
-    if(legacy&&hasValidImageAudit(legacy,expectedImageId))return legacy;
+    if(legacy&&hasValidImageAudit(legacy))return legacy;
     try{
       const dir=join(this.workspace,'agy-qualification-reviews');
       for(const name of readdirSync(dir)){
         if(!name.endsWith('.json'))continue;
         const candidate=this.readReviewFile(join(dir,name));
-        if(candidate&&hasValidImageAudit(candidate,expectedImageId))return candidate;
+        if(candidate&&hasValidImageAudit(candidate))return candidate;
       }
     }catch{}
     return null;
@@ -256,74 +245,30 @@ export class GoalAgyWebLoginManager{
     return agyOwnerLoginScope(review,typeof proxyUrl==='string'?proxyUrl:'')!==null;
   }
   canPrepare(connectionId:string,proxyUrl?:string):boolean{
-    if(!this.deps?.agyImageId||!hex.test(this.deps.agyImageId))return false;
     if(!SAFE_CONN_ID.test(connectionId)||!this.currentConnection(connectionId))return false;
     try{routeValue(typeof proxyUrl==='string'?proxyUrl:'');}catch{return false;}
-    return true;
-  }
-  private async runImageAudit(cli:GoalAcpDockerCli,imageId:string,daemonId:string,proxyUrl:string):Promise<Pick<AgyReviewedOwnerLogin,'platform'|'imageId'|'baseImageId'|'artifactSha256'|'buildManifestDigest'|'daemonId'|'reviewDigest'|'protocol'|'metadata'>>{
-    const platform=currentAgyPlatform(),artifactSha256=agyArtifact(platform).sha256;
-    const store=this.openDb();
-    try{
-      const controller=new GoalAgyQualificationController({
-        cli,resources:store.resources,now:this.deps?.now,
-        authority:{reviewedImage:img=>img===imageId,reviewedDaemon:d=>d===daemonId,authorizeLogin:async()=>false,reviewAuthorizationUrl:()=>false},
-      });
-      const probe=async(stage:'selftest'|'authorization_metadata')=>{
-        const vol=newAgyProtocolProbeVolume();
-        const created=await createAndBootstrapAuthVolume(cli,vol,imageId);
-        try{
-          const res=await controller.run({stage,imageId,volume:vol,proxyUrl,signal:AbortSignal.timeout(45_000)});
-          return {vol,res};
-        }finally{
-          if(created)await cli.command(['volume','rm',vol.name]).catch(()=>{});
-        }
-      };
-      const p1=await probe('selftest');
-      if(p1.res.observation!=='protocol_preflight_passed_auth_required'||p1.res.stopped!=='confirmed'){
-        throw new HttpError(502,'AGY 隔离镜像协议探针未通过：'+p1.res.reason);
-      }
-      const p2=await probe('authorization_metadata');
-      const p3=await probe('authorization_metadata');
-      if(p2.res.observation!=='authorization_metadata_observed'||p2.res.stopped!=='confirmed'||
-        p3.res.observation!=='authorization_metadata_observed'||p3.res.stopped!=='confirmed'||
-        !hex.test(p2.res.authorizationMetadataDigest??'')||p2.res.authorizationMetadataDigest!==p3.res.authorizationMetadataDigest){
-        throw new HttpError(502,'AGY 隔离镜像 OAuth 元数据独立探针校验未通过');
-      }
-      const protocol:ProbeReceipt={imageId,daemonId,probeVolumeProfile:p1.vol.profile,stopped:'confirmed',observation:'protocol_preflight_passed_auth_required'};
-      const metadata:readonly [ProbeReceipt,ProbeReceipt]=[
-        {imageId,daemonId,probeVolumeProfile:p2.vol.profile,stopped:'confirmed',observation:'authorization_metadata_observed',authorizationMetadataDigest:p2.res.authorizationMetadataDigest},
-        {imageId,daemonId,probeVolumeProfile:p3.vol.profile,stopped:'confirmed',observation:'authorization_metadata_observed',authorizationMetadataDigest:p3.res.authorizationMetadataDigest},
-      ];
-      const baseImageId=imageId;
-      const buildManifestDigest=digest([platform,imageId,baseImageId,artifactSha256,distModulesDigest()]);
-      const reviewDigest=digest(['agy-owner-review-v1',platform,imageId,daemonId,protocol,metadata]);
-      return {platform,imageId,baseImageId,artifactSha256,buildManifestDigest,daemonId,reviewDigest,protocol,metadata};
-    }finally{store.close();}
+    return this.loadBaseImageReview()!==null;
   }
   async prepare(connectionId:string):Promise<{ready:true;connectionId:string;volumeName:string;volumeProfile:string}>{
     if(this.active)throw new HttpError(409,'已有进行中的隔离登录会话，请先完成或取消');
     if(!SAFE_CONN_ID.test(connectionId))throw new HttpError(400,'连接标识无效');
     const cur=this.currentConnection(connectionId);
     if(!cur)throw new HttpError(404,'未找到对应的 AGY 隔离连接');
-    const expectedImageId=this.deps?.agyImageId;
-    if(!expectedImageId||!hex.test(expectedImageId))throw new HttpError(400,'AGY 隔离镜像尚未配置，无法准备隔离账号');
+    const base=this.loadBaseImageReview();
+    if(!base)throw new HttpError(400,'本机尚未完成 AGY 隔离登录镜像基础审查，请先运行 node scripts/run-agy-owner-login.mjs --prepare');
     try{routeValue(cur.proxyUrl);}catch{throw new HttpError(400,'当前网络代理配置无效，请先修正代理地址');}
     const cli=this.deps?.cli??new GoalAcpDockerCli();
     const daemonId=await cli.daemon().catch(()=>{throw new HttpError(503,'Docker 隔离守护进程不可用，请确认容器运行环境已启动');});
-    await cli.checkImage(expectedImageId).catch(()=>{throw new HttpError(409,'已审核 AGY 隔离镜像不可用，请检查镜像配置');});
-    const cached=this.loadBaseImageReview();
-    const audit=cached&&cached.daemonId===daemonId
-      ?cached
-      :await this.runImageAudit(cli,expectedImageId,daemonId,cur.proxyUrl);
+    if(daemonId!==base.daemonId)throw new HttpError(409,'Docker 守护进程身份已变化，请重新运行 node scripts/run-agy-owner-login.mjs --prepare');
+    await cli.checkImage(base.imageId).catch(()=>{throw new HttpError(409,'已审核 AGY 隔离登录镜像不可用，请检查镜像配置');});
     const volume=reviewedNativeAuthVolume('agy',cur.id,cur.profileId);
-    const probeProfiles=[audit.protocol.probeVolumeProfile,audit.metadata[0].probeVolumeProfile,audit.metadata[1].probeVolumeProfile];
+    const probeProfiles=[base.protocol.probeVolumeProfile,base.metadata[0].probeVolumeProfile,base.metadata[1].probeVolumeProfile];
     if(probeProfiles.includes(volume.profile))throw new HttpError(409,'隔离凭据卷标识与历史探针冲突');
-    await createAndBootstrapAuthVolume(cli,volume,audit.imageId);
+    await createAndBootstrapAuthVolume(cli,volume,base.imageId);
     const review:AgyReviewedOwnerLogin={
-      platform:audit.platform,imageId:audit.imageId,baseImageId:audit.baseImageId,artifactSha256:audit.artifactSha256,
-      buildManifestDigest:audit.buildManifestDigest,daemonId:audit.daemonId,reviewDigest:audit.reviewDigest,
-      protocol:audit.protocol,metadata:audit.metadata,connectionId:cur.id,connectionRevision:cur.revision,
+      platform:base.platform,imageId:base.imageId,baseImageId:base.baseImageId,artifactSha256:base.artifactSha256,
+      buildManifestDigest:base.buildManifestDigest,daemonId:base.daemonId,reviewDigest:base.reviewDigest,
+      protocol:base.protocol,metadata:base.metadata,connectionId:cur.id,connectionRevision:cur.revision,
       ...(cur.profileId!==undefined?{profileId:cur.profileId}:{}),freshVolumeProfile:volume.profile,
     };
     if(!agyOwnerLoginScope(review,cur.proxyUrl))throw new HttpError(500,'隔离登录审查作用域校验失败');

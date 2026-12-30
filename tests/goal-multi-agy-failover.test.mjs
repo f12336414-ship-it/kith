@@ -29,6 +29,7 @@ async function until(fn,why='condition',ms=5000){
   throw Error('timed out: '+why);
 }
 
+const WORKER_IMAGE_ID='e'.repeat(64);
 const IMAGE_ID='a'.repeat(64);
 const BASE_IMAGE_ID='b'.repeat(64);
 const metadataUrl='https://accounts.google.com/o/oauth2/v2/auth?client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid+email&state=test-state&code_challenge=abc&code_challenge_method=S256';
@@ -127,7 +128,8 @@ test('Multi-account AGY creation derives exclusive volumes, prepares per-connect
   });
   fs.writeFileSync(join(workspace,'agy-qualification-review.json'),JSON.stringify(makeBaseReview(firstId,2,firstProfile)),{mode:0o600});
 
-  const nativeProviders=new GoalNativeProviderRegistry({KITH_GOAL_NATIVE_AGY_IMAGE_ID:IMAGE_ID});
+  // Production worker image (WORKER_IMAGE_ID) is deliberately distinct from the setup-only qualification login image (IMAGE_ID)
+  const nativeProviders=new GoalNativeProviderRegistry({KITH_GOAL_NATIVE_AGY_IMAGE_ID:WORKER_IMAGE_ID});
   let refreshed=0;
   const routes=createGoalControlPlaneRoutes({
     workspace,settings,secrets:{listMasked:()=>[],modelKeys:{get:()=>undefined,set:()=>{},remove:()=>{}}},
@@ -182,10 +184,10 @@ test('Multi-account AGY creation derives exclusive volumes, prepares per-connect
   assert.notEqual(v1.name,v2.name);
   assert.notEqual(v1.profile,v2.profile);
 
-  // GoalAgyWebLoginManager prepares isolated volume + per-connection review for account 2
+  // GoalAgyWebLoginManager prepares isolated volume + per-connection review for account 2 using the audited qualification login image
   const docker=makeFakeDockerCli();
   t.mock.method(GoalNativeEgress.prototype,'verifyTls',async()=>{});
-  const mgr=new GoalAgyWebLoginManager(workspace,settings,{cli:docker.cli,agyImageId:IMAGE_ID,now:()=>5000});
+  const mgr=new GoalAgyWebLoginManager(workspace,settings,{cli:docker.cli,now:()=>5000});
   t.after(()=>mgr.close());
   assert.equal(mgr.canPrepare(secondId,''),true);
   assert.equal(mgr.isReady(secondId,3,c2.acp.profileId,''),false);

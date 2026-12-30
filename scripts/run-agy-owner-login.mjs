@@ -20,8 +20,8 @@ const QUALIFICATION_DB_PATH = join(WORKSPACE_DIR, 'agy-qualification.db');
 const REVIEW_JSON_PATH = join(WORKSPACE_DIR, 'agy-qualification-review.json');
 const REVIEWS_DIR = join(WORKSPACE_DIR, 'agy-qualification-reviews');
 
-const IMAGE_ID = (process.env.KITH_GOAL_NATIVE_AGY_IMAGE_ID || 'c3e05d08c2c25310c7c59910e555ecdd679c2ec57ae32de08ed376a9fe0a6026').replace(/^sha256:/, '');
-const BASE_IMAGE_ID = (process.env.KITH_GOAL_NATIVE_AGY_BASE_IMAGE_ID || IMAGE_ID).replace(/^sha256:/, '');
+const IMAGE_ID = (process.env.KITH_GOAL_AGY_QUALIFICATION_IMAGE_ID || 'c3e05d08c2c25310c7c59910e555ecdd679c2ec57ae32de08ed376a9fe0a6026').replace(/^sha256:/, '');
+const BASE_IMAGE_ID = (process.env.KITH_GOAL_AGY_QUALIFICATION_BASE_IMAGE_ID || '57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202').replace(/^sha256:/, '');
 const PLATFORM = 'linux/arm64';
 const ARTIFACT_SHA256 = '857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69';
 

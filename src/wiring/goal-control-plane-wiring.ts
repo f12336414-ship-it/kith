@@ -51,7 +51,7 @@ function doctor(o:Options){
 /** One owner-only configuration plane for the Goal application; never instantiate a retired lane/scheduler. */
 export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
   const {settings,secrets}=o,mcps=createGoalMcpSettings(o.workspace,secrets,o.mcp,o.refresh);
-  const agyLogin=new GoalAgyWebLoginManager(o.workspace,settings,{agyImageId:o.nativeProviders.imageId('agy')});
+  const agyLogin=new GoalAgyWebLoginManager(o.workspace,settings);
   o.onClose?.(()=>agyLogin.close());
   const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders,acpApiBridgeConfigured:o.acpApiBridgeConfigured,
     controlPlaneRead:o.controlPlaneRead,
