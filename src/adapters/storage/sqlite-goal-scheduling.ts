@@ -115,7 +115,10 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
   }
   recordVerificationDecision(claim:GoalVerificationClaim,decision:VerificationDecision,now:number):boolean{
     safeTime(now);
-    const reason=String(decision.summary??'').slice(0,6000);
+    const rawReason=String(decision.summary??'').trim();
+    const reason=(decision.verdict==='accepted'
+      ?(rawReason||'verified')
+      :(!rawReason?'acceptance_not_verified':rawReason.startsWith('acceptance_not_verified')?rawReason:`acceptance_not_verified: ${rawReason}`)).slice(0,6000);
     const decisionJson=JSON.stringify(decision);
     const nextState=decision.verdict==='accepted'?'verified':'blocked';
     return this.tx(()=>{

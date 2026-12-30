@@ -147,5 +147,13 @@ test('host execution_attestation reports exact zero tool counts without satisfyi
   await scheduler.tick();
   await scheduler.dispose();
   const status=store.verificationStatus(run.id);
-  assert.deepEqual(status,[{subject:'task',id:task.id,state:'blocked',reason:'acceptance_not_verified: [#1] missing isolation proof'}]);
+  assert.equal(status.length,1);
+  assert.equal(status[0].subject,'task');
+  assert.equal(status[0].id,task.id);
+  assert.equal(status[0].state,'blocked');
+  assert.equal(status[0].reason,'acceptance_not_verified: [#1] missing isolation proof');
+  assert.equal(status[0].attemptId,attempt.id);
+  assert.equal(status[0].verdict,'rejected');
+  assert.equal(status[0].decision.verdict,'rejected');
+  assert.equal(status[0].decision.issues[0].code,'quality_insufficient');
 });
