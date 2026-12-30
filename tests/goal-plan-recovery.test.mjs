@@ -781,10 +781,62 @@ test('native ACP enforces idle timeout (not flat wall cap) and injects tool boun
   assert.ok(alive.seenPrompt.includes('[Kith Runtime Tool Boundary]'));
   assert.ok(alive.seenPrompt.includes('browser_read_x'));
   assert.ok(alive.seenPrompt.includes('search_web'));
+  assert.ok(alive.seenPrompt.includes('budget of at most 4 gateway tool calls'));
 
   // Silent stalled session aborts with explicit goal_worker_idle_timeout.
   await assert.rejects(
     runIdleCase(false),
     (e) => e instanceof GoalModelOutputError && e.message === 'goal_worker_idle_timeout',
   );
+});
+
+test('GoalModelCoordinator.verifyDetailed reports missing capabilities and keeps long observations intact', async () => {
+  const missing = new GoalModelCoordinator({
+    model: () => assert.fail('verifier model must not be called when required capability receipt is missing'),
+    candidates: () => [],
+    evidence: () => ({
+      criteria: ['c1'],
+      requiredCapabilities: ['browser.read', 'browser.screenshot'],
+      requiresWrite: false,
+      facts: [{ ref: 'read:1', kind: 'read_receipt', capability: 'browser.read', text: 'ok' }],
+    }),
+  });
+  const missingRes = await missing.verifyDetailed({
+    claim: { subject: 'task', id: 't1', runId: 'r1', attemptId: 'a1', token: 'tok' },
+    run: { id: 'r1', goalId: 'g1', goalRevision: 1, triggerKey: 'k1', definition: { ...recurringGoal, triggerSpec: null } },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(missingRes.evidence, null);
+  assert.equal(missingRes.reason, 'acceptance_not_verified: 缺少必需能力回执（browser.screenshot）');
+
+  const marker = 'TAIL_MARKER_9000';
+  const longObs = 'x'.repeat(8950) + marker;
+  let capturedPrompt = '';
+  const longCoord = new GoalModelCoordinator({
+    model: () => ({
+      pin: testPin,
+      stop: async () => ({ confirmed: true, evidence: 'ok' }),
+      prompt: async (text) => {
+        capturedPrompt = text;
+        return {
+          text: JSON.stringify({ criteria: [{ index: 0, passed: true, refs: ['obs:1'], reason: 'ok' }] }),
+          stopReason: 'stop', modelSteps: 1, toolCalls: 0, inputTokens: 1, outputTokens: 1, durationMs: 1,
+        };
+      },
+    }),
+    candidates: () => [],
+    evidence: () => ({
+      criteria: ['c1'],
+      requiredCapabilities: [],
+      requiresWrite: false,
+      facts: [{ ref: 'obs:1', kind: 'observation', text: longObs }],
+    }),
+  });
+  const okRes = await longCoord.verifyDetailed({
+    claim: { subject: 'task', id: 't2', runId: 'r2', attemptId: 'a2', token: 'tok' },
+    run: { id: 'r2', goalId: 'g2', goalRevision: 1, triggerKey: 'k2', definition: { ...recurringGoal, triggerSpec: null } },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.ok(okRes.evidence);
+  assert.ok(capturedPrompt.includes(marker), '9000-char worker_observation must not be truncated before verifier');
 });

@@ -53,7 +53,13 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
     if(req.url==='/streaming-spa'){
       res.setHeader('Content-Type','text/html');
       const filler='Streaming hydrated content block. '.repeat(16);
-      res.end(`<html><title>Streaming</title><body><h1>streaming ready</h1><p>${filler}</p><script>fetch("/slow-poll").catch(()=>{})</script></body></html>`);
+      res.end(`<html><title>Streaming</title><body><main><article><h1>streaming ready</h1><p>${filler}</p></article></main><script>fetch("/slow-poll").catch(()=>{})</script></body></html>`);
+      return;
+    }
+    if(req.url==='/tab-drafts'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({items:['draft-item-alpha']}));return;}
+    if(req.url==='/tabs'){
+      res.setHeader('Content-Type','text/html; charset=utf-8');
+      res.end('<html><title>Tabs</title><body><button role="tab" id="t-all">全部(20)</button><button role="tab" id="t-draft" onclick="fetch(\'/tab-drafts\').then(r=>r.json()).then(d=>{document.getElementById(\'list\').innerText=d.items.join(\',\');})">草稿箱(2)</button><div id="list">published-only</div></body></html>');
       return;
     }
     res.setHeader('Content-Type','text/html');
@@ -100,11 +106,16 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   assert.equal(streamSpa.status,'completed',JSON.stringify(faults));
   assert.match(streamSpa.result,/streaming ready/);
   assert.ok(streamElapsed<5000,`expected streaming-spa early exit <5000ms, got ${streamElapsed}ms`);
+  const deniedClick=await bound[0].invoke({url:origin+'/tabs',clickText:'发布'},signal);
+  assert.equal(deniedClick.status,'denied');
+  const tabRead=await bound[0].invoke({url:origin+'/tabs',clickText:'草稿箱'},signal);
+  assert.equal(tabRead.status,'completed',JSON.stringify(faults));
+  assert.match(tabRead.result,/draft-item-alpha/);
   const redirect=await bound[0].invoke({url:origin+'/redirect'},signal);
   assert.equal(redirect.status,'failed');assert.equal(otherCalls,0);assert.equal(writes,0);
   assert.equal(port.pendingApprovals().length,0);assert.equal(journal.outstanding().length,0);
   const owned=db.prepare('SELECT target_id FROM goal_browser_resources WHERE target_id IS NOT NULL').all().map(r=>r.target_id);
-  assert.equal(owned.length,5);
+  assert.equal(owned.length,6);
   const after=(await fetch(endpoint+'/json/list').then(r=>r.json())).filter(t=>t.type==='page');
   assert.ok(baseline.every(id=>after.some(t=>t.id===id)));
   assert.ok(owned.every(id=>!after.some(t=>t.id===id)));

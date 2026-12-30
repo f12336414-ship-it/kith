@@ -46,24 +46,79 @@ function urlFor(raw:unknown,origin:string){
   try{const u=new URL(raw);return u.origin===origin&&!u.username&&!u.password&&['http:','https:'].includes(u.protocol)?u.href:null;}
   catch{return null;}
 }
-/** A managed owner-profile read: target identity is journaled before navigation. No model-provided CDP, JavaScript, clicks or file paths. */
+const FORBIDDEN_CLICK_RE=/删除|移除|清空|发布|提交|发送|确认|退出|注销|登录|支付|付款|购买|下单|保存|创建|新建|delete|remove|publish|submit|send|confirm|logout|sign\s*out|pay|purchase|save|create/i;
+function parseReadArgs(args:Readonly<Record<string,unknown>>,allowClick:boolean):{rawUrl:unknown;clickText?:string}|null{
+  for(const k of Object.keys(args)){
+    if(k!=='url'&&(!allowClick||k!=='clickText'))return null;
+  }
+  if(args.clickText===undefined)return {rawUrl:args.url};
+  if(!allowClick||typeof args.clickText!=='string')return null;
+  const clickText=args.clickText.trim();
+  if(!clickText||clickText.length>40||FORBIDDEN_CLICK_RE.test(clickText))return null;
+  return {rawUrl:args.url,clickText};
+}
+function buildSafeTabClickScript(label:string):string{
+  return `(() => {
+    const forbidden=${FORBIDDEN_CLICK_RE.toString()};
+    const needle=${JSON.stringify(label)};
+    const norm=(s)=>String(s||'').replace(/\\s+/g,'').trim();
+    const want=norm(needle);
+    if(!want||forbidden.test(want))return false;
+    const candidates=Array.from(document.querySelectorAll('[role="tab"],button,a,[role="button"],li,span'));
+    const usable=[];
+    for(const el of candidates){
+      if(el.disabled||el.getAttribute('aria-disabled')==='true')continue;
+      if((el.getAttribute('type')||'').toLowerCase()==='submit')continue;
+      const rect=el.getBoundingClientRect();
+      if(rect.width<=0||rect.height<=0)continue;
+      const style=window.getComputedStyle(el);
+      if(style.display==='none'||style.visibility==='hidden')continue;
+      const txt=norm(el.innerText||el.textContent||'');
+      if(!txt||txt.length>40||forbidden.test(txt))continue;
+      if(txt===want)usable.push({el,rank:0});
+      else if(txt.startsWith(want)&&/^[\\s(（\\d)）+]*$/.test(txt.slice(want.length)))usable.push({el,rank:1});
+      else if(txt.includes(want)&&txt.length<=want.length+8)usable.push({el,rank:2});
+    }
+    usable.sort((a,b)=>a.rank-b.rank);
+    if(!usable.length)return false;
+    usable[0].el.click();
+    return true;
+  })()`;
+}
+/** A managed owner-profile read: target identity is journaled before navigation. No model-provided CDP, JavaScript, arbitrary clicks or file paths. */
 export class GoalBrowserReader{
   constructor(private readonly journal:GoalBrowserJournal,private readonly now=Date.now){}
   tools(profile:Profile):GoalManagedAdapterTool[]{
-    const version=digest(['goal-browser-reader-v1',profile.name,profile.origin,profile.subresourceOrigins]),binding={id:'browser:'+profile.name,version};
+    const version=digest(['goal-browser-reader-v2',profile.name,profile.origin,profile.subresourceOrigins]),binding={id:'browser:'+profile.name,version};
     const names=[{name:'browser_read_'+digest(profile.name).slice(0,8),capability:'browser.read',screenshot:false},{name:'browser_screenshot_'+digest(profile.name).slice(0,8),capability:'browser.screenshot',screenshot:true}];
-    return names.map(s=>({name:s.name,description:(s.screenshot?'Capture an owned-page screenshot from ':'Read visible page text and links from ')+profile.origin,inputSchema:{type:'object',properties:{url:{type:'string',maxLength:2048}},required:['url'],additionalProperties:false},binding,
+    return names.map(s=>({
+      name:s.name,
+      description:s.screenshot
+        ?'Capture an owned-page screenshot from '+profile.origin
+        :'Read visible page text and links from '+profile.origin+' (optional read-only clickText switches SPA tabs like "草稿箱" or "Latest")',
+      inputSchema:{
+        type:'object',
+        properties:s.screenshot
+          ?{url:{type:'string',maxLength:2048}}
+          :{url:{type:'string',maxLength:2048},clickText:{type:'string',maxLength:40}},
+        required:['url'],
+        additionalProperties:false,
+      },
+      binding,
       acceptsTarget:r=>r.capability===s.capability&&!!urlFor(r.target,profile.origin),
       classify:args=>{
-        const url=urlFor(args.url,profile.origin);
-        if(!url||Object.keys(args).some(k=>k!=='url'))return null;
-        const argumentDigest=digest([url,s.screenshot,profile.name]);
-        return {logicalActionKey:s.capability+':'+argumentDigest,operation:{adapterId:binding.id,capability:s.capability,target:url,argumentDigest,risk:'low',effect:'read',verified:true,systemBoundary:'permitted',reviewPreview:(s.screenshot?'截图 ':'读取 ')+url}};
+        const parsed=parseReadArgs(args,!s.screenshot);
+        const url=parsed?urlFor(parsed.rawUrl,profile.origin):null;
+        if(!parsed||!url)return null;
+        const argumentDigest=digest([url,s.screenshot,profile.name,parsed.clickText??null]);
+        const preview=(s.screenshot?'截图 ':'读取 ')+url+(parsed.clickText?' [标签: '+parsed.clickText+']':'');
+        return {logicalActionKey:s.capability+':'+argumentDigest,operation:{adapterId:binding.id,capability:s.capability,target:url,argumentDigest,risk:'low',effect:'read',verified:true,systemBoundary:'permitted',reviewPreview:preview}};
       },
       call:async(args,signal,confirm,context)=>{
-        const url=urlFor(args.url,profile.origin);
-        if(!url||!context||!confirm())throw Error('Scoped browser read denied');
-        return this.read(profile,url,s.screenshot,context,signal,confirm);
+        const parsed=parseReadArgs(args,!s.screenshot);
+        const url=parsed?urlFor(parsed.rawUrl,profile.origin):null;
+        if(!parsed||!url||!context||!confirm())throw Error('Scoped browser read denied');
+        return this.read(profile,url,s.screenshot,context,signal,confirm,parsed.clickText);
       }}));
   }
   groupTools(profileKey:string,profiles:readonly Profile[]):GoalManagedAdapterTool[]{
@@ -74,7 +129,7 @@ export class GoalBrowserReader{
     }
     const sorted=[...byOrigin.values()].sort((a,b)=>a.origin.localeCompare(b.origin));
     if(!sorted.length)return [];
-    const version=digest(['goal-browser-reader-group-v1',key,sorted.map(p=>[p.name,p.origin,p.subresourceOrigins])]);
+    const version=digest(['goal-browser-reader-group-v2',key,sorted.map(p=>[p.name,p.origin,p.subresourceOrigins])]);
     const binding={id:'browser-profile:'+key,version};
     const matchProfile=(raw:unknown)=>{
       for(const p of sorted){
@@ -90,15 +145,25 @@ export class GoalBrowserReader{
     ];
     return names.map(s=>({
       name:s.name,
-      description:(s.screenshot?'Capture an owned-page screenshot from reviewed origins (':'Read visible page text and links from reviewed origins (')+originList+')',
-      inputSchema:{type:'object',properties:{url:{type:'string',maxLength:2048}},required:['url'],additionalProperties:false},
+      description:s.screenshot
+        ?'Capture an owned-page screenshot from reviewed origins ('+originList+')'
+        :'Read visible page text and links from reviewed origins ('+originList+'); optional read-only clickText switches SPA tabs like "草稿箱" or "Latest"',
+      inputSchema:{
+        type:'object',
+        properties:s.screenshot
+          ?{url:{type:'string',maxLength:2048}}
+          :{url:{type:'string',maxLength:2048},clickText:{type:'string',maxLength:40}},
+        required:['url'],
+        additionalProperties:false,
+      },
       binding,
       acceptsTarget:r=>r.capability===s.capability&&sorted.some(p=>!!urlFor(r.target,p.origin)),
       classify:args=>{
-        if(Object.keys(args).some(k=>k!=='url'))return null;
-        const matched=matchProfile(args.url);
-        if(!matched)return null;
-        const argumentDigest=digest([matched.url,s.screenshot,key]);
+        const parsed=parseReadArgs(args,!s.screenshot);
+        const matched=parsed?matchProfile(parsed.rawUrl):null;
+        if(!parsed||!matched)return null;
+        const argumentDigest=digest([matched.url,s.screenshot,key,parsed.clickText??null]);
+        const preview=(s.screenshot?'截图 ':'读取 ')+matched.url+(parsed.clickText?' [标签: '+parsed.clickText+']':'');
         return {
           logicalActionKey:s.capability+':'+argumentDigest,
           operation:{
@@ -110,19 +175,19 @@ export class GoalBrowserReader{
             effect:'read',
             verified:true,
             systemBoundary:'permitted',
-            reviewPreview:(s.screenshot?'截图 ':'读取 ')+matched.url,
+            reviewPreview:preview,
           },
         };
       },
       call:async(args,signal,confirm,context)=>{
-        if(Object.keys(args).some(k=>k!=='url'))throw Error('Scoped browser read denied');
-        const matched=matchProfile(args.url);
-        if(!matched||!context||!confirm())throw Error('Scoped browser read denied');
-        return this.read(matched.profile,matched.url,s.screenshot,context,signal,confirm);
+        const parsed=parseReadArgs(args,!s.screenshot);
+        const matched=parsed?matchProfile(parsed.rawUrl):null;
+        if(!parsed||!matched||!context||!confirm())throw Error('Scoped browser read denied');
+        return this.read(matched.profile,matched.url,s.screenshot,context,signal,confirm,parsed.clickText);
       },
     }));
   }
-  private async read(profile:Profile,url:string,screenshot:boolean,context:GoalBrowserContext,signal:AbortSignal,confirm:()=>boolean){
+  private async read(profile:Profile,url:string,screenshot:boolean,context:GoalBrowserContext,signal:AbortSignal,confirm:()=>boolean,clickText?:string){
     const {endpoint,verifiedWs:daemon}=await profile.connect();
     if(daemon!==await browserIdentity(endpoint))throw Error('Browser identity changed since route review');
     signal.throwIfAborted();
@@ -190,32 +255,48 @@ export class GoalBrowserReader{
         }catch{}
         await sleep(120);
       }
-      const navDoneAt=Date.now();
-      const hydrateDeadline=navDoneAt+8000;
-      let prevSig='';
-      let stableCount=0;
-      while(Date.now()<hydrateDeadline&&!signal.aborted&&confirm()&&!filterFailed){
-        try{
-          const sample=await evalCdpValue<{len:number;links:number;title:string}>(cdp,'({len:(document.body?.innerText||"").trim().length,links:document.querySelectorAll("a[href]").length,title:document.title||""})',2000);
-          const sig=`${sample?.len??0}:${sample?.links??0}:${sample?.title??''}`;
-          if(sig===prevSig){
-            stableCount++;
-          }else{
-            prevSig=sig;
+      const waitForSettled=async(maxWaitMs:number)=>{
+        const startAt=Date.now();
+        const deadline=startAt+maxWaitMs;
+        let prevSig='';
+        let stableCount=0;
+        while(Date.now()<deadline&&!signal.aborted&&confirm()&&!filterFailed){
+          try{
+            const sample=await evalCdpValue<{len:number;mainLen:number;articles:number;links:number;title:string}>(
+              cdp,
+              '({len:(document.body?.innerText||"").trim().length,mainLen:(document.querySelector("main,[role=main],article")?.innerText||"").trim().length,articles:document.querySelectorAll("article").length,links:document.querySelectorAll("a[href]").length,title:document.title||""})',
+              2000,
+            );
+            const sig=`${sample?.len??0}:${sample?.mainLen??0}:${sample?.articles??0}:${sample?.links??0}:${sample?.title??''}`;
+            if(sig===prevSig){
+              stableCount++;
+            }else{
+              prevSig=sig;
+              stableCount=0;
+            }
+            const idleMs=Date.now()-lastActivityAt;
+            const elapsed=Date.now()-startAt;
+            const textLen=sample?.len??0;
+            const mainLen=sample?.mainLen??0;
+            const articles=sample?.articles??0;
+            const networkSettled=inFlight.size===0&&idleMs>=350&&stableCount>=2&&(textLen>=40||elapsed>=2500);
+            const contentReady=stableCount>=2&&((articles>0&&elapsed>=2000)||(mainLen>=500&&elapsed>=2500)||(textLen>=500&&elapsed>=3500));
+            if(networkSettled||contentReady){
+              break;
+            }
+          }catch{
             stableCount=0;
           }
-          const idleMs=Date.now()-lastActivityAt;
-          const elapsed=Date.now()-navDoneAt;
-          const textLen=sample?.len??0;
-          const networkSettled=inFlight.size===0&&idleMs>=350&&stableCount>=2&&(textLen>=40||elapsed>=2500);
-          const contentReady=textLen>=300&&stableCount>=2&&elapsed>=1200;
-          if(networkSettled||contentReady){
-            break;
-          }
-        }catch{
-          stableCount=0;
+          await sleep(150);
         }
-        await sleep(150);
+      };
+      await waitForSettled(8000);
+      if(clickText&&!signal.aborted&&confirm()&&!filterFailed){
+        const clicked=await evalCdpValue<boolean>(cdp,buildSafeTabClickScript(clickText),3000).catch(()=>false);
+        if(clicked){
+          lastActivityAt=Date.now();
+          await waitForSettled(5000);
+        }
       }
       const meta=await readCdpMeta(cdp,id);
       if(filterFailed||!permitted(meta.url))throw Error('Browser redirected outside the goal scope');

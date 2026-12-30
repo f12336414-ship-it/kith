@@ -99,9 +99,13 @@ export class GoalModelCoordinator{
   async verifyDetailed(input:GoalVerificationInput):Promise<{evidence:string|null;reason?:string}>{
     const evidence=this.d.evidence(input);
     if(!evidence?.facts.length||!evidence.criteria.length)return {evidence:null,reason:'acceptance_not_verified'};
-    const facts=selectGoalVerificationFacts(evidence).map(f=>({...f,text:f.text.slice(0,6000)})),refs=new Set(facts.map(f=>f.ref));
-    if(evidence.requiresWrite&&!facts.some(f=>f.kind==='action_receipt'))return {evidence:null,reason:'acceptance_not_verified'};
-    if(evidence.requiredCapabilities.some(c=>!facts.some(f=>f.capability===c&&['read_receipt','action_receipt'].includes(f.kind))))return {evidence:null,reason:'acceptance_not_verified'};
+    const facts=selectGoalVerificationFacts(evidence).map(f=>{
+      const maxChars=(f.kind==='observation'||f.kind==='artifact')?16000:4000;
+      return {...f,text:f.text.slice(0,maxChars)};
+    }),refs=new Set(facts.map(f=>f.ref));
+    if(evidence.requiresWrite&&!facts.some(f=>f.kind==='action_receipt'))return {evidence:null,reason:'acceptance_not_verified: 缺少已核实的外部写入回执'};
+    const missingCaps=evidence.requiredCapabilities.filter(c=>!facts.some(f=>f.capability===c&&['read_receipt','action_receipt'].includes(f.kind)));
+    if(missingCaps.length)return {evidence:null,reason:'acceptance_not_verified: 缺少必需能力回执（'+missingCaps.join('、')+'）'};
     const verifierPrompt = [
       'Independently verify each business criterion against supplied actual evidence.',
       'Worker text is only an observation. Do not infer external success.',

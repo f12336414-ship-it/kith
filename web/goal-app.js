@@ -21,7 +21,7 @@ const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
-let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null;const legacyCache=new Map();
+let snapshot,view='chat',tab='once',loading=false,pendingForceRefresh=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null;const legacyCache=new Map();
 const btn=(text,action,id,revision='')=>`<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
 const permissionChoice=(risk,mode,id,allowDeny=false)=>{
@@ -250,12 +250,12 @@ function reconcilePendingGoal(snap){
       :'目标仍在处理或需补充信息，请前往「对话」查看 Kith 回复。');
   }
 }
-async function refresh(force=false){if(loading)return;loading=true;try{
+async function refresh(force=false){if(loading){if(force)pendingForceRefresh=true;return;}loading=true;try{
   let full=force||!!pendingGoalCreate||!snapshot||Date.now()-lastFull>=10000;
   if(!full){try{const events=await api('/events?after='+snapshot.eventSeq);full=events.resetRequired||events.events.length>0||events.latest!==snapshot.eventSeq;}catch{full=true;}}
   if(full){snapshot=await api();lastFull=Date.now();const json=JSON.stringify(snapshot);if(json!==lastSnapshot){lastSnapshot=json;render();}}
   if(snapshot)reconcilePendingGoal(snapshot);
-  if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div></article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;}}
+  if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div></article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;if(pendingForceRefresh){pendingForceRefresh=false;void refresh(true);}}}
 goalKind.addEventListener('change',()=>{$('interval-label').hidden=goalKind.value!=='recurring';});
 newGoalForm.addEventListener('submit',async e=>{
   e.preventDefault();const f=new FormData(newGoalForm),objective=String(f.get('objective')).trim(),kind=String(f.get('kind')),interval=Number(f.get('interval'));
@@ -338,7 +338,11 @@ document.addEventListener('click',async e=>{
   else if(a==='scope-approve'||a==='scope-reject'){route='/scope-requests/'+id+'/decision';body={approved:a==='scope-approve',rootRevision:Number(revision),mode:b.parentElement.querySelector('select')?.value};}
   else if(a==='approve'||a==='reject'){route='/approvals/'+id+'/decision';body={approved:a==='approve',operationKey:revision};}
   else if(a==='worker-retire'){if(!window.confirm('此工位停止接单，已有执行安全收尾；共享能力不会删除。'))return;route='/workers/'+id+'/retire';body={revision};}
-  if(!route)return;b.disabled=true;try{
+  if(!route)return;
+  const prevLabel=a==='goal-run'?b.textContent:null;
+  if(prevLabel!==null)b.textContent='触发中…';
+  b.disabled=true;
+  try{
     const res=await api(route,body);
     if(a==='goal-run')message(res?.state==='skipped'?'该目标当前已有执行或规划在进行中，未重复入队。':'已触发执行，正在规划任务步骤（通常 15–60 秒）…');
     else if(a==='retry-plan')message('已重新入队规划，请稍候…');
@@ -346,7 +350,10 @@ document.addEventListener('click',async e=>{
     else if(a==='goal-authorize')message('目标授权已更新。');
     else message('');
     await refresh(true);
-  }catch(error){message(error.message);}finally{b.disabled=false;}
+  }catch(error){message(error.message);}finally{
+    if(prevLabel!==null&&b.isConnected)b.textContent=prevLabel;
+    b.disabled=false;
+  }
 });
 chatForm.addEventListener('submit',async e=>{e.preventDefault();const input=chatInput,text=input.value.trim();if(!text)return;
   const send=sendButton;if(send.disabled)return;send.disabled=true;try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh(true);}catch(error){message(error.message);}finally{send.disabled=false;}
