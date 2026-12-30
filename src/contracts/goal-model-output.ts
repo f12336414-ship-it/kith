@@ -26,12 +26,13 @@ function uniqueObjectKeys(source:string){
 export function decodeGoalObject(text:string):Record<string,unknown>{
   if(typeof text!=='string'||text.length>120000)throw new GoalModelOutputError('Invalid Goal model output size');
   let source=text.trim();
+  const envelopeInfo=(s:string)=>`len=${s.length},startsWithFence=${s.startsWith('```')},startsWithBrace=${s.startsWith('{')},endsWithBrace=${s.endsWith('}')}`;
   if(source.startsWith('```')){
     const fence=/^```(?:json)?[\t ]*\r?\n([\s\S]*)\r?\n```$/i.exec(source);
-    if(!fence)throw new GoalModelOutputError('Invalid Goal model output envelope');
+    if(!fence)throw new GoalModelOutputError(`Invalid Goal model output envelope (${envelopeInfo(source)})`);
     source=fence[1].trim();
   }
-  if(!source.startsWith('{')||!source.endsWith('}'))throw new GoalModelOutputError('Invalid Goal model output envelope');
+  if(!source.startsWith('{')||!source.endsWith('}'))throw new GoalModelOutputError(`Invalid Goal model output envelope (${envelopeInfo(source)})`);
   let json:unknown;
   try{json=JSON.parse(source);}catch{throw new GoalModelOutputError('Invalid Goal model JSON');}
   if(!uniqueObjectKeys(source))throw new GoalModelOutputError('Ambiguous or deeply nested Goal model JSON');

@@ -97,9 +97,12 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
     const reserveHint=limits.reservedToolCalls&&limits.reservedToolCalls>0
       ?` (reserving the last ${limits.reservedToolCalls} calls strictly for missing required evidence/screenshots and final output)`
       :'';
+    const formatHint=limits.outputFormat==='json-object'
+      ?' Your final reply MUST be ONLY a single valid JSON object (no prose before or after, no unclosed code fences).'
+      :'';
     const boundaryNotice=tools.length
-      ?`[Kith Runtime Tool Boundary] You MUST ONLY use the managed kith_goal_gateway MCP tools (${tools.map(t=>t.name).join(', ')}) via call_mcp_tool (and read_file/list_resources/read_resource solely to inspect their schemas). NEVER invoke built-in tools such as search_web, run_command, write_file, or edit_file — calling any disallowed built-in tool immediately aborts the task. You have a budget of at most ${limits.toolCalls} gateway tool calls${reserveHint}; plan concisely, avoid redundant URL guesses, and capture any required screenshots or outputs well before reaching the limit.`
-      :'[Kith Runtime Tool Boundary] No external tools are available for this step. NEVER invoke any built-in tools such as search_web, run_command, write_file, or edit_file — answer directly from the provided context.';
+      ?`[Kith Runtime Tool Boundary] You MUST ONLY use the managed kith_goal_gateway MCP tools (${tools.map(t=>t.name).join(', ')}) via call_mcp_tool (and read_file/list_resources/read_resource solely to inspect their schemas). NEVER invoke built-in tools such as search_web, run_command, write_file, or edit_file — calling any disallowed built-in tool immediately aborts the task. You have a budget of at most ${limits.toolCalls} gateway tool calls${reserveHint}; plan concisely, avoid redundant URL guesses, and capture any required screenshots or outputs well before reaching the limit.${formatHint}`
+      :`[Kith Runtime Tool Boundary] No external tools are available for this step. NEVER invoke any built-in tools such as search_web, run_command, write_file, or edit_file — answer directly from the provided context.${formatHint}`;
     prompting=true;
     touch();
     try{
