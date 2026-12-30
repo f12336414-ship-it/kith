@@ -81,7 +81,19 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
           await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
         }
         await page.locator('[data-view=work]').click();
-        await page.locator('#view-work h2').getByText('Work',{exact:true}).waitFor();
+        await page.locator('#work-heading').getByText('我交给 Kith 的事',{exact:true}).waitFor();
+        await page.locator('#btn-show-workers').click();
+        await page.locator('#work-office-heading').getByText('执行工位',{exact:true}).waitFor();
+        assert.equal(await page.locator('.nav-item[data-view=goals]').count(),0);
+        assert.equal(await page.locator('#view-work #goal-overview').count(),1);
+        assert.equal(await page.locator('#view-work #worker-pool').count(),1);
+        assert.equal(await page.locator('.nav-item[data-view=work]').getAttribute('aria-current'),'page');
+        assert.equal(await page.locator('#work-office-heading').evaluate(el=>el===document.activeElement),true);
+        await page.locator('#btn-show-tasks').click();
+        assert.equal(await page.locator('#work-heading').evaluate(el=>el===document.activeElement),true);
+        assert.equal(await page.locator('.goal-work-page').evaluate(el=>el.scrollTop),0);
+        await page.locator('#btn-show-workers').click();
+        assert.equal(await page.locator('.nav-item[data-view=work]').getAttribute('aria-current'),'page');
       }
       await pair();
       const worker=id=>page.locator('[data-worker-id="'+id+'"]');
@@ -90,7 +102,7 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       const selectedGoal=page.locator('#task-board-detail');
       async function selectGoal(slug){await goal(slug).locator('[data-select-task]').click();await selectedGoal.locator('[data-selected-overview-id="ws:'+slug+'"]').waitFor();}
       await worker('default').waitFor();
-      assert.equal(await page.locator('#view-work [data-add-trigger],[name=timezone],[name=keyword]').count(),0);
+      assert.equal(await page.locator('#work-office [data-add-trigger],#work-office [name=timezone],#work-office [name=keyword]').count(),0);
       await worker('default').click();page.once('dialog',d=>d.accept());await selectedWorker('default').locator('[data-toggle-worker]').click();
       await worker('default').locator('[data-worker-state=disabled]').waitFor();
       assert.equal(e.store.workers.get('default').enabled,false);
@@ -110,8 +122,8 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       const before=e.workstreams.listWorkstreams().length,w1=await createWorker('复用执行者 A');
       assert.equal(e.workstreams.listWorkstreams().length,before,'creating worker does not create goal');
       assert.equal(e.store.monitors.listPlans('x-feed').length,0);
-      await page.locator('[data-view=goals]').click();await page.getByRole('button',{name:'长期任务',exact:true}).click();await goal('x-feed').waitFor();await goal('csdn-job').waitFor();
-      assert.equal(await page.locator('#view-goals [data-worker-id]').count(),0);
+      await page.locator('[data-view=work]').click();await page.getByRole('button',{name:'长期任务',exact:true}).click();await goal('x-feed').waitFor();await goal('csdn-job').waitFor();
+      assert.equal(await page.locator('#goal-overview [data-worker-id]').count(),0);
       async function openTrigger(slug){
         await selectGoal(slug);const details=selectedGoal.locator('[data-goal-triggers]');
         if(!(await details.evaluate(el=>el.open)))await details.locator(':scope > summary').click();
@@ -212,7 +224,7 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       page.once('dialog',d=>d.accept());await selectedWorker(w1.id).locator('[data-toggle-worker]').click();
       await worker(w1.id).locator('[data-worker-state=disabled]').waitFor();
       const w2=await createWorker('接替执行者 B');
-      await page.locator('[data-view=goals]').click();
+      await page.locator('[data-view=work]').click();
       await selectGoal('csdn-job');await selectedGoal.locator('[data-goal-action=trigger]').click();await until(()=>prompts.length===3);
       await goal('csdn-job').locator('[data-goal-worker="'+w2.id+'"]').waitFor();
       const lastTask=prompts[2].taskId;assert.equal(e.store.tasks.getById(lastTask).workerAssignment.workerId,w2.id);
@@ -261,7 +273,7 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       await page.setViewportSize({width:390,height:844});
       for(const [system,setting] of [['dark','light dark'],['light','light dark'],['dark','light'],['light','dark']]){
         await page.emulateMedia({colorScheme:system});await page.evaluate(v=>document.querySelector('meta[name=color-scheme]').setAttribute('content',v),setting);
-        const contrast=await page.locator('#view-work button.btn:visible:enabled').evaluateAll(buttons=>{
+        const contrast=await page.locator('#work-office button.btn:visible:enabled').evaluateAll(buttons=>{
           const canvas=document.createElement('canvas');canvas.width=canvas.height=1;const ctx=canvas.getContext('2d',{willReadFrequently:true});
           function rgba(c){ctx.clearRect(0,0,1,1);ctx.fillStyle='transparent';ctx.fillStyle=c;ctx.fillRect(0,0,1,1);return [...ctx.getImageData(0,0,1,1).data];}
           function lum([r,g,b]){const l=x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4;};return .2126*l(r)+.7152*l(g)+.0722*l(b);}
@@ -455,7 +467,7 @@ test('real office layout maps four persisted Worker identities and real capacity
       await page.unroute('**/api/workers');await page.locator('#btn-refresh-workers').click();await station(mira.id).waitFor();
       // The advanced sandbox form is retained; its actual task is listed only
       // in the shared Task execution board (the fixture sandbox is synthetic).
-      await page.setViewportSize({width:1280,height:850});await page.locator('[data-view=goals]').click();
+      await page.setViewportSize({width:1280,height:850});await page.locator('[data-view=work]').click();
       await page.locator('#work-execution-details>summary').click();await page.locator('#work-tab-runs').click();
       await page.locator('#work-panel-runs .work-details>summary').click();
       await page.locator('#sbx-cmd').fill('echo kith-ui-fixture');await page.locator('#sandbox-form button[type=submit]').click();

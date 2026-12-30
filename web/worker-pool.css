@@ -1,6 +1,6 @@
 /* Work is an office, not a list of profile cards. Scene decoration is static;
    one native seat button per persisted Worker, one detail inspector. */
-.worker-page{width:100%;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:16px;}
+.worker-page{width:100%;min-width:0;flex-shrink:0;overflow:visible;display:flex;flex-direction:column;gap:16px;border-top:1px solid var(--border);padding:24px 0 0;}
 .worker-page .page-head{flex-wrap:wrap;align-items:flex-start;}
 #worker-pool{display:grid;gap:11px;min-width:0;}
 [data-worker-status]:empty{display:none;}
@@ -102,7 +102,7 @@
 @media(min-width:1600px){[data-worker-list]{grid-template-columns:repeat(4,minmax(0,1fr));}}
 @media(max-width:1230px) and (min-width:1001px){[data-worker-list]{grid-template-columns:repeat(2,minmax(0,1fr));}}
 @media(max-width:1000px){.worker-office-layout{grid-template-columns:minmax(0,1fr);}#worker-office-detail{width:100%;}.worker-detail{padding:16px;}.worker-summary>div{flex-direction:column;align-items:center;gap:5px;text-align:center;}}
-@media(max-width:620px){.worker-page{padding:12px;}.worker-summary{grid-template-columns:repeat(3,minmax(0,1fr));}.worker-summary>div{padding:10px 6px;}.worker-summary>div:nth-child(n+4){border-top:1px solid var(--border);}.worker-summary strong{font-size:21px;}.worker-summary span{font-size:11px;}.office-rear-wall{height:78px;}.office-room-head{padding:12px;}.office-room-head>span{font-size:11px;}.office-floor{padding:10px 4px 16px;border-inline-width:4px;border-bottom-width:5px;}.office-room-foot{padding:10px;gap:8px 13px;}[data-worker-list]{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 2px;}.office-station{padding:4px 3px 8px;}.worker-edit-form{padding:12px;}.worker-detail details>summary,.worker-history>summary{min-height:44px;}}
+@media(max-width:620px){.worker-page{padding:16px 0 0;}.worker-summary{grid-template-columns:repeat(3,minmax(0,1fr));}.worker-summary>div{padding:10px 6px;}.worker-summary>div:nth-child(n+4){border-top:1px solid var(--border);}.worker-summary strong{font-size:21px;}.worker-summary span{font-size:11px;}.office-rear-wall{height:78px;}.office-room-head{padding:12px;}.office-room-head>span{font-size:11px;}.office-floor{padding:10px 4px 16px;border-inline-width:4px;border-bottom-width:5px;}.office-room-foot{padding:10px;gap:8px 13px;}[data-worker-list]{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 2px;}.office-station{padding:4px 3px 8px;}.worker-edit-form{padding:12px;}.worker-detail details>summary,.worker-history>summary{min-height:44px;}}
 
 /* Balanced room when the small team has exactly four seats; larger teams retain the spatial grid. */
 @media(min-width:621px){[data-worker-list]:has(>.office-station:nth-child(4):last-child){grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 26px;max-width:620px;margin-inline:auto;}[data-worker-list]:has(>.office-station:nth-child(2):last-child){grid-template-columns:repeat(2,minmax(0,1fr));}[data-worker-list]:has(>.office-station:only-child){grid-template-columns:minmax(0,260px);justify-content:center;}}

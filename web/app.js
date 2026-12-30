@@ -99,7 +99,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function openGrowthDesk(slug) {
-  switchView('goals');
+  switchView('work');
   void goalsView.selectDesk(slug);
 }
 
@@ -257,8 +257,10 @@ function switchView(name) {
   $('drawer-backdrop').classList.remove('open');
   if (name === 'memory') void refreshMemory();
   if (name === 'ops') void Promise.all([refreshStatus(), refreshOps()]);
-  if (name === 'goals') void goalsView.refresh();
-  if (name === 'work') void workerView.refresh();
+  if (name === 'work') {
+    document.querySelector('.goal-work-page').scrollTop=0;
+    void Promise.all([goalsView.refresh(),workerView.refresh()]);
+  }
 }
 
 function openPreview(title, content, mode = 'text') {
@@ -664,15 +666,15 @@ const goalsView = initGoalsView({
   onAfterMemoryChange: refreshMemory,
   openDecisions:focus=>void openGoals(focus),
   openDiscussion:goal=>void prefillGoalChat(goal.objective||goal.title),
-  openWorker:id=>{switchView('work');if(id)void workerView.focusWorker(id);},
+  openWorker:id=>{switchView('work');if(id)void workerView.focusWorker(id);else $('work-office-heading').scrollIntoView({block:'start'});},
   openTask:(id,source)=>taskTimeline.open(id,source),
 });
 const workerView=renderWorkerPool($('worker-pool'),{api,showToast,openTask:(id,source)=>taskTimeline.open(id,source),openConnections:()=>openSettings('engines'),
-  openGoal:id=>{switchView('goals');void goalsView.focusGoal(id);},onChanged:()=>goalsView.refresh(),
+  openGoal:id=>{switchView('work');void goalsView.focusGoal(id);},onChanged:()=>goalsView.refresh(),
   onCount:n=>{$('badge-work').textContent=n==null?'':String(n);$('badge-work').classList.toggle('hidden',!n);},
 });
 const taskTimeline=createTaskTimeline({api,showToast,
-  openGoal:id=>{switchView('goals');void goalsView.focusGoal(id);},
+  openGoal:id=>{switchView('work');void goalsView.focusGoal(id);},
   openWorker:id=>{switchView('work');void workerView.focusWorker(id);},
   openDecisions:()=>void openGoals({tab:'pending'}),
 });
@@ -697,6 +699,14 @@ document.addEventListener('click', e => {
 });
 
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+$('btn-show-workers').addEventListener('click', () => {
+  $('work-office-heading').focus({preventScroll:true});
+  $('work-office-heading').scrollIntoView({block:'start'});
+});
+$('btn-show-tasks').addEventListener('click', () => {
+  $('work-heading').focus({preventScroll:true});
+  document.querySelector('.goal-work-page').scrollTop=0;
+});
 $('btn-open-drawer').addEventListener('click', () => { $('sidebar').classList.add('open'); $('drawer-backdrop').classList.add('open'); });
 const closeDrawer = () => { $('sidebar').classList.remove('open'); $('drawer-backdrop').classList.remove('open'); };
 $('btn-close-drawer').addEventListener('click', closeDrawer);

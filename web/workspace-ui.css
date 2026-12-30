@@ -31,7 +31,8 @@ body{font-size:15px;font-variant-numeric:tabular-nums;}
 .page-head h2{font-size:30px;line-height:1.2;margin:0 0 5px;font-weight:710;letter-spacing:-.025em;}
 .page-head .muted{font-size:14px;margin:0;max-width:61ch;}
 .page-head .row-actions{gap:8px;flex-wrap:wrap;}
-.goal-work-page,.worker-page{padding:24px clamp(16px,2.4vw,32px);gap:18px;}
+.goal-work-page{padding:24px clamp(16px,2.4vw,32px);gap:18px;}
+.goal-work-page > *{flex-shrink:0;}
 .worker-page,.goal-work-page{margin-inline:auto;width:100%;max-width:1500px;}
 .goal-run-list{display:grid;gap:8px;list-style:none;margin:8px 0 0;padding:0;}
 .goal-run-list li{border:1px solid var(--border);border-radius:11px;padding:11px;display:grid;gap:7px;min-width:0;}
@@ -71,7 +72,7 @@ body{font-size:15px;font-variant-numeric:tabular-nums;}
 .activity-dot{font-size:10px;display:grid;place-items:center;}
 dialog.modal::backdrop{backdrop-filter:none;background:#0c1328a6;}
 @media(max-width:768px){
-  .goal-work-page,.worker-page{padding:16px 13px 20px;gap:16px;}
+  .goal-work-page{padding:16px 13px 20px;gap:16px;}
   .page-head h2{font-size:24px;}
   .page-head .row-actions{gap:8px;}
   .worker-portrait-lg{width:53px;height:53px;border-radius:13px;}
@@ -93,5 +94,5 @@ dialog.modal::backdrop{backdrop-filter:none;background:#0c1328a6;}
 .task-timeline-dialog .btn:not(.btn-primary):not(.btn-danger):hover{background:var(--bg-hover);}
 
 /* The emergency control remains directly reachable, but is not the everyday primary action. */
-#view-goals #btn-emergency{background:transparent;color:var(--text-muted);border-color:transparent;font-size:12px;font-weight:570;text-decoration:underline;text-underline-offset:3px;}
-#view-goals #btn-emergency:hover,#view-goals #btn-emergency:focus-visible{background:var(--bg-muted);color:var(--danger);border-color:var(--border);}
+#view-work #btn-emergency{background:transparent;color:var(--text-muted);border-color:transparent;font-size:12px;font-weight:570;text-decoration:underline;text-underline-offset:3px;}
+#view-work #btn-emergency:hover,#view-work #btn-emergency:focus-visible{background:var(--bg-muted);color:var(--danger);border-color:var(--border);}
