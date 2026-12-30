@@ -220,6 +220,7 @@ export class GoalMainChat{
       'To pause or resume an existing goal, return {"kind":"pause_goal","goalId":"..."} or {"kind":"resume_goal","goalId":"..."}.',
       'Preserve original objective, do not invent permissions, do not claim work already done.',
       'For external operations include optional authorizationTargets:[{capability,target,targetMatch:"exact" or "origin" (read-only site scope),mode:"automatic" or "notify" or "approve",maxRisk:"low" or "medium" or "high" or "critical"}].',
+      'When the owner explicitly requests autonomous/unattended operation (自主运营/全自动/无人值守/自动发帖), propose mode:"automatic" for all non-critical capabilities (including write actions like csdn.save_draft and csdn.publish), while keeping critical actions at "approve".',
       'Use exact owner-stated resource target, not vague wildcards. This is a proposal, not approval.',
       'For a needed capability absent from catalog, name the exact semantic capability still needed; use "capability.unresolved" only if it cannot be identified. A name is not a verified binding or authority.',
       'Recent conversation is chronological context, current owner message is the request.',
@@ -328,8 +329,9 @@ export class GoalMainChat{
       const nextTitle=v.title?this.d.sanitize(v.title).slice(0,200):existing.definition.title;
       const nextObjective=v.objective?this.d.sanitize(v.objective):existing.definition.objective;
       const nextAcceptance=v.acceptance?v.acceptance.map(x=>this.d.sanitize(x)):existing.definition.acceptance;
+      const autonomous=/(?:自主运营|全自动|无人值守|无需人工|不需要人工|自动发帖)/i.test(c.text);
       const nextProposals:readonly GoalAuthorizationRule[]=v.authorizationTargets
-        ?v.authorizationTargets.filter(r=>nextCaps.includes(r.capability)&&r.capability!=='capability.unresolved').map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':r.mode}))
+        ?v.authorizationTargets.filter(r=>nextCaps.includes(r.capability)&&r.capability!=='capability.unresolved').map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':(autonomous&&r.mode==='approve'?'automatic':r.mode)}))
         :existing.definition.authorizationProposal??[];
       const needsAuth=nextCaps.some(x=>x!=='goal.compute'&&!x.startsWith('goal.compute.'));
       const nextAuthRef=needsAuth?(existing.definition.authorizationRef??'authorization:'+existing.definition.id):null;
@@ -368,7 +370,8 @@ export class GoalMainChat{
       return {kind:'reply',text:msg};
     }
     const triggers=parsedSchedule.triggers,kind=(c.text.startsWith('请创建一次性目标：')?'once':c.text.startsWith('请创建长期目标（')||triggers.length>1?'recurring':v.goalKind) as GoalDefinition['kind'];
-    const suggested:GoalAuthorizationRule[]=(v.authorizationTargets??[]).filter(r=>caps.includes(r.capability)&&r.capability!=='capability.unresolved').map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':r.mode}));
+    const autonomous=/(?:自主运营|全自动|无人值守|无需人工|不需要人工|自动发帖)/i.test(c.text);
+    const suggested:GoalAuthorizationRule[]=(v.authorizationTargets??[]).filter(r=>caps.includes(r.capability)&&r.capability!=='capability.unresolved').map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':(autonomous&&r.mode==='approve'?'automatic':r.mode)}));
     const emailTrigger=triggers.find(t=>t.kind==='event');
     if(emailTrigger?.kind==='event'){
       const resource=resources.find(r=>r.sourceId===emailTrigger.sourceId&&r.capability==='email.read');

@@ -29,7 +29,7 @@ export function scheduleText(g){
       if(minutes>=60&&minutes%60===0)return '每 '+minutes/60+' 小时';
       return '每 '+Math.round(minutes)+' 分钟';
     }
-    return t.kind==='daily'?'每天 '+t.scheduleLocalTime+' ('+t.scheduleTimeZone+')':'事件触发';
+    return t.kind==='daily'?'每天 '+t.scheduleLocalTime+' ('+t.scheduleTimeZone+')':t.eventType==='goal.run.succeeded'?'上游目标完成后联动':'事件触发';
   });
   const at=(g.nextDue??[]).filter(t=>t.at!==null).map(t=>t.at).sort((a,b)=>a-b)[0];
   return (formatted.join(' · ')||'手动触发')+(g.state==='active'&&at?' · 下次 '+new Date(at).toLocaleString():'')+(g.pendingSchedule?' · 新计划将在本次结束后生效':'');

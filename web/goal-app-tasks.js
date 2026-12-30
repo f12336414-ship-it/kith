@@ -152,16 +152,18 @@ export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
 export function extractEditableSchedule(g) {
   const defaultTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (!g || g.kind !== 'recurring') {
-    return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+    return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz, upstreamGoalId: '' };
   }
   const specs = g.triggerSpec ?? [];
-  const nonManual = specs.filter((t) => t && t.kind !== 'manual');
-  if (specs.some((t) => t && (t.kind === 'event' || t.objective)) || nonManual.length > 1) {
-    return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+  const isUpstream = (t) => t && t.kind === 'event' && t.eventType === 'goal.run.succeeded';
+  const upstreamGoalId = String(specs.find(isUpstream)?.sourceId ?? '');
+  const nonManual = specs.filter((t) => t && t.kind !== 'manual' && !isUpstream(t));
+  if (specs.some((t) => t && ((t.kind === 'event' && !isUpstream(t)) || t.objective)) || nonManual.length > 1) {
+    return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz, upstreamGoalId };
   }
   const first = nonManual[0];
   if (!first) {
-    return { editable: true, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+    return { editable: true, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz, upstreamGoalId };
   }
   if (first.kind === 'daily') {
     return {
@@ -170,6 +172,7 @@ export function extractEditableSchedule(g) {
       dailyTime: String(first.scheduleLocalTime || '09:00'),
       intervalMinutes: '360',
       timeZone: String(first.scheduleTimeZone || defaultTz),
+      upstreamGoalId,
     };
   }
   if (first.kind === 'interval' && Number.isFinite(first.intervalMs) && first.intervalMs > 0) {
@@ -179,9 +182,10 @@ export function extractEditableSchedule(g) {
       dailyTime: '09:00',
       intervalMinutes: String(Math.max(1, Math.round(first.intervalMs / 60000))),
       timeZone: defaultTz,
+      upstreamGoalId,
     };
   }
-  return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+  return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz, upstreamGoalId };
 }
 
 /** Find a newly created non-legacy Goal relative to a prior ID snapshot. */

@@ -29,11 +29,11 @@ import {createGoalControlPlaneReader} from '../adapters/storage/sqlite-goal-cont
 
 import type {GoalCsdnWriteProfile} from '../contracts/goal-browser.js';
 export const DEFAULT_GOAL_BROWSER_PROFILES=[
-  {name:'X · 浏览',origin:'https://x.com',profile:'',subresourceOrigins:['https://abs.twimg.com','https://pbs.twimg.com','https://video.twimg.com','https://api.x.com','https://api.twitter.com']},
-  {name:'CSDN · 浏览',origin:'https://blog.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://www.csdn.net']},
-  {name:'CSDN · 主页',origin:'https://www.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://blog.csdn.net']},
-  {name:'CSDN · 创作者中心',origin:'https://mp.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://bizapi.csdn.net','https://blog.csdn.net','https://www.csdn.net']},
-  {name:'CSDN · 编辑器',origin:'https://editor.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://bizapi.csdn.net','https://mp.csdn.net','https://blog.csdn.net','https://www.csdn.net']},
+  {name:'X · 浏览',origin:'https://x.com',profile:'',subresourceOrigins:['https://abs.twimg.com','https://pbs.twimg.com','https://video.twimg.com','https://ton.twimg.com','https://api.x.com','https://api.twitter.com']},
+  {name:'CSDN · 浏览',origin:'https://blog.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://img-home.csdnimg.cn','https://www.csdn.net']},
+  {name:'CSDN · 主页',origin:'https://www.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://img-home.csdnimg.cn','https://blog.csdn.net']},
+  {name:'CSDN · 创作者中心',origin:'https://mp.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://img-home.csdnimg.cn','https://bizapi.csdn.net','https://blog.csdn.net','https://www.csdn.net']},
+  {name:'CSDN · 编辑器',origin:'https://editor.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://img-home.csdnimg.cn','https://bizapi.csdn.net','https://mp.csdn.net','https://blog.csdn.net','https://www.csdn.net']},
 ];
 export async function startGoalApplication(workspace:string,webDir:string){
   const settings=new SettingsStore(workspace),secrets=new SecretsStore(workspace);

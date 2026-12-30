@@ -34,6 +34,12 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   const server=http.createServer((req,res)=>{
     if(req.method==='POST'){writes++;res.end('unexpected');return;}
     if(req.url==='/redirect'){res.writeHead(302,{Location:outside+'/forbidden'}).end();return;}
+    if(req.url==='/spa-data'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({heading:'hydrated spa data'}));return;}
+    if(req.url==='/spa'){
+      res.setHeader('Content-Type','text/html');
+      res.end('<html><title>SPA</title><body><div id="app">loading</div><script>setTimeout(()=>fetch("/spa-data").then(r=>r.json()).then(d=>{document.getElementById("app").innerHTML="<h1>"+d.heading+"</h1>";}),1100)</script></body></html>');
+      return;
+    }
     res.setHeader('Content-Type','text/html');
     res.end('<html><title>Fixture</title><body><h1>verified read fixture</h1><script>fetch("/write",{method:"POST",body:"bad"}).catch(()=>{})</script></body></html>');
   });
@@ -70,11 +76,13 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   assert.equal(read.status,'completed',JSON.stringify(faults));assert.match(read.result,/verified read fixture/);
   const shot=await bound[1].invoke({url:origin+'/page'},signal);
   assert.equal(shot.status,'completed',JSON.stringify(faults));const artifacts=journal.listArtifacts(task.id);assert.equal(artifacts.length,1);assert.ok(journal.getArtifact(artifacts[0].id).byteLength>100);
+  const spa=await bound[0].invoke({url:origin+'/spa'},signal);
+  assert.equal(spa.status,'completed',JSON.stringify(faults));assert.match(spa.result,/hydrated spa data/);
   const redirect=await bound[0].invoke({url:origin+'/redirect'},signal);
   assert.equal(redirect.status,'failed');assert.equal(otherCalls,0);assert.equal(writes,0);
   assert.equal(port.pendingApprovals().length,0);assert.equal(journal.outstanding().length,0);
   const owned=db.prepare('SELECT target_id FROM goal_browser_resources WHERE target_id IS NOT NULL').all().map(r=>r.target_id);
-  assert.equal(owned.length,3);
+  assert.equal(owned.length,4);
   const after=(await fetch(endpoint+'/json/list').then(r=>r.json())).filter(t=>t.type==='page');
   assert.ok(baseline.every(id=>after.some(t=>t.id===id)));
   assert.ok(owned.every(id=>!after.some(t=>t.id===id)));

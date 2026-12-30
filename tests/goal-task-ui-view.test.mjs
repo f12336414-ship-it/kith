@@ -278,7 +278,7 @@ test('extractEditableSchedule and POST /goals/:id/revise handle daily schedule a
       kind: 'recurring',
       triggerSpec: [{ id: 'manual', kind: 'manual' }, { id: 'schedule', kind: 'daily', scheduleLocalTime: '09:00', scheduleTimeZone: 'Asia/Shanghai' }],
     }),
-    { editable: true, mode: 'daily', dailyTime: '09:00', intervalMinutes: '360', timeZone: 'Asia/Shanghai' }
+    { editable: true, mode: 'daily', dailyTime: '09:00', intervalMinutes: '360', timeZone: 'Asia/Shanghai', upstreamGoalId: '' }
   );
   assert.equal(
     extractEditableSchedule({

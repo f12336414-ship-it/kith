@@ -7,6 +7,7 @@ import type {GoalPromptLimits,GoalModelTool,GoalProviderSession,GoalModelResult}
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import {AcpEngine} from './acp-engine.js';
 import {GoalAcpMcpService} from './goal-acp-mcp-service.js';
+const SAFE_BUILTIN_READONLY_TOOLS=new Set(['read_file','list_resources','read_resource']);
 interface Services{
   active():boolean;
   model(body:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
@@ -68,7 +69,7 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
         onForeignSessionUpdate: () => final?.foreign(),
         onToolUpdate: (id, _, status, origin, toolName) => {
           if (toolName && !isGatewayTool(toolName)) {
-            if (toolName === 'read_file') return;
+            if (SAFE_BUILTIN_READONLY_TOOLS.has(toolName)) return;
             if (status === 'completed') {
               disallowedBuiltInTool = toolName;
               this.abort.abort();

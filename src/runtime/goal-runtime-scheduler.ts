@@ -1,7 +1,7 @@
 import {GoalModelOutputError} from '../contracts/goal-model-output.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
-import type {GoalAttempt,GoalClaim,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
+import type {GoalAttempt,GoalClaim,GoalRunSnapshot,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
 import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
 import {GoalBudgetExceededError} from '../contracts/goal-budget.js';
 import {goalProviderBlocker} from '../contracts/goal-provider-health.js';
@@ -15,6 +15,7 @@ interface Options{
   execute(claim:GoalClaim,signal:AbortSignal):Promise<void>;
   verify(input:GoalVerificationInput):Promise<string|null|{evidence:string|null;reason?:string}>;
   verified?(input:GoalVerificationInput,accepted:boolean):void;
+  runAccepted?(run:GoalRunSnapshot,evidence:string):void;
   recoverStopped?(a:GoalAttempt):Promise<string|null>;
   ensureWorker?(runId:string,taskId:string):boolean|void;
   eligibleWorkers?(runId:string,taskId:string):readonly {id:string;revision:string}[];
@@ -181,7 +182,13 @@ export class GoalRuntimeScheduler{
       const rejectReason=typeof res==='object'&&res&&res.reason?res.reason:'acceptance_not_verified';
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
-      if(accepted)this.verifyRetries.delete(verifyKey);
+      if(accepted){
+        this.verifyRetries.delete(verifyKey);
+        if(c.subject==='run'){
+          try{this.d.runAccepted?.(run,evidence!);}
+          catch(e){this.reportError('goal_run_event_dispatch',e);}
+        }
+      }
       else this.d.store.settleVerification(c,false,rejectReason,this.now());
     }catch(e){
       const timedOut=!this.controller.signal.aborted&&(verifyTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));

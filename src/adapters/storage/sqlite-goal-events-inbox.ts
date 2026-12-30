@@ -32,6 +32,25 @@ export class SqliteGoalEventInbox{
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
+  /** Record a verified cross-Goal event and enqueue pending deliveries atomically. */
+  acceptGoalEvent(sourceGoalId:string,eventId:string,eventType:string,data:Record<string,unknown>,subscriptions:readonly GoalEventSubscription[],now:number):number{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const inserted=this.db.prepare('INSERT OR IGNORE INTO goal_source_events VALUES(?,?,?,?,?)')
+        .run(sourceGoalId,eventId,eventType,now,JSON.stringify(data)).changes===1;
+      let count=0;
+      if(inserted){
+        for(const sub of subscriptions){
+          const key='event:'+hash([sub.triggerId,sourceGoalId,eventId]);
+          const res=this.db.prepare("INSERT OR IGNORE INTO goal_event_deliveries VALUES(?,?,?,?,?,?,'pending')")
+            .run(sub.goalId,sub.goalRevision,sub.triggerId,key,sourceGoalId,eventId);
+          count+=Number(res.changes);
+        }
+      }
+      this.db.exec('COMMIT');
+      return count;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
   private row(r:Record<string,unknown>):GoalEventDelivery{return {goalId:String(r.goal_id),goalRevision:Number(r.goal_revision),triggerId:String(r.trigger_id),key:String(r.trigger_key),event:{sourceId:String(r.source_id),eventId:String(r.event_id),eventType:String(r.event_type),at:Number(r.at),data:JSON.parse(String(r.data_json))}};}
   pending(){return this.db.prepare("SELECT * FROM (SELECT d.*,e.event_type,e.at,e.data_json,row_number() OVER(PARTITION BY d.goal_id ORDER BY e.at,d.rowid) position FROM goal_event_deliveries d JOIN goal_source_events e ON e.source_id=d.source_id AND e.event_id=d.event_id WHERE d.state='pending') ORDER BY position,at LIMIT 128").all().map(r=>this.row(r));}
   event(goalId:string,key:string){const r=this.db.prepare('SELECT d.*,e.event_type,e.at,e.data_json FROM goal_event_deliveries d JOIN goal_source_events e ON e.source_id=d.source_id AND e.event_id=d.event_id WHERE d.goal_id=? AND d.trigger_key=?').get(goalId,key);return r?this.row(r).event:null;}

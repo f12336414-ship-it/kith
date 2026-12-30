@@ -283,6 +283,15 @@ export function createGoalRuntimeHost(o:Options){
     const legacyHistory=new SqliteGoalLegacyHistory(db,redactSecrets),legacyReview=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:id=>legacyHistory.goal(id),open:()=>openAux('main'),capabilities:knownCapabilities,resources:knownResources,revise:(g,r)=>kernel.reviseGoal(g,r),sanitize:redactSecrets,now});
     const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),verifications:runId=>store.verificationStatus(runId),authorization:id=>port.root(id),nextDue:(g,r,t)=>store.cursor(g,r,t),onError:o.onError,port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),reviseGoal:(g,r)=>kernel.reviseGoal(g,r),requestSchedule:(g,r,n)=>kernel.requestSchedule(g,r,n),
       knownCapabilities,persona:o.persona,sanitize:redactSecrets,now});
+    let kickEvents=()=>{};
+    function goalEventScoped(goalId:string,revision:number,triggerId:string){
+      const g=port.getGoal(goalId);
+      if(!g||g.state!=='active'||g.revision!==revision)return false;
+      if(!g.definition.triggerSpec?.some(t=>t.id===triggerId&&t.kind==='event'&&t.eventType==='goal.run.succeeded'))return false;
+      if(!g.definition.authorizationRef)return true;
+      const r=port.root(g.definition.authorizationRef);
+      return !!r&&r.goalRevision===revision&&r.revokedAt===null&&r.validFrom<=now()&&r.validUntil>now();
+    }
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,shouldYield:sharedChatWaiting,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verifyDetailed(i),
       recoverStopped:async a=>{
         const local=pendingProviderStops.get(a.id);
@@ -294,6 +303,22 @@ export function createGoalRuntimeHost(o:Options){
         if(!input.attempt||!input.task)return;
         const worker=port.workerVersion(input.attempt.workerId,input.attempt.workerRevision);
         for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),skillProfileKey(worker?.modelPin,worker?.executionKind,worker?.executionImageId,worker?.sandboxProfile),now());
+      },runAccepted:(run,evidence)=>{
+        if(port.isStopped())return;
+        const subs=port.listGoals().flatMap(g=>g.definition.id===run.goalId?[]:(g.definition.triggerSpec??[]).filter(t=>t.kind==='event'&&t.eventType==='goal.run.succeeded'&&t.sourceId===run.goalId&&goalEventScoped(g.definition.id,g.revision,t.id)).map(t=>({goalId:g.definition.id,goalRevision:g.revision,triggerId:t.id,authorizationRevision:g.definition.authorizationRef?port.root(g.definition.authorizationRef)?.revision:undefined})));
+        if(!subs.length)return;
+        const payload={
+          sourceGoalId:run.goalId,
+          sourceGoalTitle:redactSecrets(run.definition.title).slice(0,200),
+          sourceRunId:run.id,
+          acceptedEvidence:redactSecrets(evidence).slice(0,2000),
+          taskSummaries:port.listTasks(run.id).filter(t=>t.state==='succeeded').slice(0,8).map(t=>({
+            key:t.key,
+            objective:redactSecrets(t.objective).slice(0,240),
+            observation:redactSecrets(port.attempts(t.id).at(-1)?.observation??'').slice(0,2000),
+          })),
+        };
+        if(eventInbox.acceptGoalEvent(run.goalId,run.id,'goal.run.succeeded',payload,subs,now())>0)kickEvents();
       },fenceDeadOwners:()=>{void diagnostics.kick(lowPriority()&&!discovery.busy());sweep();
         port.applySchedules(now());
         if(now()>=refreshAt){refreshAt=now()+10000;refresh();}
@@ -306,11 +331,18 @@ export function createGoalRuntimeHost(o:Options){
       if(port.isStopped())return [];
       return port.listGoals().flatMap(g=>(g.definition.triggerSpec??[]).filter(t=>t.kind==='event'&&t.eventType==='email.received'&&t.sourceId===s.sourceId&&eventScoped(g.definition.id,g.revision,s.target,t.id)).map(t=>({goalId:g.definition.id,goalRevision:g.revision,triggerId:t.id,authorizationRevision:g.definition.authorizationRef?port.root(g.definition.authorizationRef)?.revision:undefined})));
     },delivery=>{
+      if(delivery.event.eventType==='goal.run.succeeded'){
+        const g=port.getGoal(delivery.goalId);
+        if(!g||g.revision!==delivery.goalRevision||g.state==='completed'||g.state==='archived')return 'skip';
+        if(port.isStopped()||!goalEventScoped(g.definition.id,g.revision,delivery.triggerId))return 'wait';
+        return port.enqueue(delivery.goalId,delivery.key,delivery.triggerId,delivery.event.at)?'dispatched':'wait';
+      }
       const g=port.getGoal(delivery.goalId),source=o.emailPool?.().find(s=>s.sourceId===delivery.event.sourceId);
       if(!g||g.revision!==delivery.goalRevision||g.state==='completed'||g.state==='archived')return 'skip';
       if(!source||port.isStopped()||!eventScoped(g.definition.id,g.revision,source.target,delivery.triggerId))return 'wait';
       return port.enqueue(delivery.goalId,delivery.key,delivery.triggerId,delivery.event.at)?'dispatched':'wait';
     },now);
+    kickEvents=()=>{void events.poll();};
     const capabilityGaps=(g:GoalDefinition,revision:number)=>goalCapabilityGaps(g,revision,knownCapabilities(),skills.versions(),(o.mcpPool?.()??[]).map(e=>e.manifest),g.authorizationRef?port.root(g.authorizationRef):null,now());
     function skillView(){
       let profile:string|undefined;

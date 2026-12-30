@@ -3,7 +3,7 @@ import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource,GoalRevie
 import type {GoalManagedAdapterTool} from '../../contracts/goal-execution-provider.js';
 import {CdpSessionClient} from './cdp-session.js';
 import {resolveBrowserWsUrl} from './cdp-profile.js';
-import {evalCdpValue,readCdpMeta,waitForCdpReady,sleep} from './cdp-browser-guards.js';
+import {evalCdpValue,readCdpMeta,sleep} from './cdp-browser-guards.js';
 import {buildExtractScript} from './cdp-browser-scripts.js';
 const digest=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 type Profile=GoalReviewedBrowserProfile;
@@ -122,6 +122,27 @@ export class GoalBrowserReader{
       const permitted=(target:string)=>urlFor(target,profile.origin)!==null&&(target===url||context.canReadTarget?.(target)===true)&&confirm()&&!signal.aborted;
       let filterFailed=false;
       const resources=new Set([profile.origin,...profile.subresourceOrigins]);
+      const inFlight=new Set<string>();
+      let lastActivityAt=Date.now();
+      const markDone=(event:Record<string,unknown>)=>{
+        if(typeof event.requestId==='string'&&inFlight.delete(event.requestId)){
+          lastActivityAt=Date.now();
+        }
+      };
+      cdp.onEvent('Network.requestWillBeSent',event=>{
+        const req=event.request as {url?:string}|undefined;
+        const kind=typeof event.type==='string'?event.type:'';
+        if(kind==='WebSocket'||kind==='EventSource')return;
+        if(typeof event.requestId!=='string'||!req?.url)return;
+        try{
+          if(resources.has(new URL(req.url).origin)){
+            inFlight.add(event.requestId);
+            lastActivityAt=Date.now();
+          }
+        }catch{}
+      });
+      cdp.onEvent('Network.loadingFinished',markDone);
+      cdp.onEvent('Network.loadingFailed',markDone);
       cdp.onEvent('Fetch.requestPaused',event=>{
         const req=event.request as {url:string;method:string},requestId=event.requestId;
         let allowed=false;
@@ -138,7 +159,37 @@ export class GoalBrowserReader{
       if(!confirm()||!this.journal.admitNavigation(r.id,context,this.now()))throw Error('Browser navigation fenced');
       const nav=await cdp.send('Page.navigate',{url},15000) as {errorText?:string};
       if(nav.errorText)throw Error('Scoped navigation blocked or unavailable');
-      await waitForCdpReady(cdp,800);
+      const navDeadline=Date.now()+8000;
+      while(Date.now()<navDeadline&&!signal.aborted&&confirm()&&!filterFailed){
+        try{
+          const ready=await evalCdpValue<boolean>(cdp,`location.href!==${JSON.stringify(r.marker)}&&document.readyState==='complete'`,2000);
+          if(ready)break;
+        }catch{}
+        await sleep(120);
+      }
+      const navDoneAt=Date.now();
+      const hydrateDeadline=navDoneAt+8000;
+      let prevSig='';
+      let stableCount=0;
+      while(Date.now()<hydrateDeadline&&!signal.aborted&&confirm()&&!filterFailed){
+        try{
+          const sample=await evalCdpValue<{len:number;links:number;title:string}>(cdp,'({len:(document.body?.innerText||"").trim().length,links:document.querySelectorAll("a[href]").length,title:document.title||""})',2000);
+          const sig=`${sample?.len??0}:${sample?.links??0}:${sample?.title??''}`;
+          if(sig===prevSig){
+            stableCount++;
+          }else{
+            prevSig=sig;
+            stableCount=0;
+          }
+          const idleMs=Date.now()-lastActivityAt;
+          if(inFlight.size===0&&idleMs>=350&&stableCount>=2&&((sample?.len??0)>=40||Date.now()-navDoneAt>=2500)){
+            break;
+          }
+        }catch{
+          stableCount=0;
+        }
+        await sleep(150);
+      }
       const meta=await readCdpMeta(cdp,id);
       if(filterFailed||!permitted(meta.url))throw Error('Browser redirected outside the goal scope');
       const extracted=await evalCdpValue<Record<string,unknown>>(cdp,buildExtractScript(undefined,true,16000,60));

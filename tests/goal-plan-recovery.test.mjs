@@ -8,7 +8,15 @@ import { GoalKernel } from '../dist/runtime/goal-kernel.js';
 import { GoalRuntimeScheduler } from '../dist/runtime/goal-runtime-scheduler.js';
 import { reduceGoalTask } from '../dist/domain/goals/task-state-machine.js';
 import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
-import { goalReasonText } from '../web/goal-user-panels.js';
+import { GoalNativeAcpProvider } from '../dist/adapters/engines/acp/goal-native-acp-provider.js';
+import { GoalModelOutputError } from '../dist/contracts/goal-model-output.js';
+import { GoalMainChat } from '../dist/runtime/goal-main-chat.js';
+import { SqliteGoalChat } from '../dist/adapters/storage/sqlite-goal-chat.js';
+import { SqliteGoalEventInbox } from '../dist/adapters/storage/sqlite-goal-events-inbox.js';
+import { GoalEventPoller } from '../dist/runtime/goal-event-poller.js';
+import { GoalAuthorityService } from '../dist/runtime/goal-authority-service.js';
+import { goalReasonText, scheduleText } from '../web/goal-user-panels.js';
+import { extractEditableSchedule } from '../web/goal-app-tasks.js';
 
 const recurringGoal = {
   id: 'g-csdn',
@@ -339,4 +347,259 @@ test('scheduler logs non-timeout verifier failures, stays blocked until manual w
   await setImmediate();
   assert.ok(failErrors.some((e) => e === 'goal_cleanup_failed:Error: cleanup rpc failed'));
   await scheduler2.dispose();
+});
+
+test('native ACP allows read-only list_resources and read_resource while blocking run_command', async () => {
+  const runWithTool = async (toolName) => {
+    const enc = new TextEncoder(), dec = new TextDecoder(), mode = 'permission-profile:kith_native';
+    let out, buffer = '', stopped = false;
+    const readable = new ReadableStream({ start(c) { out = c; } });
+    const send = (o) => out.enqueue(enc.encode(JSON.stringify(o) + '\n'));
+    const writable = new WritableStream({
+      write(bytes) {
+        buffer += dec.decode(bytes, { stream: true });
+        for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+          const m = JSON.parse(buffer.slice(0, end));
+          buffer = buffer.slice(end + 1);
+          if (m.id === undefined) continue;
+          if (m.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === 'session/new') {
+            send({
+              jsonrpc: '2.0', id: m.id,
+              result: {
+                sessionId: 's',
+                configOptions: [
+                  { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: mode, options: [{ value: mode, name: mode }] },
+                  { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'test', options: [{ value: 'test', name: 'test' }] },
+                ],
+              },
+            });
+          } else if (m.method === 'session/prompt') {
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: toolName, title: toolName, status: 'completed' } } });
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"kind":"reply","text":"ok"}' } } } });
+            send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+          }
+        }
+      },
+    });
+    const provider = new GoalNativeAcpProvider(testPin, 't-acp', () => ({
+      open: async () => ({
+        readable, writable, exited: new Promise(() => {}), requiredMode: mode, cwd: '/work',
+        mcpServers: [], authMethod: '', diagnostic: () => '',
+        stop: async () => { if (!stopped) { stopped = true; try { out.close(); } catch {} } },
+      }),
+    }), () => true);
+    try {
+      return await provider.prompt('check', [], { steps: 1, outputTokens: 100, toolCalls: 0 }, new AbortController().signal);
+    } finally {
+      await provider.stop();
+    }
+  };
+
+  assert.equal((await runWithTool('list_resources')).stopReason, 'stop');
+  assert.equal((await runWithTool('read_resource')).stopReason, 'stop');
+  await assert.rejects(
+    runWithTool('run_command'),
+    (e) => e instanceof GoalModelOutputError && e.message.includes('Disallowed built-in ACP tool completed: run_command'),
+  );
+});
+
+test('GoalMainChat proposes automatic mode for non-critical actions on autonomous goals', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const port = new SqliteGoalKernel(db, reduceGoalTask);
+  const kernel = new GoalKernel(port);
+  const chatStore = new SqliteGoalChat(db);
+  const chat = new GoalMainChat({
+    chat: chatStore,
+    port,
+    now: () => 1000,
+    sanitize: (s) => s,
+    knownCapabilities: () => ['csdn.publish', 'csdn.save_draft', 'browser.read'],
+    createGoal: (g) => kernel.createGoal(g),
+    model: () => ({
+      pin: testPin,
+      stop: async () => ({ confirmed: true, evidence: 'ok' }),
+      prompt: async () => ({
+        text: JSON.stringify({
+          kind: 'goal',
+          title: 'CSDN 自主运营',
+          goalKind: 'recurring',
+          acceptance: ['发布成功'],
+          capabilities: ['csdn.publish', 'csdn.save_draft'],
+          authorizationTargets: [
+            { capability: 'csdn.publish', target: 'csdn:m0_59392335', targetMatch: 'exact', mode: 'approve', maxRisk: 'high' },
+            { capability: 'csdn.save_draft', target: 'csdn:m0_59392335', targetMatch: 'exact', mode: 'approve', maxRisk: 'critical' },
+          ],
+        }),
+        stopReason: 'stop', modelSteps: 1, toolCalls: 0, inputTokens: 1, outputTokens: 1, durationMs: 1,
+      }),
+    }),
+  });
+  const reply = await chat.ask('req-auto-1', 'CSDN 全自动自主运营每天发帖', 5000);
+  assert.ok(reply.reply.length > 0);
+  const created = port.listGoals()[0];
+  assert.ok(created);
+  const rules = created.definition.authorizationProposal;
+  assert.equal(rules.find((r) => r.capability === 'csdn.publish')?.mode, 'automatic');
+  assert.equal(rules.find((r) => r.capability === 'csdn.save_draft')?.mode, 'approve');
+  await chat.dispose();
+});
+
+test('cross-goal goal.run.succeeded event triggers downstream goal and revise supports upstreamGoalId', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const port = new SqliteGoalKernel(db, reduceGoalTask);
+  const kernel = new GoalKernel(port);
+  const store = new SqliteGoalScheduling(db);
+  const authority = new GoalAuthorityService(port);
+  const inbox = new SqliteGoalEventInbox(db, (s) => s);
+  registerComputeWorker(kernel, 'w-up', 0);
+
+  kernel.createGoal({
+    ...recurringGoal,
+    id: 'g-x',
+    title: 'X 热点雷达',
+    triggerSpec: [{ id: 'manual', kind: 'manual', overlap: 'skip' }],
+  });
+  kernel.createGoal({
+    ...recurringGoal,
+    id: 'g-csdn-linked',
+    title: 'CSDN 联动发帖',
+    authorizationRef: 'auth:csdn-linked',
+    triggerSpec: [
+      { id: 'manual', kind: 'manual', overlap: 'skip' },
+      { id: 'upstream:g-x', kind: 'event', eventType: 'goal.run.succeeded', sourceId: 'g-x', overlap: 'queue' },
+    ],
+  });
+
+  // Pause check / authorization gate helper matching host.
+  const goalEventScoped = (goalId, revision, triggerId) => {
+    const g = port.getGoal(goalId);
+    if (!g || g.state !== 'active' || g.revision !== revision) return false;
+    if (!g.definition.triggerSpec?.some((tr) => tr.id === triggerId && tr.kind === 'event' && tr.eventType === 'goal.run.succeeded')) return false;
+    if (!g.definition.authorizationRef) return true;
+    const r = port.root(g.definition.authorizationRef);
+    return !!r && r.goalRevision === revision && r.revokedAt === null && r.validFrom <= 5000 && r.validUntil > 5000;
+  };
+
+  let poller;
+  const scheduler = new GoalRuntimeScheduler({
+    port,
+    store,
+    now: () => 5000,
+    plan: async () => null,
+    execute: async () => {},
+    verify: async ({ claim }) => claim.subject === 'task' ? 'task-ok' : 'run-ok-x',
+    runAccepted: (run, evidence) => {
+      const subs = port.listGoals().flatMap((g) => g.definition.id === run.goalId ? [] : (g.definition.triggerSpec ?? [])
+        .filter((tr) => tr.kind === 'event' && tr.eventType === 'goal.run.succeeded' && tr.sourceId === run.goalId && g.state === 'active')
+        .map((tr) => ({ goalId: g.definition.id, goalRevision: g.revision, triggerId: tr.id })));
+      if (!subs.length) return;
+      const payload = {
+        sourceGoalId: run.goalId,
+        sourceGoalTitle: run.definition.title,
+        sourceRunId: run.id,
+        acceptedEvidence: evidence,
+        taskSummaries: port.listTasks(run.id).filter((tk) => tk.state === 'succeeded').map((tk) => ({
+          key: tk.key, objective: tk.objective, observation: port.attempts(tk.id).at(-1)?.observation ?? '',
+        })),
+      };
+      inbox.acceptGoalEvent(run.goalId, run.id, 'goal.run.succeeded', payload, subs, 5000);
+      inbox.acceptGoalEvent(run.goalId, run.id, 'goal.run.succeeded', payload, subs, 5000); // idempotent
+    },
+  });
+
+  poller = new GoalEventPoller(inbox, () => [], () => [], (delivery) => {
+    if (delivery.event.eventType !== 'goal.run.succeeded') return 'skip';
+    const g = port.getGoal(delivery.goalId);
+    if (!g || g.revision !== delivery.goalRevision || g.state === 'archived' || g.state === 'completed') return 'skip';
+    if (!goalEventScoped(g.definition.id, g.revision, delivery.triggerId)) return 'wait';
+    return port.enqueue(delivery.goalId, delivery.key, delivery.triggerId, delivery.event.at) ? 'dispatched' : 'wait';
+  }, () => 5000);
+
+  port.enqueue('g-x', 'x-1', 'manual', 1000);
+  const runX = port.startRun('g-x', 'x-1', [
+    { key: 'scan', objective: 'scan X', acceptance: ['brief'], capabilities: ['goal.compute'], dependsOn: [], effectRisk: 'read_only', maxAttempts: 2 },
+  ], 1000);
+  const taskX = port.listTasks(runX.id)[0];
+  const claimX = port.claim(taskX.id, 1000, 30000);
+  assert.ok(claimX);
+  assert.equal(port.observe(claimX.attempt.id, claimX.attempt.leaseToken, 'hot topic: MCP events', 1001), true);
+  assert.equal(port.confirmStopped(claimX.attempt.id, 'stopped', 1002), true);
+
+  await scheduler.tick();
+  await setImmediate();
+  await scheduler.tick();
+  await setImmediate();
+  assert.equal(port.getRun(runX.id)?.state, 'succeeded');
+  assert.equal(inbox.pending().length, 1, 'duplicate acceptGoalEvent must be idempotent');
+
+  // Unauthorized downstream goal waits instead of dispatching.
+  await poller.poll();
+  assert.equal(inbox.pending().length, 1);
+
+  // Installing authorization lets downstream enqueue with upstream observation.
+  assert.equal(authority.installOwnerAuthorization({
+    id: 'auth:csdn-linked', goalId: 'g-csdn-linked', goalRevision: 1, revision: 1,
+    validFrom: 0, validUntil: 99999, revokedAt: null,
+    rules: [{ id: 'r0', capability: 'goal.compute', target: 'local', maxRisk: 'low', mode: 'automatic' }],
+  }), true);
+  await poller.poll();
+  assert.equal(inbox.pending().length, 0);
+  const occ = port.listOccurrences(10).find((o) => o.goalId === 'g-csdn-linked');
+  assert.ok(occ);
+  const ev = inbox.event('g-csdn-linked', occ.key);
+  assert.equal(ev?.eventType, 'goal.run.succeeded');
+  assert.equal(ev?.data.acceptedEvidence, 'run-ok-x');
+  assert.equal(ev?.data.taskSummaries[0].observation, 'hot topic: MCP events');
+
+  await poller.close();
+  await scheduler.dispose();
+
+  // Route revise supports attaching/clearing upstreamGoalId while keeping authorization when content unchanged.
+  let savedSchedule = null;
+  const route = createGoalRuntimeRoutes({
+    port,
+    store,
+    createGoal: () => {},
+    installRoot: () => false,
+    requestSchedule: (def) => { savedSchedule = def; return true; },
+    pendingApprovals: () => [],
+    resolveApproval: () => false,
+    isStopped: () => false,
+    emergencyStop: () => false,
+    sanitize: (s) => s,
+  });
+  let status = 0, payload = null;
+  await route.handle({
+    url: new URL('http://127.0.0.1:3190/api/goal-runtime/goals/g-csdn-linked/revise'),
+    method: 'POST',
+    ownerSessionKey: 'owner-1',
+    authenticated: true,
+    readJson: async () => ({ revision: 1, upstreamGoalId: 'g-x' }),
+    res: { setHeader: () => {} },
+    sendJson: (s, p) => { status = s; payload = p; },
+  });
+  assert.equal(status, 200);
+  assert.equal(payload.unchanged, true);
+
+  await route.handle({
+    url: new URL('http://127.0.0.1:3190/api/goal-runtime/goals/g-csdn-linked/revise'),
+    method: 'POST',
+    ownerSessionKey: 'owner-1',
+    authenticated: true,
+    readJson: async () => ({ revision: 1, upstreamGoalId: null }),
+    res: { setHeader: () => {} },
+    sendJson: (s, p) => { status = s; payload = p; },
+  });
+  assert.equal(status, 200);
+  assert.equal(payload.requiresReauthorization, false);
+  assert.equal(savedSchedule.triggerSpec.some((tr) => tr.kind === 'event'), false);
+
+  const schedInfo = extractEditableSchedule(port.getGoal('g-csdn-linked').definition);
+  assert.equal(schedInfo.editable, true);
+  assert.equal(schedInfo.upstreamGoalId, 'g-x');
+  assert.ok(scheduleText(port.getGoal('g-csdn-linked').definition).includes('上游目标完成后联动'));
 });

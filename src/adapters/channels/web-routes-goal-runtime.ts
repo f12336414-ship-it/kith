@@ -162,34 +162,57 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
             acceptance=cleaned;
           }
           let triggerSpec=prior.definition.triggerSpec;
+          const isUpstreamTrigger=(t:GoalTriggerSpec)=>t.kind==='event'&&t.eventType==='goal.run.succeeded';
           const wantsSchedule=body.intervalMinutes!==undefined||body.schedule!==undefined;
-          if(wantsSchedule){
+          const wantsUpstream=body.upstreamGoalId!==undefined;
+          if(wantsSchedule||wantsUpstream){
             if(prior.definition.kind!=='recurring')throw new HttpError(409,'仅长期目标支持调整调度计划');
-            if(prior.definition.triggerSpec?.some(t=>t.kind==='event'||'objective' in t&&t.objective)||(prior.definition.triggerSpec?.filter(t=>t.kind!=='manual').length??0)>1)throw new HttpError(409,'该目标含独立子计划或事件条件，请保留并逐项核实');
-            const manual:GoalTriggerSpec={id:'manual',kind:'manual',overlap:'skip'};
-            if(body.schedule!==undefined){
-              const sched=body.schedule as {mode?:unknown;intervalMinutes?:unknown;dailyTime?:unknown;timeZone?:unknown};
-              if(!sched||typeof sched!=='object')throw new HttpError(400,'调度参数无效');
-              if(sched.mode==='manual'){
-                triggerSpec=[manual];
-              }else if(sched.mode==='interval'){
-                const interval=Number(sched.intervalMinutes);
-                if(!Number.isSafeInteger(interval)||interval<1||interval>43200)throw new HttpError(400,'间隔必须为 1 到 43200 分钟');
-                triggerSpec=[manual,{id:'schedule',kind:'interval',startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip'}];
-              }else if(sched.mode==='daily'){
-                const dailyTime=typeof sched.dailyTime==='string'?sched.dailyTime.trim():'';
-                if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dailyTime))throw new HttpError(400,'每日时间格式须为 HH:mm');
-                const timeZone=typeof sched.timeZone==='string'&&sched.timeZone.trim()?sched.timeZone.trim():Intl.DateTimeFormat().resolvedOptions().timeZone;
-                try{new Intl.DateTimeFormat('en-US',{timeZone});}catch{throw new HttpError(400,'时区格式无效');}
-                triggerSpec=[manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:dailyTime,scheduleTimeZone:timeZone,overlap:'skip'}];
-              }else{
-                throw new HttpError(400,'不支持的调度模式');
-              }
-            }else{
-              const interval=Number(body.intervalMinutes);
-              if(!Number.isSafeInteger(interval)||interval<0||interval>43200)throw new HttpError(400,'间隔必须为 0 到 43200 分钟');
-              triggerSpec=interval===0?[manual]:[manual,{id:'schedule',kind:'interval',startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip'}];
+            const existingSpecs=prior.definition.triggerSpec??[];
+            if(existingSpecs.some(t=>(t.kind==='event'&&!isUpstreamTrigger(t))||'objective' in t&&t.objective)||existingSpecs.filter(t=>t.kind!=='manual'&&!isUpstreamTrigger(t)).length>1){
+              throw new HttpError(409,'该目标含独立子计划或事件条件，请保留并逐项核实');
             }
+            const manual:GoalTriggerSpec={id:'manual',kind:'manual',overlap:'skip'};
+            let schedTriggers=existingSpecs.filter(t=>t.kind!=='manual'&&!isUpstreamTrigger(t));
+            let upstreamTriggers=existingSpecs.filter(isUpstreamTrigger);
+            if(wantsSchedule){
+              if(body.schedule!==undefined){
+                const sched=body.schedule as {mode?:unknown;intervalMinutes?:unknown;dailyTime?:unknown;timeZone?:unknown};
+                if(!sched||typeof sched!=='object')throw new HttpError(400,'调度参数无效');
+                if(sched.mode==='manual'){
+                  schedTriggers=[];
+                }else if(sched.mode==='interval'){
+                  const interval=Number(sched.intervalMinutes);
+                  if(!Number.isSafeInteger(interval)||interval<1||interval>43200)throw new HttpError(400,'间隔必须为 1 到 43200 分钟');
+                  schedTriggers=[{id:'schedule',kind:'interval',startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip'}];
+                }else if(sched.mode==='daily'){
+                  const dailyTime=typeof sched.dailyTime==='string'?sched.dailyTime.trim():'';
+                  if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dailyTime))throw new HttpError(400,'每日时间格式须为 HH:mm');
+                  const timeZone=typeof sched.timeZone==='string'&&sched.timeZone.trim()?sched.timeZone.trim():Intl.DateTimeFormat().resolvedOptions().timeZone;
+                  try{new Intl.DateTimeFormat('en-US',{timeZone});}catch{throw new HttpError(400,'时区格式无效');}
+                  schedTriggers=[{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:dailyTime,scheduleTimeZone:timeZone,overlap:'skip'}];
+                }else{
+                  throw new HttpError(400,'不支持的调度模式');
+                }
+              }else{
+                const interval=Number(body.intervalMinutes);
+                if(!Number.isSafeInteger(interval)||interval<0||interval>43200)throw new HttpError(400,'间隔必须为 0 到 43200 分钟');
+                schedTriggers=interval===0?[]:[{id:'schedule',kind:'interval',startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip'}];
+              }
+            }
+            if(wantsUpstream){
+              if(body.upstreamGoalId===null||body.upstreamGoalId===''){
+                upstreamTriggers=[];
+              }else if(typeof body.upstreamGoalId==='string'&&body.upstreamGoalId.trim()){
+                const upId=body.upstreamGoalId.trim();
+                if(upId===id)throw new HttpError(400,'不能将目标联动到自身');
+                const src=d.port.getGoal(upId);
+                if(!src||src.state==='archived')throw new HttpError(400,'上游目标不存在或已归档');
+                upstreamTriggers=[{id:'upstream:'+upId.slice(0,48),kind:'event',eventType:'goal.run.succeeded',sourceId:upId,overlap:'queue'}];
+              }else{
+                throw new HttpError(400,'上游目标参数无效');
+              }
+            }
+            triggerSpec=[manual,...schedTriggers,...upstreamTriggers];
           }
           const nextDef:GoalDefinition={...prior.definition,title,objective,acceptance,triggerSpec};
           const contentChanged=title!==prior.definition.title||objective!==prior.definition.objective||JSON.stringify(acceptance)!==JSON.stringify(prior.definition.acceptance);

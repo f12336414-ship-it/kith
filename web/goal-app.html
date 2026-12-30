@@ -133,6 +133,7 @@
       <div id="edit-goal-daily-wrap" class="field"><label for="edit-goal-daily-time">每日时间</label><input id="edit-goal-daily-time" name="dailyTime" type="time"/></div>
       <div id="edit-goal-interval-wrap" class="field" hidden><label for="edit-goal-interval">间隔（分钟）</label><input id="edit-goal-interval" name="interval" type="number" min="1" max="43200"/></div>
     </div>
+    <div id="edit-goal-upstream-wrap" class="field" hidden><label for="edit-goal-upstream">联动上游目标（上游验收完成后自动触发）</label><select id="edit-goal-upstream" name="upstreamGoalId"><option value="">不联动（仅按计划/手动）</option></select></div>
     <div class="row-actions candidate-form-actions"><button type="button" class="btn" data-close-dialog="edit-goal-dialog">取消</button><button type="submit" class="btn btn-primary">保存修改</button></div>
   </form>
 </dialog>
