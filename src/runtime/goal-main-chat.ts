@@ -7,15 +7,22 @@ import type {GoalProviderSession} from '../contracts/goal-execution-provider.js'
 import type {PersonaSettings} from '../contracts/settings-types.js';
 import {estimateTokenCount} from '../kernel/context-priority.js';
 import {parseOwnerGoalSchedule} from '../domain/goals/goal-intake-schedule.js';
+import {evaluateRunDisplayStatus,evaluateTaskDisplayStatus,type DisplayVerificationSummary} from '../domain/goals/goal-recovery-policy.js';
+import type {VerificationDecision,VerificationVerdict} from '../contracts/goal-execution-provider.js';
 import {validateGoal} from '../domain/goals/goal-plan.js';
 import {createHash} from 'node:crypto';
+type VerificationRow={subject:'task'|'run';id:string;state:string;reason:string|null;attemptId?:string|null;verdict?:VerificationVerdict;decision?:VerificationDecision|null};
+function toDisplayVerification(v:VerificationRow|undefined):DisplayVerificationSummary|null{
+  if(!v)return null;
+  return {state:v.state,reason:v.reason,verdict:v.verdict??v.decision?.verdict,issues:v.decision?.issues};
+}
 interface Options{
   chat:GoalChatPort;port:GoalRuntimePort;model():GoalProviderSession;createGoal(g:GoalDefinition):void;
   reviseGoal?(g:GoalDefinition,revision:number):number|null;
   requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;
   installAuthorization?(root:GoalAuthorization):boolean;readCapabilities?():readonly string[];knownResources?():readonly {capability:string;target:string;label:string;sourceId?:string;email?:string}[];
   recallMemory?(query:string,signal:AbortSignal,beforeAt?:number,afterAt?:number):Promise<readonly {id:string;text:string;basis:string;occurredAt:string;sourceEventIds:readonly string[];source:string}[]>;
-  verifications?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
+  verifications?(runId:string):readonly VerificationRow[];
   authorization?(id:string):GoalAuthorization|null;
   nextDue?(goalId:string,revision:number,triggerId:string):number|null;
   onError?(code:string):void;
@@ -185,13 +192,25 @@ export class GoalMainChat{
             .sort((a,b)=>a-b)[0]
           :undefined;
         const latest=runs.find(r=>r.goalId===g.definition.id);
-        const latestRun=latest?{
-          id:latest.id,
-          state:latest.state,
-          mode:latest.mode,
-          accepted:Boolean(latest.acceptedEvidence),
-          blockedVerifications:(this.d.verifications?.(latest.id)??[]).filter(v=>v.state==='blocked').map(v=>v.reason).filter(Boolean),
-        }:null;
+        let latestRun:Record<string,unknown>|null=null;
+        if(latest){
+          const vers=this.d.verifications?.(latest.id)??[];
+          const taskVers=new Map(vers.filter(v=>v.subject==='task').map(v=>[v.id,toDisplayVerification(v)]));
+          const runVer=toDisplayVerification(vers.find(v=>v.subject==='run'&&v.id===latest.id));
+          const display=evaluateRunDisplayStatus(latest,this.d.port.listTasks(latest.id),taskVers,runVer);
+          latestRun={
+            id:latest.id,
+            state:latest.state,
+            mode:latest.mode,
+            accepted:Boolean(latest.acceptedEvidence),
+            displayStatus:display.code,
+            displayLabel:display.label,
+            needsUserAction:display.needsUserAction,
+            displayReason:this.d.sanitize(display.reason).slice(0,240),
+            counts:display.counts,
+            blockedVerifications:vers.filter(v=>v.state==='blocked').map(v=>v.reason).filter(Boolean),
+          };
+        }
         return {
           id:g.definition.id,
           title:this.d.sanitize(g.definition.title).slice(0,120),
@@ -248,20 +267,41 @@ export class GoalMainChat{
         const r=this.d.port.getRun(args.runId);
         if(!r)return null;
         const verifications=this.d.verifications?.(r.id)??[];
+        const tasks=this.d.port.listTasks(r.id);
+        const taskVers=new Map(verifications.filter(v=>v.subject==='task').map(v=>[v.id,toDisplayVerification(v)]));
+        const runVer=toDisplayVerification(verifications.find(v=>v.subject==='run'&&v.id===r.id));
+        const runDisplay=evaluateRunDisplayStatus(r,tasks,taskVers,runVer);
         return {
           id:r.id,
           goalId:r.goalId,
           state:r.state,
+          displayStatus:runDisplay.code,
+          displayLabel:runDisplay.label,
+          needsUserAction:runDisplay.needsUserAction,
+          displayReason:this.d.sanitize(runDisplay.reason).slice(0,400),
+          counts:runDisplay.counts,
           title:this.d.sanitize(r.definition.title),
           evidence:r.acceptedEvidence?this.d.sanitize(r.acceptedEvidence):null,
           verifications,
-          tasks:this.d.port.listTasks(r.id).map(t=>({
-            title:this.d.sanitize(t.objective),
-            state:t.state,
-            evidence:t.acceptedEvidence?this.d.sanitize(t.acceptedEvidence):null,
-            verification:verifications.find(v=>v.subject==='task'&&v.id===t.id)??null,
-            result:t.state==='succeeded'?this.d.sanitize(this.d.port.attempts(t.id).at(-1)?.observation??'').slice(0,3000):null,
-          })),
+          tasks:tasks.map(t=>{
+            const rawVer=verifications.find(v=>v.subject==='task'&&v.id===t.id)??null;
+            const taskDisplay=evaluateTaskDisplayStatus(t,toDisplayVerification(rawVer??undefined));
+            const issues=(rawVer?.decision?.issues??t.repairIssues??[]).map(i=>({code:i.code,description:this.d.sanitize(i.description).slice(0,300),missingEvidence:i.missingEvidence.map(m=>this.d.sanitize(m.label))}));
+            return {
+              title:this.d.sanitize(t.objective),
+              state:t.state,
+              displayStatus:taskDisplay.code,
+              displayLabel:taskDisplay.label,
+              needsUserAction:taskDisplay.needsUserAction,
+              recoveryCount:taskDisplay.recoveryCount,
+              recoveryMode:taskDisplay.recoveryMode,
+              issues,
+              missingEvidence:[...new Set(issues.flatMap(i=>i.missingEvidence))],
+              evidence:t.acceptedEvidence?this.d.sanitize(t.acceptedEvidence):null,
+              verification:rawVer,
+              result:t.state==='succeeded'?this.d.sanitize(this.d.port.attempts(t.id).at(-1)?.observation??'').slice(0,3000):null,
+            };
+          }),
         };
       }};
       const result=await model.prompt(prompt,[recall,resultTool],{steps:3,outputTokens:2048,toolCalls:2,outputFormat:'json-object'},signal);

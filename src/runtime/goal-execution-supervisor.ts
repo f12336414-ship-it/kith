@@ -1,16 +1,18 @@
 import {GoalModelOutputError,readArtifactOutput} from '../domain/goals/goal-model-output.js';
+import {deriveEvidenceRequirements,formatBusinessDate} from '../domain/goals/goal-recovery-policy.js';
 import {isNativeExecutionKind} from '../contracts/goal-native-provider.js';
 import {goalProviderBlocker,type GoalProviderBlocker} from '../contracts/goal-provider-health.js';
 import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
-import {WORKER_MODEL_LIMITS} from '../contracts/goal-budget.js';
+import {workerLimitsForRecovery} from '../contracts/goal-budget.js';
 import type {GoalCollaborationRequest} from '../contracts/goal-collaboration.js';
-import type {GoalClaim} from '../contracts/goal-runtime-types.js';
+import type {GoalClaim,GoalTaskSnapshot} from '../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
-import type {GoalModelTool,GoalProviderSession} from '../contracts/goal-execution-provider.js';
+import type {GoalModelTool,GoalPromptLimits,GoalProviderSession} from '../contracts/goal-execution-provider.js';
 export interface GoalPreparedExecution{
   provider:GoalProviderSession;
   tools:readonly GoalModelTool[];
   inputContext:string;
+  preflight?:string;
   stop():Promise<{confirmed:boolean;evidence:string}>;
   checkpoint?():readonly string[];
   recordTurn(prompt:string,text:string):void;
@@ -21,6 +23,33 @@ interface Options{
   incident?(e:GoalFaultEvidence):void;
   providerUnavailable?(claim:GoalClaim,reason:GoalProviderBlocker):void;
   now?:()=>number;
+}
+function buildPreflightSection(task:GoalTaskSnapshot,limits:GoalPromptLimits,nowMs:number,extraPreflight?:string):string{
+  const timeZone=Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Shanghai';
+  const businessDate=formatBusinessDate(nowMs,timeZone);
+  const lines:string[]=[
+    `[Pre-flight] Business date: ${businessDate} (${timeZone}, ISO: ${new Date(nowMs).toISOString()})`,
+  ];
+  const requirements=deriveEvidenceRequirements(task);
+  if(extraPreflight?.trim()){
+    lines.push(extraPreflight.trim());
+  }else if(requirements.length){
+    lines.push('Evidence requirements: '+requirements.map(r=>`${r.required?'[required]':'[optional]'} ${r.label}${r.capability?` (${r.capability})`:''}`).join(' | '));
+  }
+  if(task.recoveryMode==='collect_evidence'||task.recoveryMode==='revise_output'){
+    const modeLabel=task.recoveryMode==='collect_evidence'?'read-only evidence collection':'output revision with zero external tools';
+    lines.push(`Bounded repair attempt (${task.recoveryMode}: ${modeLabel}; no external writes; toolCalls=${limits.toolCalls}, reserved=${limits.reservedToolCalls??0}).`);
+    if(task.repairFeedback?.trim())lines.push(`Repair feedback: ${task.repairFeedback.trim()}`);
+    if(task.repairIssues?.length){
+      lines.push('Repair issues: '+JSON.stringify(task.repairIssues.map(i=>({
+        criterionId:i.criterionId,
+        code:i.code,
+        description:i.description,
+        missingEvidence:i.missingEvidence.map(m=>({id:m.id,kind:m.kind,label:m.label,capability:m.capability})),
+      }))));
+    }
+  }
+  return lines.join('\n');
 }
 export class GoalExecutionSupervisor{
   constructor(private readonly d:Options){}
@@ -41,10 +70,14 @@ export class GoalExecutionSupervisor{
       prep=await this.d.prepare(claim,bounded,id=>{pending??={id,scope:false};queueMicrotask(()=>controller.abort());},id=>{pending??={id,scope:true};queueMicrotask(()=>controller.abort());},r=>{pending??={collaboration:r};queueMicrotask(()=>controller.abort());});
       bounded.throwIfAborted();
       if(port.executionScopeValid?.(t.id,now())===false){authorizationStopped=true;throw Error('Task authorization changed before prompt');}
-      const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
+      const baseLimits=workerLimitsForRecovery(t.recoveryMode);
+      const limits:GoalPromptLimits=t.outputs?.length?{...baseLimits,outputFormat:'json-object'}:baseLimits;
+      const preflight=buildPreflightSection(t,limits,now(),prep.preflight);
+      const prompt=[preflight,t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
+      const turnSummary=[t.recoveryMode?`[repair:${t.recoveryMode}]`:'',t.objective.slice(0,1200)].filter(Boolean).join(' ');
       let result;
       phase='prompt';
-      try{result=await prep.provider.prompt(prompt,prep.tools,t.outputs?.length?{...WORKER_MODEL_LIMITS,outputFormat:'json-object'}:WORKER_MODEL_LIMITS,bounded);}
+      try{result=await prep.provider.prompt(prompt,prep.tools,limits,bounded);}
       catch(e){if(!pending)throw e;}
       if(pending){
         phase='stop';
@@ -62,7 +95,7 @@ export class GoalExecutionSupervisor{
       // One host transaction commits the entire declared output set with its observation and lease fence.
       observed=port.observe(a.id,a.leaseToken,result.text,now());
       if(!observed)throw Error('Fenced Worker observation');
-      prep.recordTurn(prompt,result.text);
+      prep.recordTurn(turnSummary,result.text);
       phase='stop';
       const proof=await prep.stop();
       stopped=proof.confirmed;

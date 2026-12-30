@@ -1,24 +1,45 @@
 import {GoalModelOutputError} from '../contracts/goal-model-output.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
-import type {GoalAttempt,GoalClaim,GoalRunSnapshot,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
-import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
-import {GoalBudgetExceededError} from '../contracts/goal-budget.js';
+import type {GoalAttempt,GoalClaim,GoalRunSnapshot,GoalTaskSnapshot,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
+import type {VerificationDecision,VerificationIssue} from '../contracts/goal-execution-provider.js';
+import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput,RecoveryRecord,RecoveryRequest} from '../contracts/goal-scheduling-types.js';
+import {GoalBudgetExceededError,MAX_AUTO_RECOVERY_ROUNDS} from '../contracts/goal-budget.js';
 import {goalProviderBlocker} from '../contracts/goal-provider-health.js';
 import {validateGoalPlan} from '../domain/goals/goal-plan.js';
+import {computeEvidenceProgressFingerprint,resolveRecoveryPolicy} from '../domain/goals/goal-recovery-policy.js';
 import {nextGoalDue} from '../domain/goals/goal-trigger.js';
+const READ_ONLY_CAPABILITY_RE=/(^|\.)(read|get|list|search|fetch|screenshot|inspect|view|query|check|compute)$/;
+function missingIdsFromIssues(issues:readonly VerificationIssue[]):string[]{
+  return [...new Set(issues.flatMap(i=>i.missingEvidence.map(m=>m.id)))].sort();
+}
+function formatRepairFeedback(decision:VerificationDecision):string{
+  const lines=[decision.summary.trim()].filter(Boolean);
+  for(const issue of decision.issues.slice(0,6)){
+    const missing=issue.missingEvidence.map(m=>m.label).join(', ');
+    lines.push(`[${issue.code}] ${issue.description}${missing?` (missing: ${missing})`:''}`);
+  }
+  return lines.join('\n').slice(0,2000);
+}
+type VerifyResult=string|null|{evidence:string|null;reason?:string;decision?:VerificationDecision};
 interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;
   plan(input:GoalOccurrencePlanInput):Promise<readonly GoalTaskSpec[]|null>;
   canModel?():boolean;canExecute?():boolean;shouldYield?():boolean;
   canPlan?(input:GoalOccurrencePlanInput):boolean;
   execute(claim:GoalClaim,signal:AbortSignal):Promise<void>;
-  verify(input:GoalVerificationInput):Promise<string|null|{evidence:string|null;reason?:string}>;
+  verify(input:GoalVerificationInput):Promise<VerifyResult>;
   verified?(input:GoalVerificationInput,accepted:boolean):void;
   runAccepted?(run:GoalRunSnapshot,evidence:string):void;
   recoverStopped?(a:GoalAttempt):Promise<string|null>;
   ensureWorker?(runId:string,taskId:string):boolean|void;
   eligibleWorkers?(runId:string,taskId:string):readonly {id:string;revision:string}[];
+  requestRecovery?(req:RecoveryRequest,now:number):{admitted:boolean;reason:string;record?:RecoveryRecord};
+  taskEffectSummary?(taskId:string):{hasConfirmed:boolean;hasUnknown:boolean};
+  taskEvidenceSnapshot?(taskId:string,attemptId:string):{receiptDigests:readonly string[];browserStatuses:readonly string[];artifactDigests:readonly string[]};
+  authorizedReadCapabilities?(runId:string,taskId:string):readonly string[];
+  kickReconcile?():void;
+  autoCollectEnabled?:boolean;
   stopped?():boolean;fenceDeadOwners?():void;onError?(code:string):void;now?:()=>number;intervalMs?:number;maxConcurrent?:number;
 }
 export class GoalRuntimeScheduler{
@@ -30,6 +51,7 @@ export class GoalRuntimeScheduler{
   private readonly backoff=new Map<string,number>();
   private readonly planRetries=new Map<string,{count:number;nextAt:number}>();
   private readonly verifyRetries=new Map<string,{count:number}>();
+  private readonly reconcileNotified=new Set<string>();
   private verifyingTask?:Promise<void>;
   private verifyingRun?:Promise<void>;
   private ticking?:Promise<void>;
@@ -67,6 +89,27 @@ export class GoalRuntimeScheduler{
       }
     }
   }
+  private notifyUnverifiedEffects(){
+    if(!this.d.kickReconcile)return;
+    const activeIds=new Set<string>();
+    let newlyEntered=false;
+    for(const run of this.d.port.listRuns(64)){
+      if(run.state!=='active'&&run.state!=='verifying')continue;
+      for(const task of this.d.port.listTasks(run.id)){
+        if(task.state==='waiting'&&task.blocker==='effect_unverified'){
+          activeIds.add(task.id);
+          if(!this.reconcileNotified.has(task.id)){
+            this.reconcileNotified.add(task.id);
+            newlyEntered=true;
+          }
+        }
+      }
+    }
+    for(const id of [...this.reconcileNotified]){
+      if(!activeIds.has(id))this.reconcileNotified.delete(id);
+    }
+    if(newlyEntered)this.d.kickReconcile();
+  }
   private cycle(){
     const {port,store}=this.d,now=this.now();
     this.d.fenceDeadOwners?.();
@@ -78,6 +121,7 @@ export class GoalRuntimeScheduler{
       if(!run||run.mode!=='running'||attempt?.state==='interrupted'||this.d.stopped?.())active.controller.abort();
     }
     this.recover(now);
+    this.notifyUnverifiedEffects();
     if(this.d.stopped?.()||this.controller.signal.aborted)return;
     this.collect(now);
     if(!this.d.canModel||this.d.canModel())store.wakeProviderWaits(now);
@@ -164,6 +208,103 @@ export class GoalRuntimeScheduler{
       }
     }
   }
+  private settleDecision(c:GoalVerificationClaim,decision:VerificationDecision,fallbackReason:string,nowMs:number):boolean{
+    if(this.d.store.recordVerificationDecision)return this.d.store.recordVerificationDecision(c,decision,nowMs);
+    return this.d.store.settleVerification(c,decision.verdict==='accepted',fallbackReason,nowMs);
+  }
+  private handleTaskRejection(run:GoalRunSnapshot,task:GoalTaskSnapshot,attempt:GoalAttempt,decision:VerificationDecision,nowMs:number){
+    if(!this.d.requestRecovery)return;
+    const effect=this.d.taskEffectSummary?.(task.id)??{hasConfirmed:false,hasUnknown:false};
+    const snapshot=this.d.taskEvidenceSnapshot?.(task.id,attempt.id)??{receiptDigests:[],browserStatuses:[],artifactDigests:[]};
+    const prevMissingIds=missingIdsFromIssues(task.repairIssues??[]);
+    const nextMissingIds=missingIdsFromIssues(decision.issues);
+    const nextProgressFingerprint=computeEvidenceProgressFingerprint({
+      receiptDigests:snapshot.receiptDigests,
+      browserStatuses:snapshot.browserStatuses,
+      artifactDigests:snapshot.artifactDigests,
+      issueCodes:decision.issues.map(i=>i.code),
+      missingIds:nextMissingIds,
+    });
+    const authorizedReadCapabilities=this.d.authorizedReadCapabilities?.(run.id,task.id);
+    const hasAuthorizedReadCapabilities=authorizedReadCapabilities
+      ?authorizedReadCapabilities.length>0
+      :task.capabilities.some(cap=>READ_ONLY_CAPABILITY_RE.test(cap));
+    const policy=resolveRecoveryPolicy({
+      task,
+      decision,
+      hasConfirmedEffect:effect.hasConfirmed,
+      hasUnknownEffect:effect.hasUnknown,
+      hasAuthorizedReadCapabilities,
+      authorizedReadCapabilities,
+      prevProgressFingerprint:task.progressFingerprint??null,
+      nextProgressFingerprint,
+      prevMissingIds,
+      nextMissingIds,
+      maxAutoRounds:task.maxRecoveryRounds??MAX_AUTO_RECOVERY_ROUNDS,
+      autoCollectEnabled:this.d.autoCollectEnabled??true,
+    });
+    if(policy.action==='none'||policy.mode==='wait_environment'||policy.mode==='reverify')return;
+    if(policy.mode==='reconcile_effect'){
+      this.d.requestRecovery({
+        taskId:task.id,
+        expectedAttemptId:attempt.id,
+        mode:'reconcile_effect',
+        requestKey:`auto:reconcile:${attempt.id}`,
+        issues:decision.issues,
+        reason:policy.reason,
+        source:'auto',
+      },nowMs);
+      this.reconcileNotified.add(task.id);
+      this.d.kickReconcile?.();
+      return;
+    }
+    if(policy.mode==='human_review'){
+      this.d.requestRecovery({
+        taskId:task.id,
+        expectedAttemptId:attempt.id,
+        mode:'human_review',
+        requestKey:`auto:human_review:${attempt.id}`,
+        issues:decision.issues,
+        reason:policy.reason,
+        source:'auto',
+      },nowMs);
+      return;
+    }
+    const outcome=this.d.requestRecovery({
+      taskId:task.id,
+      expectedAttemptId:attempt.id,
+      mode:policy.mode,
+      requestKey:`auto:${policy.mode}:${attempt.id}`,
+      issues:decision.issues,
+      reason:policy.reason,
+      allowedCapabilities:policy.allowedCapabilities,
+      feedback:formatRepairFeedback(decision),
+      source:'auto',
+    },nowMs);
+    if(!outcome.admitted&&outcome.reason==='effect_unknown_requires_reconciliation'){
+      this.d.requestRecovery({
+        taskId:task.id,
+        expectedAttemptId:attempt.id,
+        mode:'reconcile_effect',
+        requestKey:`auto:reconcile:${attempt.id}`,
+        issues:decision.issues,
+        reason:'External effect state is unknown and requires reconciliation',
+        source:'auto',
+      },nowMs);
+      this.reconcileNotified.add(task.id);
+      this.d.kickReconcile?.();
+    }else if(!outcome.admitted&&outcome.reason==='budget_exhausted'){
+      this.d.requestRecovery({
+        taskId:task.id,
+        expectedAttemptId:attempt.id,
+        mode:'human_review',
+        requestKey:`auto:human_review:budget:${attempt.id}`,
+        issues:decision.issues,
+        reason:'Goal budget is exhausted',
+        source:'auto',
+      },nowMs);
+    }
+  }
   private async verify(c:GoalVerificationClaim){
     const run=this.d.port.getRun(c.runId);
     if(!run)return;
@@ -174,12 +315,34 @@ export class GoalRuntimeScheduler{
       const input={claim:c,run,task,attempt,signal:AbortSignal.any([this.controller.signal,verifyTimeout])};
       // A confirmed external write is not proof of its missing output. Block without replaying the write or charging a verifier.
       if(c.subject==='run'&&!this.d.port.hasCommittedRunOutputs(run.id)||task?.outputs?.length&&(!attempt||!this.d.port.hasCommittedOutputs(task.id,attempt.id))){
-        this.d.store.settleVerification(c,false,'declared_output_uncommitted',this.now());return;
+        const decision:VerificationDecision={
+          verdict:'rejected',
+          summary:'declared_output_uncommitted',
+          issues:[{
+            criterionId:'declared_outputs',
+            code:'incomplete_output',
+            description:c.subject==='run'
+              ?'One or more declared run output artifacts are missing or uncommitted'
+              :'Declared task output artifacts are missing, incomplete, or failed JSON validation',
+            evidenceRefs:[],
+            missingEvidence:(task?.outputs??[]).map(k=>({
+              id:`req:out:${k}`,
+              kind:'structured_data' as const,
+              label:`Output artifact ${k}`,
+              required:true,
+            })),
+          }],
+        };
+        const settledAt=this.now();
+        const settled=this.settleDecision(c,decision,'declared_output_uncommitted',settledAt);
+        if(settled&&c.subject==='task'&&task&&attempt)this.handleTaskRejection(run,task,attempt,decision,settledAt);
+        return;
       }
       const res=await this.d.verify(input);
       if(this.controller.signal.aborted)return;
       const evidence=typeof res==='string'||res===null?res:res.evidence;
       const rejectReason=typeof res==='object'&&res&&res.reason?res.reason:'acceptance_not_verified';
+      const decision:VerificationDecision|undefined=typeof res==='object'&&res&&res.decision?res.decision:undefined;
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
       if(accepted){
@@ -188,8 +351,18 @@ export class GoalRuntimeScheduler{
           try{this.d.runAccepted?.(run,evidence!);}
           catch(e){this.reportError('goal_run_event_dispatch',e);}
         }
+        return;
       }
-      else this.d.store.settleVerification(c,false,rejectReason,this.now());
+      const settledAt=this.now();
+      const rejectDecision:VerificationDecision=decision&&decision.verdict!=='accepted'
+        ?decision
+        :{verdict:'inconclusive',summary:rejectReason,issues:[]};
+      const settled=decision
+        ?this.settleDecision(c,rejectDecision,rejectReason,settledAt)
+        :this.d.store.settleVerification(c,false,rejectReason,settledAt);
+      if(settled&&c.subject==='task'&&task&&attempt&&decision){
+        this.handleTaskRejection(run,task,attempt,rejectDecision,settledAt);
+      }
     }catch(e){
       const timedOut=!this.controller.signal.aborted&&(verifyTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
       const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':timedOut?'verifier_timeout':'verifier_unavailable';
