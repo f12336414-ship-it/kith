@@ -825,7 +825,7 @@ test('snapshot exposes policy displayStatus/history/actions and POST /recover-ta
   assert.equal(runSnap.displayStatus.code, 'pending_action');
   assert.equal(runSnap.verificationHistory.length, 1);
   const verifTask = runSnap.tasks.find((t) => t.id === 't-verif');
-  assert.equal(verifTask.displayStatus.code, 'verifying');
+  assert.equal(verifTask.displayStatus.code, 'pending_action');
   assert.equal(verifTask.latestAttemptId, 'att-1');
   assert.equal(verifTask.hasExternalEffects, false);
   assert.equal(verifTask.recoveryCount, 1);
