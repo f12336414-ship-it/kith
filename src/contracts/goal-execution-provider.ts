@@ -42,7 +42,7 @@ export interface GoalReadReceipt{
 }
 export interface GoalEvidenceFact{
   ref:string;kind:'observation'|'artifact'|'read_receipt'|'action_receipt'|'task_acceptance'|'execution_attestation';
-  text:string;capability?:string;
+  text:string;capability?:string;target?:string;actionPreview?:string;effectState?:'confirmed';
   observedAt?:number;browserStatus?:GoalBrowserReadStatus;contentDigest?:string;truncated?:boolean;requirementIds?:readonly string[];
 }
 export interface GoalEvidence{

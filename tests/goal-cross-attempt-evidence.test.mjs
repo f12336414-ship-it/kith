@@ -157,3 +157,49 @@ test('host execution_attestation reports exact zero tool counts without satisfyi
   assert.equal(status[0].decision.verdict,'rejected');
   assert.equal(status[0].decision.issues[0].code,'quality_insufficient');
 });
+
+test('task evidence includes host-verified action metadata and declared accepted upstream inputs',async t=>{
+  const {SqliteGoalScheduling}=await import('../dist/adapters/storage/sqlite-goal-scheduling.js');
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port),evidence=new SqliteGoalEvidence(db,s=>s,()=>50);
+  const def={id:'g-act',kind:'once',title:'Write with upstream',objective:'draft and save',acceptance:['saved'],constraints:[],authorizationRef:'root-act',requiredCapabilities:['goal.compute','svc.write'],triggerSpec:null};
+  kernel.createGoal(def);
+  assert.ok(authority.installOwnerAuthorization({id:'root-act',goalId:'g-act',goalRevision:1,revision:1,validFrom:0,validUntil:1000,revokedAt:null,rules:[{id:'rw',capability:'svc.write',target:'svc:acct-1',maxRisk:'medium',mode:'automatic'}]}));
+  const skillC={id:'sc',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+  const mcpW={id:'mw',version:'v1',health:'available',tools:[{name:'write',provides:['svc.write']}]};
+  kernel.registerWorker({id:'wc',revision:'r1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:true,bindings:{skills:[{id:'sc',version:'v1'}],mcp:[]}},{skills:[skillC],mcp:[]},1);
+  kernel.registerWorker({id:'ww',revision:'r1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:false,bindings:{skills:[],mcp:[{id:'mw',version:'v1'}]}},{skills:[],mcp:[mcpW]},1);
+  port.enqueue('g-act','k1','manual',1);
+  const run=port.startRun('g-act','k1',[
+    {key:'draft',objective:'write draft',acceptance:['draft ok'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1,outputs:['pkg']},
+    {key:'save',objective:'save draft',acceptance:['saved matches pkg'],capabilities:['svc.write'],dependsOn:['draft'],inputs:[{taskKey:'draft',artifactKey:'pkg'}],effectRisk:'possible_write',maxAttempts:1,outputs:['receipt']},
+  ],2);
+  const [draftTask,saveTask]=port.listTasks(run.id);
+  const c1=port.claim(draftTask.id,3,30000);
+  assert.ok(port.observe(c1.attempt.id,c1.attempt.leaseToken,JSON.stringify({answer:'drafted',artifacts:{pkg:'{"title":"Hello Kith"}'}}),4));
+  assert.ok(port.confirmStopped(c1.attempt.id,'stopped',5));
+  const store=new SqliteGoalScheduling(db);
+  const v1=store.claimVerification('task',6,30000);
+  assert.ok(port.acceptTask(draftTask.id,c1.attempt.id,'accepted draft',7,v1.token));
+
+  const c2=port.claim(saveTask.id,8,30000);
+  assert.ok(authority.restrictToTask({id:'g-save',rootId:'root-act',rootRevision:1,goalId:'g-act',goalRevision:1,runId:run.id,taskId:saveTask.id,ruleIds:['rw'],maxRisk:'medium',validUntil:1000,revokedAt:null},8));
+  const op={adapterId:'mw',capability:'svc.write',target:'svc:acct-1',argumentDigest:'a'.repeat(64),risk:'medium',effect:'write',verified:true,systemBoundary:'permitted',reviewPreview:'Save Hello Kith'};
+  const auth=authority.authorize({taskAuthorizationId:'g-save',attemptId:c2.attempt.id,leaseToken:c2.attempt.leaseToken,logicalActionKey:'save-1',operation:op,now:9});
+  assert.equal(auth.admitted,true);
+  assert.ok(port.settleEffect(auth.actionId,c2.attempt.id,{state:'confirmed',evidenceRef:'remote:42'},10));
+  assert.ok(port.observe(c2.attempt.id,c2.attempt.leaseToken,JSON.stringify({answer:'saved',artifacts:{receipt:'id=42'}}),11));
+  assert.ok(port.confirmStopped(c2.attempt.id,'stopped',12));
+
+  const ev=evidence.task(saveTask.id,c2.attempt.id);
+  const actionFact=ev.facts.find(f=>f.kind==='action_receipt');
+  assert.ok(actionFact);
+  assert.equal(actionFact.capability,'svc.write');
+  assert.equal(actionFact.target,'svc:acct-1');
+  assert.equal(actionFact.actionPreview,'Save Hello Kith');
+  assert.equal(actionFact.effectState,'confirmed');
+  assert.equal(actionFact.text,'remote:42');
+  const upstreamFact=ev.facts.find(f=>f.ref==='input:draft:pkg');
+  assert.ok(upstreamFact);
+  assert.match(upstreamFact.text,/Hello Kith/);
+});

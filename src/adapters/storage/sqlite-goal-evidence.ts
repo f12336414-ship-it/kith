@@ -175,10 +175,35 @@ export class SqliteGoalEvidence{
       // The ledger does not store historical action confirmation time. Attempt start is explicitly
       // labelled, never substituted for a remote send/commit timestamp.
       const prefix=past?'Historical independently confirmed action (Attempt '+row.number+' started '+row.started_at+'; actual effect timestamp not recorded): ':'';
-      facts.push({ref:'action:'+String(row.id),kind:'action_receipt',text:this.sanitize(prefix+String(row.evidence)),capability});
+      facts.push({
+        ref:'action:'+String(row.id),
+        kind:'action_receipt',
+        text:this.sanitize(prefix+String(row.evidence)),
+        capability,
+        ...(op?.target?{target:this.sanitize(op.target)}:{}) ,
+        ...(op?.reviewPreview?{actionPreview:this.sanitize(op.reviewPreview).slice(0,500)}:{}),
+        effectState:'confirmed',
+      });
     }
     // Stable refs are one per logical effect, never re-counted as multiple writes.
     return [...new Map(facts.map(f=>[f.ref,f])).values()];
+  }
+  private declaredInputFacts(t:GoalTaskSnapshot):GoalEvidenceFact[]{
+    if(!t.inputs?.length)return [];
+    const facts:GoalEvidenceFact[]=[];
+    for(const inp of t.inputs){
+      if(!t.dependsOn.includes(inp.taskKey))continue;
+      const src=this.db.prepare("SELECT v.id AS attempt_id,t.id AS task_id FROM goal_tasks t JOIN goal_attempts v ON v.task_id=t.id AND v.number=t.attempt_count WHERE t.run_id=? AND t.task_key=? AND t.state='succeeded' AND v.stop_evidence IS NOT NULL").get(t.runId,inp.taskKey);
+      const parent=src?getTask(this.db,String(src.task_id)):null,attempt=src?getAttempt(this.db,String(src.attempt_id)):null;
+      const row=parent&&attempt?committedGoalArtifacts(this.db,attempt,parent,'accepted')?.find(r=>r.artifact_key===inp.artifactKey):null;
+      if(!row)continue;
+      facts.push({
+        ref:`input:${inp.taskKey}:${inp.artifactKey}`,
+        kind:'artifact',
+        text:this.sanitize(`Declared accepted upstream input (${inp.taskKey}/${inp.artifactKey}): `+String(row.content)).slice(0,16000),
+      });
+    }
+    return facts;
   }
   task(taskId:string,attemptId:string):GoalEvidence|null{
     const t=getTask(this.db,taskId),a=getAttempt(this.db,attemptId);
@@ -194,9 +219,10 @@ export class SqliteGoalEvidence{
     }
     if(a.observation)facts.push({ref:'observation:'+a.id,kind:'observation',text:this.sanitize(a.observation).slice(0,60000)});
     for(const row of committedGoalArtifacts(this.db,a,t)??[])facts.push({ref:'artifact:'+row.id,kind:'artifact',text:this.sanitize(String(row.content))});
-    const readRows=this.db.prepare('SELECT id,capability,result_text,observed_at,browser_status,content_digest,truncated,requirement_ids_json FROM goal_read_receipts WHERE attempt_id=?').all(a.id);
+    facts.push(...this.declaredInputFacts(t));
+    const readRows=this.db.prepare('SELECT id,capability,target,result_text,observed_at,browser_status,content_digest,truncated,requirement_ids_json FROM goal_read_receipts WHERE attempt_id=?').all(a.id);
     for(const row of readRows){
-      facts.push({ref:'read:'+row.id,kind:'read_receipt',text:String(row.result_text),capability:String(row.capability),...readReceiptMeta(row,null)});
+      facts.push({ref:'read:'+row.id,kind:'read_receipt',text:String(row.result_text),capability:String(row.capability),...(row.target?{target:this.sanitize(String(row.target))}:{}),...readReceiptMeta(row,null)});
     }
     const readReceiptsCount=Number(this.db.prepare('SELECT count(*) n FROM goal_read_receipts WHERE attempt_id=?').get(a.id)?.n??0);
     const actionAttemptsCount=tableExists(this.db,'goal_action_attempts')
