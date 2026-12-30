@@ -28,8 +28,15 @@ export interface GoalWorkerCatalogOptions{
   csdnWriteProfiles?():readonly GoalCsdnWriteProfile[];
   mcpPool?():readonly GoalMcpPoolEntry[];
 }
+export const COMMON_WORKER_PROCEDURES=[
+  'Use only supplied facts and approved Kith gateway tools.',
+  'Never call built-in subagents, shell commands, or local workspace filesystem tools; /work does not contain the host repository.',
+  'Respect your tool call budget and reserve the final calls for required evidence, screenshots, and final output; do not repeatedly fetch the same URL when content does not change.',
+  'When repairing a prior attempt, call read_prior_artifact to inspect previous staged drafts instead of redoing completed work or replaying external writes.',
+  'Separate observations from verified receipts and return the complete final answer directly in this turn.',
+].join(' ');
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
-  catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:'Use only supplied facts and approved Kith gateway tools. Never call built-in subagents, shell commands, or local workspace filesystem tools; /work does not contain the host repository. Separate observations from verified results and return the complete final answer directly in this turn.'};
+  catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:COMMON_WORKER_PROCEDURES};
 export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const sameSandboxProfile=(a?:GoalSandboxProfileRef,b?:GoalSandboxProfileRef)=>a?.backendId===b?.backendId&&a?.profileId===b?.profileId;
 export const skillProfileKey=(pin?:ModelPin,kind?:GoalExecutionKind,imageId?:string,sandbox?:GoalSandboxProfileRef)=>fingerprint([pin?.connectionId,pin?.version,pin?.model,kind??'api',imageId??null,...(sandbox?[sandbox.backendId,sandbox.profileId]:[])]);
@@ -51,7 +58,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       const mcp=o.mcpPool?.()??[];
       const services:ReviewedGoalBlueprint[]=mcp.map(e=>{
         const readOnly=!e.tools.some(t=>!!t.verifyEffect);
-        return {id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 服务',readOnly,resourceLocks:readOnly?[]:['mcp-write:'+e.manifest.id],bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools};
+        return {id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 服务',readOnly,resourceLocks:readOnly?[]:['mcp-write:'+e.manifest.id],bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools,procedures:COMMON_WORKER_PROCEDURES};
       });
       const profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId,config.sandboxProfile);
       const standalone:ReviewedGoalBlueprint[]=entries
@@ -84,7 +91,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
             },
             catalog: { skills: [e.manifest], mcp: deps.map(dep => dep.manifest) },
             tools: deps.flatMap(dep => dep.tools),
-            procedures: e.content.slice(0, 30000),
+            procedures: COMMON_WORKER_PROCEDURES + '\n\n' + e.content.slice(0, 30000),
           }];
         });
       const browserList=o.browserProfiles?.()??[];
@@ -113,21 +120,22 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
                 bindings:{skills:[],mcp:[binding]},
                 catalog:{skills:[],mcp:[manifest]},
                 tools,
+                procedures:COMMON_WORKER_PROCEDURES,
               }];
             });
           })()
         : browserList.map(p=>{
             const tools=browserReader.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['browser.read']},{name:tools[1].name,provides:['browser.screenshot']}]};
-            return {id:'browser:'+fingerprint(p.name).slice(0,24),title:p.name,role:'受控网页读取与截图',readOnly:true,resourceLocks:[],bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
+            return {id:'browser:'+fingerprint(p.name).slice(0,24),title:p.name,role:'受控网页读取与截图',readOnly:true,resourceLocks:[],bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools,procedures:COMMON_WORKER_PROCEDURES};
           });
       const csdnWriters:ReviewedGoalBlueprint[]=csdnWriter?(o.csdnWriteProfiles?.()??[]).map(p=>{
         const tools=csdnWriter.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['csdn.save_draft']},{name:tools[1].name,provides:['csdn.publish']},{name:tools[2].name,provides:['csdn.reply_comment']}]};
         const resourceLocks=['csdn-account:'+p.account,'browser-write:'+(p.profile?.trim()||'default')];
-        return {id:'csdn-writer:'+fingerprint(p.account).slice(0,24),title:'CSDN · 自主写作与发布 ('+p.account+')',role:'受控 CSDN 草稿、发布与评论回复',readOnly:false,resourceLocks,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
+        return {id:'csdn-writer:'+fingerprint(p.account).slice(0,24),title:'CSDN · 自主写作与发布 ('+p.account+')',role:'受控 CSDN 草稿、发布与评论回复',readOnly:false,resourceLocks,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools,procedures:COMMON_WORKER_PROCEDURES};
       }):[];
       const email:ReviewedGoalBlueprint[]=(o.emailPool?.()??[]).map(e=>{
         const readOnly=!e.manifest.tools.some(t=>t.provides.includes('email.send'));
-        return {id:e.sourceId,title:e.label,role:'受控收件箱及精确收件人邮件操作',readOnly,resourceLocks:readOnly?[]:['email-account:'+e.sourceId],bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools};
+        return {id:e.sourceId,title:e.label,role:'受控收件箱及精确收件人邮件操作',readOnly,resourceLocks:readOnly?[]:['email-account:'+e.sourceId],bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools,procedures:COMMON_WORKER_PROCEDURES};
       });
       current=[compute,...standalone,...services,...browsers,...csdnWriters,...email,...(o.blueprints?.()??[])];
       const old=port.workers();
@@ -248,7 +256,12 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       if(!readOnly&&!current.some(b=>!b.readOnly&&b.bindings.mcp.some(m=>bindings.mcp.some(x=>x.id===m.id&&x.version===m.version))))return null;
       const tools=[...new Map(current.flatMap(b=>b.tools).filter(t=>bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)).map(t=>[t.binding.id+':'+t.name,t])).values()];
       if(new Set(tools.map(t=>t.name)).size!==tools.length)return null;
-      const procedures=current.filter(b=>b.bindings.skills.some(s=>bindings.skills.some(x=>x.id===s.id&&x.version===s.version))).map(b=>b.procedures??'').filter(Boolean).join('\n\n').slice(0,30000);
+      const extraProcedures=[...new Set(current
+        .filter(b=>b.bindings.skills.some(s=>bindings.skills.some(x=>x.id===s.id&&x.version===s.version))
+          ||b.bindings.mcp.some(m=>bindings.mcp.some(x=>x.id===m.id&&x.version===m.version)))
+        .map(b=>(b.procedures??'').replace(COMMON_WORKER_PROCEDURES,'').trim())
+        .filter(Boolean))];
+      const procedures=[COMMON_WORKER_PROCEDURES,...extraProcedures].join('\n\n').slice(0,30000);
       const lockSet=new Set<string>();
       if(!readOnly){
         for(const b of current){

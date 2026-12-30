@@ -16,6 +16,7 @@ import {HttpError,type WebRouteModule} from '../adapters/channels/web-http.js';
 import {WebChannel} from '../adapters/channels/web-channel.js';
 import {WebSessions} from '../adapters/channels/web-sessions.js';
 import {createGoalRuntimeRoutes} from '../adapters/channels/web-routes-goal-runtime.js';
+import {availableRecoveryActions,deriveEvidenceRequirements,evaluateRunDisplayStatus,evaluateTaskDisplayStatus} from '../domain/goals/goal-recovery-policy.js';
 import {EventBus} from '../kernel/event-bus.js';
 import {redactSecrets} from '../kernel/dlp.js';
 import {resolveModel} from '../runtime/model-routing.js';
@@ -197,7 +198,18 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
   const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,csdnWriteProfiles:configuredCsdnWriteProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
   const controlPlaneRead=createGoalControlPlaneReader(host.db,workspace);
-  const routes:WebRouteModule[]=[createGoalRuntimeRoutes({
+  type GoalRouteOptions=Parameters<typeof createGoalRuntimeRoutes>[0]&{
+    recoverTask:typeof host.recoverTask;
+    resolveHumanReview:typeof host.resolveHumanReview;
+    verificationHistory:typeof host.verificationHistory;
+    recoveryHistory:typeof host.recoveryHistory;
+    taskHasExternalEffects:typeof host.taskHasExternalEffects;
+    evaluateTaskDisplayStatus:typeof evaluateTaskDisplayStatus;
+    evaluateRunDisplayStatus:typeof evaluateRunDisplayStatus;
+    availableRecoveryActions:typeof availableRecoveryActions;
+    deriveEvidenceRequirements:typeof deriveEvidenceRequirements;
+  };
+  const goalRouteOptions:GoalRouteOptions={
     port:host.port,
     store:host.store,
     chat:host.chat,
@@ -216,6 +228,15 @@ export async function startGoalApplication(workspace:string,webDir:string){
     resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
     pendingApprovals:()=>host.port.pendingApprovals(),
     resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),
+    recoverTask:host.recoverTask,
+    resolveHumanReview:host.resolveHumanReview,
+    verificationHistory:host.verificationHistory,
+    recoveryHistory:host.recoveryHistory,
+    taskHasExternalEffects:host.taskHasExternalEffects,
+    evaluateTaskDisplayStatus,
+    evaluateRunDisplayStatus,
+    availableRecoveryActions,
+    deriveEvidenceRequirements,
     modelHealth:()=>({chat:modelStatus('chat'),task:modelStatus('task')}),
     modelRetry:lane=>host.retryProvider(lane),
     sandboxPlacement:host.sandboxPlacement,
@@ -237,7 +258,8 @@ export async function startGoalApplication(workspace:string,webDir:string){
     isStopped:()=>host.port.isStopped(),
     emergencyStop:(s,n)=>host.port.emergencyStop(s,n),
     sanitize:redactSecrets,
-  })];
+  };
+  const routes:WebRouteModule[]=[createGoalRuntimeRoutes(goalRouteOptions)];
   emailIdentities=new SqliteGoalEmailIdentities(workspace);
   for(const account of settings.get().emails??[])emailIdentities.reserve(account);
   host.refresh();
