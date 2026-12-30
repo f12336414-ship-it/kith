@@ -9,8 +9,11 @@ import {
   findAdoptedGoal,
   matchesStateFilter,
   latestRunIssue,
+  latestFailedRunIssue,
+  runFailureDetails,
   extractEditableSchedule,
 } from '../web/goal-app-tasks.js';
+import { goalReasonText } from '../web/goal-user-panels.js';
 import { GoalLegacyReview } from '../dist/runtime/goal-legacy-review.js';
 import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
 import { HttpError } from '../dist/adapters/channels/web-http.js';
@@ -269,6 +272,39 @@ test('latestRunIssue surfaces paused and verification-blocked active runs and ig
   assert.deepEqual(issue.pills, ['执行已暂停', '验收未通过']);
   assert.ok(issue.details.some((d) => d.includes('已暂停')));
   assert.ok(issue.details.some((d) => d.includes('独立验收未通过')));
+});
+
+test('latestFailedRunIssue and runFailureDetails surface incident reasons for failed runs only', () => {
+  const snapshot = {
+    runs: [
+      {
+        id: 'r-fail',
+        goalId: 'g-x',
+        state: 'failed',
+        tasks: [
+          { id: 't-1', state: 'failed', incidents: [] },
+          { id: 't-2', state: 'cancelled', incidents: [] },
+        ],
+      },
+      { id: 'r-ok', goalId: 'g-ok', state: 'succeeded', tasks: [{ id: 't-ok', state: 'succeeded', incidents: [] }] },
+    ],
+    incidents: [
+      {
+        id: 'inc-1',
+        affectedTaskIds: ['t-1'],
+        evidence: { taskId: 't-1', code: 'goal_worker_tool_limit', detail: 'limit hit at 24 calls', at: 200 },
+      },
+    ],
+  };
+
+  assert.equal(latestFailedRunIssue(snapshot, 'g-ok'), null);
+  const issue = latestFailedRunIssue(snapshot, 'g-x');
+  assert.ok(issue);
+  assert.equal(issue.runId, 'r-fail');
+  assert.ok(issue.details[0].includes('超出工具调用上限'));
+  assert.ok(issue.details[0].includes('limit hit at 24 calls'));
+  assert.equal(runFailureDetails(snapshot, snapshot.runs[0]).length, 1);
+  assert.ok(goalReasonText('goal_worker_tool_limit').includes('工具调用上限'));
 });
 
 test('extractEditableSchedule and POST /goals/:id/revise handle daily schedule and full content edits', async () => {

@@ -120,6 +120,52 @@ export function humanCapability(cap) {
 const PLACEHOLDER_ACCEPTANCE = '原目标及验收条件需核实；历史记录不视为新执行证明';
 const TERMINAL_LEGACY_STATES = new Set(['done', 'completed', 'archived', 'cancelled', 'failed']);
 
+/** Extract structured failure reasons from incidents associated with failed tasks in a Run. */
+export function runFailureDetails(snapshot, run) {
+  if (!run || !Array.isArray(run.tasks)) return [];
+  const failedTasks = run.tasks.filter((t) => t && t.state === 'failed');
+  const failedIds = new Set(failedTasks.map((t) => t.id));
+  const seen = new Set();
+  const out = [];
+  const pushIncident = (taskId, inc) => {
+    if (!inc || !inc.evidence) return;
+    const code = String(inc.evidence.code ?? '');
+    const detail = String(inc.evidence.detail ?? '').trim();
+    const dedupe = inc.id ? `id:${inc.id}` : `${taskId}:${code}:${detail}`;
+    if (seen.has(dedupe)) return;
+    seen.add(dedupe);
+    out.push({ taskId, code, label: goalReasonText(code), detail, at: Number(inc.updatedAt ?? inc.evidence.at ?? 0) });
+  };
+  for (const t of failedTasks) {
+    for (const inc of t.incidents ?? []) pushIncident(t.id, inc);
+  }
+  for (const inc of snapshot?.incidents ?? []) {
+    if (!inc) continue;
+    const evTaskId = inc.evidence?.taskId;
+    if (evTaskId && failedIds.has(evTaskId)) {
+      pushIncident(evTaskId, inc);
+      continue;
+    }
+    const matched = (inc.affectedTaskIds ?? []).find((id) => failedIds.has(id));
+    if (matched) pushIncident(matched, inc);
+  }
+  return out.sort((a, b) => b.at - a.at);
+}
+
+/** Surface failure reasons when a Goal's newest Run ended in state='failed'. */
+export function latestFailedRunIssue(snapshot, goalId) {
+  const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId);
+  if (!run || run.state !== 'failed') return null;
+  const items = runFailureDetails(snapshot, run);
+  const details = items.length
+    ? [...new Set(items.map((item) => {
+        const suffix = item.detail && item.detail !== item.code ? `（${item.detail.slice(0, 180)}）` : '';
+        return `最近执行失败：${item.label}${suffix}`;
+      }))]
+    : ['最近一次执行未完成，请查看执行步骤详情。'];
+  return { runId: run.id, details };
+}
+
 /** Detect paused or verification-blocked status on a Goal's latest active/verifying Run. */
 export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
   const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
@@ -527,7 +573,10 @@ export function createTasksController(deps) {
       </header>
 
       ${actionButtons.length ? `<div class="task-detail-actions">${actionButtons.join('')}</div>` : ''}
-      ${runIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${runIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(runIssue.runId)}">查看卡点执行</button></div>` : ''}
+      ${runIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${runIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(runIssue.runId)}">查看卡点执行</button></div>` : (() => {
+        const failedIssue = latestFailedRunIssue(snapshot, g.id);
+        return failedIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${failedIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(failedIssue.runId)}">查看失败执行</button></div>` : '';
+      })()}
       ${alerts.length ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div>${alerts.map((a) => `<p>${esc(a)}</p>`).join('')}${occurrenceBudget(g)}</div>${occ && occ.state === 'blocked' && occ.reason !== 'goal_budget_exhausted' && g.state === 'active' ? btn('重试规划', 'retry-plan', JSON.stringify({ goalId: occ.goalId, key: occ.key })) : ''}</div>` : occurrenceBudget(g)}
 
       <div class="task-facts-grid">
@@ -634,6 +683,7 @@ export function createTasksController(deps) {
           ${r.tasks.map((t) => {
             const tv = (r.verifications ?? []).find((v) => v.subject === 'task' && v.id === t.id);
             const autoOpenObs = r.tasks.length <= 2;
+            const taskIncidents = runFailureDetails(snapshot, r).filter((i) => i.taskId === t.id);
             return `<li class="run-step" data-state="${esc(t.state)}">
               <span class="run-step-dot" aria-hidden="true"></span>
               <div class="run-step-body">
@@ -643,7 +693,7 @@ export function createTasksController(deps) {
                   ${t.blocker ? `<span class="task-mini-pill" data-tone="warn">${esc(blockers[t.blocker] ?? t.blocker)}</span>` : ''}
                 </div>
                 ${tv && tv.state === 'blocked' ? `<div class="task-callout compact" data-tone="warn"><div><p>验收阻塞：${esc(goalReasonText(tv.reason))}</p></div>${btn('重新验收', 'retry-verification', JSON.stringify({ subject: tv.subject, id: tv.id }))}</div>` : ''}
-                ${(t.incidents ?? []).map((i) => `<p class="task-step-incident">问题记录：${esc(i.suspectedLayer)} · ${esc(i.state)} · ${esc(goalReasonText(i.evidence.code))}</p>`).join('')}
+                ${taskIncidents.length ? taskIncidents.map((i) => `<p class="task-step-incident">失败原因：${esc(i.label)}${i.detail && i.detail !== i.code ? `（${esc(i.detail.slice(0, 220))}）` : ''}</p>`).join('') : (t.incidents ?? []).map((i) => `<p class="task-step-incident">问题记录：${esc(i.suspectedLayer)} · ${esc(i.state)} · ${esc(goalReasonText(i.evidence.code))}</p>`).join('')}
                 ${(t.artifacts ?? []).map((a) => `<p class="meta"><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/${encodeURIComponent(a.id)}">查看本次截图</a> · ${esc(a.target)}</p>`).join('')}
                 ${(t.attempts ?? []).map((a) => {
                   const obs = a.observation ? String(a.observation) : '';

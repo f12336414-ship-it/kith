@@ -7,7 +7,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
-import {GoalBrowserReader} from '../dist/adapters/browser/goal-browser-reader.js';
+import {GoalBrowserReader,sameSiteHost} from '../dist/adapters/browser/goal-browser-reader.js';
 import {SqliteGoalBrowserResources} from '../dist/adapters/storage/sqlite-goal-browser-resources.js';
 import {SqliteGoalResources} from '../dist/adapters/storage/sqlite-goal-resources.js';
 import {SqliteGoalKernel} from '../dist/adapters/storage/sqlite-goal-kernel.js';
@@ -18,6 +18,15 @@ import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
 import {bindGoalTool} from '../dist/runtime/goal-tool-boundary.js';
 import {goalRuleMatches} from '../dist/contracts/goal-authority-types.js';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+test('sameSiteHost allows same registrable root domain and rejects local/IP/spoofed hosts',()=>{
+  assert.equal(sameSiteHost('blog.csdn.net','bizapi.csdn.net'),true);
+  assert.equal(sameSiteHost('www.zhihu.com','static.zhihu.com'),true);
+  assert.equal(sameSiteHost('foo.bar.com.cn','api.bar.com.cn'),true);
+  assert.equal(sameSiteHost('a.com.cn','b.com.cn'),false);
+  assert.equal(sameSiteHost('127.0.0.1','127.0.0.1'),false);
+  assert.equal(sameSiteHost('localhost','localhost'),false);
+  assert.equal(sameSiteHost('x.com','x.com.evil'),false);
+});
 test('origin rule matches only canonical in-scope read URLs and explicit deny still covers writes',()=>{
   const rule={id:'1',capability:'browser.read',target:'https://x.com',targetMatch:'origin',maxRisk:'low',mode:'automatic'};
   assert.equal(goalRuleMatches(rule,{capability:'browser.read',target:'https://x.com/home',effect:'read'}),true);

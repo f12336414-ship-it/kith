@@ -9,6 +9,26 @@ const digest=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest(
 type Profile=GoalReviewedBrowserProfile;
 type TargetInfo={targetId:string;type:string;url:string};
 const isLocalEndpoint=(v:string)=>/^http:\/\/127\.0\.0\.1:\d+$/.test(v);
+const TWO_PART_SUFFIXES=new Set([
+  'com.cn','net.cn','org.cn','gov.cn','edu.cn',
+  'co.uk','org.uk','ac.uk',
+  'co.jp','ne.jp','or.jp',
+  'com.hk','com.tw','com.au','com.sg',
+]);
+const PASSIVE_ASSET_TYPES=new Set(['Stylesheet','Font','Image','Media']);
+function registrableDomain(host:string):string|null{
+  const h=host.trim().toLowerCase().replace(/\.+$/,'');
+  if(!h||h==='localhost'||h.endsWith('.localhost')||/^\d+\.\d+\.\d+\.\d+$/.test(h)||h.includes(':'))return null;
+  const parts=h.split('.');
+  if(parts.length<2)return null;
+  if(parts.length>=3&&TWO_PART_SUFFIXES.has(parts.slice(-2).join('.')))return parts.slice(-3).join('.');
+  return parts.slice(-2).join('.');
+}
+/** Return true when two non-local DNS hosts share the same registrable root domain. */
+export function sameSiteHost(hostA:string,hostB:string):boolean{
+  const rootA=registrableDomain(hostA),rootB=registrableDomain(hostB);
+  return !!rootA&&rootA===rootB;
+}
 async function browserIdentity(endpoint:string){
   if(!isLocalEndpoint(endpoint))throw Error('Only an owned loopback browser is admissible');
   const r=await fetch(endpoint+'/json/version',{signal:AbortSignal.timeout(3000),redirect:'error'});
@@ -121,6 +141,7 @@ export class GoalBrowserReader{
       const cdp=browser.session(attached.sessionId);
       const permitted=(target:string)=>urlFor(target,profile.origin)!==null&&(target===url||context.canReadTarget?.(target)===true)&&confirm()&&!signal.aborted;
       let filterFailed=false;
+      const profileHost=new URL(profile.origin).hostname;
       const resources=new Set([profile.origin,...profile.subresourceOrigins]);
       const inFlight=new Set<string>();
       let lastActivityAt=Date.now();
@@ -135,7 +156,8 @@ export class GoalBrowserReader{
         if(kind==='WebSocket'||kind==='EventSource')return;
         if(typeof event.requestId!=='string'||!req?.url)return;
         try{
-          if(resources.has(new URL(req.url).origin)){
+          const u=new URL(req.url);
+          if(resources.has(u.origin)||sameSiteHost(u.hostname,profileHost)){
             inFlight.add(event.requestId);
             lastActivityAt=Date.now();
           }
@@ -148,7 +170,8 @@ export class GoalBrowserReader{
         let allowed=false;
         try{
           const u=new URL(req.url),method=['GET','HEAD','OPTIONS'].includes(req.method);
-          allowed=method&&!signal.aborted&&confirm()&&(!u.username&&!u.password)&&(event.resourceType==='Document'?permitted(req.url):resources.has(u.origin));
+          const subOk=resources.has(u.origin)||sameSiteHost(u.hostname,profileHost)||(u.protocol==='https:'&&PASSIVE_ASSET_TYPES.has(String(event.resourceType??'')));
+          allowed=method&&!signal.aborted&&confirm()&&(!u.username&&!u.password)&&(event.resourceType==='Document'?permitted(req.url):subOk);
         }catch{}
         void cdp.send(allowed?'Fetch.continueRequest':'Fetch.failRequest',allowed?{requestId}:{requestId,errorReason:'BlockedByClient'}).catch(()=>{filterFailed=true;});
       });

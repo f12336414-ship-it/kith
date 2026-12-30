@@ -15,6 +15,7 @@ import { SqliteGoalChat } from '../dist/adapters/storage/sqlite-goal-chat.js';
 import { SqliteGoalEventInbox } from '../dist/adapters/storage/sqlite-goal-events-inbox.js';
 import { GoalEventPoller } from '../dist/runtime/goal-event-poller.js';
 import { GoalAuthorityService } from '../dist/runtime/goal-authority-service.js';
+import { GoalModelCoordinator } from '../dist/runtime/goal-model-coordinator.js';
 import { goalReasonText, scheduleText } from '../web/goal-user-panels.js';
 import { extractEditableSchedule } from '../web/goal-app-tasks.js';
 
@@ -354,7 +355,7 @@ test('native ACP allows read-only list_resources and read_resource while blockin
     const enc = new TextEncoder(), dec = new TextDecoder(), mode = 'permission-profile:kith_native';
     let out, buffer = '', stopped = false;
     const readable = new ReadableStream({ start(c) { out = c; } });
-    const send = (o) => out.enqueue(enc.encode(JSON.stringify(o) + '\n'));
+    const send = (o) => { if (!stopped) try { out.enqueue(enc.encode(JSON.stringify(o) + '\n')); } catch {} };
     const writable = new WritableStream({
       write(bytes) {
         buffer += dec.decode(bytes, { stream: true });
@@ -602,4 +603,109 @@ test('cross-goal goal.run.succeeded event triggers downstream goal and revise su
   assert.equal(schedInfo.editable, true);
   assert.equal(schedInfo.upstreamGoalId, 'g-x');
   assert.ok(scheduleText(port.getGoal('g-csdn-linked').definition).includes('上游目标完成后联动'));
+});
+
+test('native ACP soft-denies tool calls at budget limit and classifies hard overrun with explicit code', async () => {
+  const runScenario = async (requestedCalls) => {
+    const enc = new TextEncoder(), dec = new TextDecoder(), mode = 'permission-profile:kith_native';
+    let out, buffer = '', stopped = false, realToolInvocations = 0;
+    const readable = new ReadableStream({ start(c) { out = c; } });
+    const send = (o) => { if (!stopped) try { out.enqueue(enc.encode(JSON.stringify(o) + '\n')); } catch {} };
+    const toolReplies = [];
+    const writable = new WritableStream({
+      write(bytes) {
+        buffer += dec.decode(bytes, { stream: true });
+        for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+          const m = JSON.parse(buffer.slice(0, end));
+          buffer = buffer.slice(end + 1);
+          if (m.id === undefined) continue;
+          if (m.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === 'session/new') {
+            send({
+              jsonrpc: '2.0', id: m.id,
+              result: {
+                sessionId: 's',
+                configOptions: [
+                  { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: mode, options: [{ value: mode, name: mode }] },
+                  { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'test', options: [{ value: 'test', name: 'test' }] },
+                ],
+              },
+            });
+          } else if (m.method === 'session/prompt') {
+            (async () => {
+              for (let i = 0; i < requestedCalls; i++) {
+                const reply = await mcpRef({ jsonrpc: '2.0', id: 100 + i, method: 'tools/call', params: { name: 'demo_read', arguments: {} } }, new AbortController().signal);
+                toolReplies.push(reply);
+              }
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"ok":true}' } } } });
+              send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+            })();
+          }
+        }
+      },
+    });
+    let mcpRef;
+    const provider = new GoalNativeAcpProvider(testPin, 't-budget', (services) => {
+      mcpRef = services.mcp;
+      return {
+        open: async () => ({
+          readable, writable, exited: new Promise(() => {}), requiredMode: mode, cwd: '/work',
+          mcpServers: [], authMethod: '', diagnostic: () => '',
+          stop: async () => { if (!stopped) { stopped = true; try { out.close(); } catch {} } },
+        }),
+      };
+    }, () => true);
+    const tool = { name: 'demo_read', description: 'read', inputSchema: { type: 'object', properties: {} }, invoke: async () => { realToolInvocations++; return { data: 'ok' }; } };
+    try {
+      const res = await provider.prompt('check', [tool], { steps: 1, outputTokens: 100, toolCalls: 1 }, new AbortController().signal);
+      return { res, realToolInvocations, toolReplies };
+    } finally {
+      await provider.stop();
+    }
+  };
+
+  // Soft budget denial at call #2: returns budget_exhausted without calling real tool again, and still finishes cleanly.
+  const soft = await runScenario(2);
+  assert.equal(soft.res.stopReason, 'stop');
+  assert.equal(soft.realToolInvocations, 1);
+  assert.match(soft.toolReplies[1].result.content[0].text, /tool_call_budget_exhausted_finalize_now/);
+
+  // Hard overrun past limit + grace (1 + 4 = 5): aborts with explicit goal_worker_tool_limit error.
+  await assert.rejects(
+    runScenario(7),
+    (e) => e instanceof GoalModelOutputError && e.message === 'goal_worker_tool_limit',
+  );
+});
+
+test('GoalModelCoordinator deterministically normalizes read_only maxAttempts>=2 and possible_write maxAttempts=1', async () => {
+  const coordinator = new GoalModelCoordinator({
+    model: () => ({
+      pin: testPin,
+      stop: async () => ({ confirmed: true, evidence: 'ok' }),
+      prompt: async () => ({
+        text: JSON.stringify({
+          tasks: [
+            { key: 'r1', objective: 'read', acceptance: ['ok'], capabilities: ['goal.compute'], dependsOn: [], effectRisk: 'read_only', maxAttempts: 1 },
+            { key: 'w1', objective: 'write', acceptance: ['ok'], capabilities: ['csdn.publish'], dependsOn: ['r1'], effectRisk: 'possible_write', maxAttempts: 3 },
+          ],
+        }),
+        stopReason: 'stop', modelSteps: 1, toolCalls: 0, inputTokens: 1, outputTokens: 1, durationMs: 1,
+      }),
+    }),
+    candidates: () => [{ capabilities: ['goal.compute'], readOnly: true }, { capabilities: ['csdn.publish'], readOnly: false }],
+    evidence: () => null,
+    writeAllowed: () => true,
+  });
+  const tasks = await coordinator.plan({
+    occurrence: { goalId: 'g', goalRevision: 1, key: 'k', triggerId: 'manual', at: 1, state: 'planning', reason: null },
+    definition: {
+      id: 'g', kind: 'once', title: 't', objective: 'o', acceptance: ['ok'], constraints: [],
+      authorizationRef: 'auth:g', requiredCapabilities: ['goal.compute', 'csdn.publish'], triggerSpec: null,
+    },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.ok(tasks);
+  assert.equal(tasks.find((t) => t.key === 'r1')?.maxAttempts, 2);
+  assert.equal(tasks.find((t) => t.key === 'w1')?.maxAttempts, 1);
 });

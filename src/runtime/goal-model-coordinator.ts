@@ -88,7 +88,10 @@ export class GoalModelCoordinator{
       (t.effectRisk === 'possible_write' && !this.d.writeAllowed?.(input, t))
     );
     if (invalidTask) return null;
-    return tasks;
+    return tasks.map((t) => ({
+      ...t,
+      maxAttempts: t.effectRisk === 'possible_write' ? 1 : Math.max(t.maxAttempts, 2),
+    }));
   }
   async verify(input:GoalVerificationInput):Promise<string|null>{
     return (await this.verifyDetailed(input)).evidence;
