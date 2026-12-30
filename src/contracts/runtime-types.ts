@@ -2,9 +2,17 @@ export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 export interface ApprovalRecord {
   id: string;
   taskId: string;
+  attemptId?: string;
   toolName: string;
   title: string;
   rawInputJson?: string;
+  actionDigest?: string;
+  rule?: string;
+  targetKey?: string;
+  explanationJson?: string;
+  expiresAt?: string;
+  consumedAt?: string;
+  consumedAttemptId?: string;
   status: ApprovalStatus;
   decisionReason?: string;
   createdAt: string;

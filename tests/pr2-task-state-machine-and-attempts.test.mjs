@@ -950,8 +950,8 @@ test('Invariant 7: lossless v31 -> v33 and production 7a74fe9 v32 (without exter
 
     const store = createSqliteStorage(dbPath, ws);
     try {
-      assert.equal(store.getSchemaVersion(), 33);
-      assert.equal(LATEST_SCHEMA_VERSION, 33);
+      assert.ok(store.getSchemaVersion() >= 33);
+      assert.equal(store.getSchemaVersion(), LATEST_SCHEMA_VERSION);
     } finally {
       store.close();
     }
@@ -1044,7 +1044,8 @@ test('Invariant 7: lossless v31 -> v33 and production 7a74fe9 v32 (without exter
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, undefined, { lifecycle }, lifecycle);
     const inspect = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      assert.equal(store.getSchemaVersion(), 33);
+      assert.ok(store.getSchemaVersion() >= 33);
+      assert.equal(store.getSchemaVersion(), LATEST_SCHEMA_VERSION);
 
       // 1. external_action_locks built & backfilled, 0 deleted external_actions
       assert.ok(inspect.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_action_locks'").get());

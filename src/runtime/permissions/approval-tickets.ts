@@ -23,6 +23,46 @@ function pickSchemaKeys(tool: string, raw: Record<string, unknown>): Record<stri
   return out;
 }
 
+function canonicalInputForRequest(req: PermissionRequest, workspaceDir?: string): unknown {
+  const tool = internalToolName(req.toolName);
+  if (!tool || !req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) {
+    return req.rawInput;
+  }
+  const raw = req.rawInput as Record<string, unknown>;
+  const input = pickSchemaKeys(tool, raw);
+  if (tool === 'kith_sandbox_exec') {
+    const workDir = typeof input.workDir === 'string' ? input.workDir : undefined;
+    return {
+      ...input,
+      workDir: workspaceDir ? resolveSafeSandboxWorkDir(workspaceDir, workDir, 'sandbox/tool-exec') : workDir,
+      allowNetwork: Boolean(input.allowNetwork),
+    };
+  }
+  if (tool === 'kith_sandbox_provision') {
+    return { ...input, setAsDefault: input.setAsDefault !== false };
+  }
+  return input;
+}
+
+export function canonicalApprovalDigest(
+  toolName: string,
+  rule: string,
+  targetKey: string,
+  req: PermissionRequest,
+  workspaceDir?: string,
+): string | undefined {
+  if (req.rawInput === undefined) return undefined;
+  let canonicalInput: unknown;
+  try {
+    canonicalInput = canonicalInputForRequest(req, workspaceDir);
+  } catch {
+    return undefined;
+  }
+  return createHash('sha256')
+    .update(stableJson({ toolName, rule, targetKey, input: canonicalInput }))
+    .digest('hex');
+}
+
 // One provider preflight may authorize exactly one matching internal invocation.
 export class ApprovalTickets {
   private readonly tickets = new Map<string, Array<{expires: number; approvalId: string}>>();
@@ -38,20 +78,11 @@ export class ApprovalTickets {
   key(taskId: string, req: PermissionRequest): string | undefined {
     const tool = internalToolName(req.toolName);
     if (!tool || !req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) return undefined;
-    const raw = req.rawInput as Record<string, unknown>;
-    let input = pickSchemaKeys(tool, raw);
-    if (tool === 'kith_sandbox_exec') {
-      const workDir = typeof input.workDir === 'string' ? input.workDir : undefined;
-      try {
-        input = {
-          ...input, workDir: this.workspaceDir ? resolveSafeSandboxWorkDir(this.workspaceDir, workDir, 'sandbox/tool-exec') : workDir,
-          allowNetwork: Boolean(input.allowNetwork),
-        };
-      } catch {
-        return undefined;
-      }
-    } else if (tool === 'kith_sandbox_provision') {
-      input = { ...input, setAsDefault: input.setAsDefault !== false };
+    let input: unknown;
+    try {
+      input = canonicalInputForRequest(req, this.workspaceDir);
+    } catch {
+      return undefined;
     }
     return `${taskId}\0${tool}\0${createHash('sha256').update(stableJson(input)).digest('hex')}`;
   }

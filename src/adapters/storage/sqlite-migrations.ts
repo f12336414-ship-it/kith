@@ -15,6 +15,7 @@ import { applyExactMailConstraintMigration } from './sqlite-v28-schema.js'; impo
 import { applyPlanAcceptanceCriteriaMigration } from './sqlite-v30-schema.js'; import { applyWorkerProfilesMigration } from './sqlite-v31-schema.js';
 import { applyTrustedExternalActionDedupMigration } from './sqlite-v32-schema.js';
 import { applyTaskLifecycleV33Migration } from './sqlite-v33-schema.js';
+import { applyDurableApprovalsV34Migration } from './sqlite-v34-schema.js';
 interface MigrationContext {
   projectSlug: (name: string) => string;
   readArtifact?: (path: string) => string | null;
@@ -256,6 +257,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 28, name: 'exact_mail_execution_constraint_target', apply: applyExactMailConstraintMigration }, { version: 29, name: 'exact_policy_constraint_target', apply: applyExactPolicyConstraintMigration }, { version: 30, name: 'plan_acceptance_criteria', apply: applyPlanAcceptanceCriteriaMigration }, { version: 31, name: 'worker_profiles_and_history', apply: applyWorkerProfilesMigration },
   { version: 32, name: 'trusted_external_action_dedup', apply: applyTrustedExternalActionDedupMigration },
   { version: 33, name: 'task_state_machine_and_attempts', apply: applyTaskLifecycleV33Migration },
+  { version: 34, name: 'durable_approvals_and_admission', apply: applyDurableApprovalsV34Migration },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 export function getSchemaVersion(db: DatabaseSync): number {

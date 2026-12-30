@@ -69,6 +69,17 @@ export type TaskTransitionEvent =
       expectedVersion?: number;
     }
   | {
+      type: 'SUSPEND_APPROVAL_ON_RESTART';
+      recovery: true;
+      expectedVersion?: number;
+    }
+  | {
+      type: 'REQUEUE_FROM_APPROVAL';
+      approvalId: string;
+      recovery?: boolean;
+      expectedVersion?: number;
+    }
+  | {
       type: 'PAUSE_FOR_REVIEW';
       reason: TaskHumanCheckReason;
       attemptId?: string;

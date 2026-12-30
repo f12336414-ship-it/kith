@@ -594,7 +594,8 @@ test('An unrelated worker cannot release an active or confirmed reservation', as
   const specs = createInternalToolSpecs(handlers, { workspaceDir: h.ws, run: (...args) => gate.runTaskTool(...args) });
   const off = h.bus.on('task.approval_needed', ev => gate.resolve(ev.approvalId, 'approved'));
   t.after(off);
-  h.dispatch('first');
+  const first = h.dispatch('first');
+  await until(() => h.store.tasks.getById(first.id).receipt);
   const second = h.dispatch('next');
   await until(() => h.store.tasks.getById(second.id).receipt);
   assert.equal(changed.updated, false);

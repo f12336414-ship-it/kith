@@ -98,7 +98,9 @@ export function bootP0Harness(ws, opts = {}) {
     const lifecycle = new TaskLifecycleService(store.tasks);
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, opts.pinModel, {
       workstreams: store.workstreams,
+      actionRepo: store.actions,
       schedulerControl: store.schedulerControl,
+      locks,
       lifecycle,
     });
     const proactive = new ProactiveEngine(store.proactive, mem, notifier, bus, undefined, undefined, isStopped);
@@ -209,7 +211,8 @@ export function bootP0Harness(ws, opts = {}) {
     taskCompletion.start();
 
     taskLane = new TaskLaneManager({
-      workspaceDir: ws, taskRepo: store.tasks, lifecycle, approvalRepo: store.approvals, locks, workerProfiles: store.workers,
+      workspaceDir: ws, taskRepo: store.tasks, lifecycle, approvalRepo: store.approvals, actionRepo: store.actions, locks, workerProfiles: store.workers,
+      maxPausedSessions: opts.maxPausedSessions,
       admission:opts.admission, scheduledTaskState:task=>scheduledTaskState(task,{events:store.events,monitors:store.monitors}), schedulerControl: store.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
       engine, sandbox, capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) },
       externalMcps: { getServersForLane: () => [], listConfigs: () => [] },

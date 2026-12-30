@@ -1,42 +1,34 @@
 import { requiresPlanBinding } from './worker-authority.js';
 import { type Grant, type InternalToolName } from '../../contracts/permissions.js';
 import { ApprovalQueue, decisionEntry } from './approval-queue.js';
+import {
+  findDurableUnconsumedApproval,
+  runApprovalPrompt,
+  type ActiveTaskContext,
+  type ApprovalAdmissionHooks,
+} from './approval-prompt.js';
+export type { ActiveTaskContext, ApprovalAdmissionHooks };
 import { PermissionSession, type PermissionServices } from './permission-session.js';
 import { approvalToolName } from './approval-title.js';
 import { targetKey } from './permission-match.js';
 import { canonicalMailRequest, prepareMailPermit } from './mail-approval.js';
 import type { MailSendPermit } from '../../contracts/mail-mandates.js';
 import { redactJson } from '../../kernel/dlp.js';
-import { ApprovalTickets } from './approval-tickets.js';
-import { setTimeout as delay } from 'node:timers/promises';
+import { ApprovalTickets, canonicalApprovalDigest } from './approval-tickets.js';
 import type { EventBusPort } from '../../contracts/events.js';
 import type { ApprovalRepo, NotifierPort, SchedulerControlState, TaskRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
-import { TaskTransitionError } from '../../contracts/task-lifecycle.js';
 import type { PermissionDecision, PermissionRequest, TaskRecord } from '../../contracts/types.js';
-import { type PermissionVerdict, internalToolName } from './permission-policy.js';
+import { internalToolName } from './permission-policy.js';
 import { ResourceLockManager } from '../tasks/resource-lock.js';
 import { TaskLifecycleService } from '../tasks/task-lifecycle-service.js';
-import type { TaskPlatforms } from '../tasks/task-platforms.js';
-export interface ActiveTaskContext {
-  platforms?: TaskPlatforms;
-  task: TaskRecord;
-  attemptId?: string;
-  resourceKeys: string[];
-  traceEvents: Array<Record<string, unknown>>;
-  allowedWriteRoots?: readonly string[];
-  cwd?: string;
-  signal?: AbortSignal;
-  acceptingTools?: boolean;
-  trustedBrowserServers?: ReadonlySet<string>;
-  trustedMemoryTools?: ReadonlySet<string>;
-  onLocksReleased: () => void;
-}
+
 const ALLOW_OPTIONS = [
   { optionId: 'allow', kind: 'allow_once', name: 'Allow once' },
   { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
 ];
 const cancelled = (reason: string): PermissionDecision => ({ outcome: 'cancelled', reason });
+
 export class TaskApprovalGate {
   private readonly lifecycle: TaskLifecycleService;
   private readonly queue: ApprovalQueue;
@@ -44,12 +36,14 @@ export class TaskApprovalGate {
   private readonly turns = new Map<string, Promise<void>>();
   private readonly tickets: ApprovalTickets;
   private activeTaskLookup?: (taskId: string) => ActiveTaskContext | undefined;
+  private admissionHooks?: ApprovalAdmissionHooks;
   private getControlState?: () => SchedulerControlState;
   private isStopping?: () => boolean;
   private disposed = false;
+
   constructor(
     private readonly taskRepo: TaskRepo,
-    approvalRepo: ApprovalRepo,
+    private readonly approvalRepo: ApprovalRepo,
     private readonly locks: ResourceLockManager,
     notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
@@ -63,16 +57,24 @@ export class TaskApprovalGate {
     this.queue = new ApprovalQueue(approvalRepo, eventBus, notifier, workspaceDir, services.journal, services.recordChatNotice);
     this.session = new PermissionSession(services);
   }
+
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void { this.activeTaskLookup = lookup; }
-  bindSchedulerControl(getControlState: () => SchedulerControlState, isStopping: () => boolean): void {
-    this.getControlState = getControlState; this.isStopping = isStopping;
+  bindAdmissionHooks(hooks: ApprovalAdmissionHooks): void {
+    this.admissionHooks = hooks;
+    if (hooks.onColdResolved) this.queue.setColdResolvedHandler(hooks.onColdResolved);
   }
+  bindSchedulerControl(getControlState: () => SchedulerControlState, isStopping: () => boolean): void {
+    this.getControlState = getControlState;
+    this.isStopping = isStopping;
+  }
+
   getTaskSignal(taskId: string | undefined, attemptId?: string): AbortSignal | undefined {
     const active = taskId ? this.activeTaskLookup?.(taskId) : undefined;
     if (!active || (attemptId && active.attemptId && active.attemptId !== attemptId)) return undefined;
     const effective = attemptId && !active.attemptId ? { ...active, attemptId } : active;
     return this.isAvailable(effective) ? active.signal : undefined;
   }
+
   async runTaskTool(id: string, tool: InternalToolName, input: Record<string, unknown>,
     run: (signal: AbortSignal) => Promise<unknown>, attemptId?: string): Promise<unknown> {
     const signal = this.getTaskSignal(id, attemptId);
@@ -87,17 +89,21 @@ export class TaskApprovalGate {
       return result;
     } finally { resultApproval.release?.(); }
   }
+
   async waitForTaskTools(taskId: string): Promise<void> { await this.turns.get(taskId); }
+
   async approveDesktop(active: ActiveTaskContext, servers: string[]): Promise<boolean> {
     if (!this.isAvailable(active) || !active.task.sideEffect) return false;
     const req: PermissionRequest = { sessionId: active.task.id, toolName: 'desktop_mcp_mount', title: '授权本次任务查看和操作桌面', rawInput: { servers }, options: ALLOW_OPTIONS };
     return this.admit(active, req, 'execute', '允许本次任务通过 ' + servers.join(', ') + ' 读取屏幕并操作鼠标和键盘？');
   }
+
   async approveSiteCredentials(active: ActiveTaskContext, sites: string[]): Promise<boolean> {
     if (!this.isAvailable(active) || !active.task.sideEffect) return false;
     const req: PermissionRequest = { sessionId: active.task.id, toolName: 'site_credential_mount', title: '授权本次任务使用受管站点凭据', rawInput: { sites }, options: ALLOW_OPTIONS };
     return this.admit(active, req, 'execute', '允许本次任务按最小权限临时注入 ' + sites.join(', ') + ' 的托管令牌（仅限本次任务子进程，不写入对话或数据库）？');
   }
+
   async extendBudget(active: ActiveTaskContext, used: number, extra: number, context: string): Promise<boolean> {
     const release = await this.enter(active.task.id);
     try {
@@ -107,6 +113,7 @@ export class TaskApprovalGate {
       return await this.admit(active, req, 'budget', reason);
     } finally { release(); }
   }
+
   async authorizeToolCall(
     taskId: string | undefined, toolName: string, input: Record<string, unknown>, attemptId?: string
   ): Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }> {
@@ -128,6 +135,7 @@ export class TaskApprovalGate {
       return { approved: true, release, ...(bind ? { mailPermit: bind(receipt) } : {}), completed: () => { active.traceEvents.push({ step: 'tool_executed', toolName: tool }); } };
     } finally { if (!authorized) release(); }
   }
+
   async requestPermission(
     task: TaskRecord, resourceKeys: string[], req: PermissionRequest,
     traceEvents: Array<Record<string, unknown>>, onLocksReleased: () => void,
@@ -143,19 +151,29 @@ export class TaskApprovalGate {
       return { outcome: 'selected', optionId: allow.optionId };
     } finally { release(); }
   }
+
   listPending() { return this.queue.listPending(); }
+
   resolve(id: string, decision: 'approved' | 'denied', reason?: string, grant?: Grant): ApprovalRecord | null {
     if (decision === 'approved' && (this.isStopping?.() || this.getControlState?.().state === 'stopped')) {
       throw new Error('系统处于急停状态，旧审批不可放行；请先恢复自动运行。');
     }
     return this.queue.resolve(id, decision, reason, grant);
   }
+
   clearGrants(taskId?: string): void { this.tickets.clear(taskId); }
   cancelForTask(taskId: string): void { this.tickets.clear(taskId); this.queue.clear(taskId); }
+  detachForShutdown(): void {
+    this.disposed = true;
+    this.tickets.clear();
+    this.queue.detachAll();
+  }
   dispose(): void {
     this.disposed = true;
-    this.tickets.clear(); this.queue.clear();
+    this.tickets.clear();
+    this.queue.clear();
   }
+
   private async enter(taskId: string): Promise<() => void> {
     const previous = this.turns.get(taskId) ?? Promise.resolve();
     let unlock!: () => void;
@@ -165,10 +183,12 @@ export class TaskApprovalGate {
     await previous;
     return () => { if (this.turns.get(taskId) === tail) this.turns.delete(taskId); unlock(); };
   }
+
   isTaskPlanActive(task: TaskRecord): boolean {
     if (!requiresPlanBinding(task)) return true;
     try { return this.services.isTaskPlanActive?.(task) === true; } catch { return false; }
   }
+
   private isAvailable(active: ActiveTaskContext): boolean {
     const live = this.activeTaskLookup?.(active.task.id);
     if (this.disposed || this.isStopping?.() || active.signal?.aborted || active.acceptingTools === false || live?.acceptingTools === false) return false;
@@ -181,12 +201,14 @@ export class TaskApprovalGate {
     if (active.attemptId && persisted.activeAttemptId !== active.attemptId) return false;
     return true;
   }
+
   private evaluate(active: ActiveTaskContext, req: PermissionRequest, excludeMailReservation?: string) {
     const { task, allowedWriteRoots, cwd } = active;
     return this.session.evaluate(task, req, { allowedWriteRoots, cwd,
       workspaceDir: this.workspaceDir, canonicalizePath: this.canonicalizePath,
       trustedBrowserServers: active.trustedBrowserServers, trustedMemoryTools: active.trustedMemoryTools }, excludeMailReservation);
   }
+
   private async admit(active: ActiveTaskContext, req: PermissionRequest,
     phase: 'provider' | 'execute' | 'budget', details?: string, approvedOnce?: (id: string) => void, denied?: (reason: string) => void): Promise<boolean> {
     const { task, traceEvents } = active;
@@ -204,42 +226,64 @@ export class TaskApprovalGate {
     if (rule !== 'read' && rule !== 'action' && decision !== 'ask' && !(decision === 'allow' && phase === 'provider' && tool)) {
       this.services.journal?.append(decisionEntry(task.id, verdict));
     }
-    const event = { toolCallId: req.toolCallId, toolName: approvalToolName(req), kind: req.kind, phase, scopeId: task.scopeId, decision, rule, source };
+    const toolLabel = approvalToolName(req);
+    const event = { toolCallId: req.toolCallId, toolName: toolLabel, kind: req.kind, phase, scopeId: task.scopeId, decision, rule, source };
     if (decision === 'redirect' || decision === 'deny') {
       denied?.((tool === 'kith_send_email' ? '' : 'Tool approval denied: ') + source + ': ' + (reason ?? verdict.detail));
       traceEvents.push({ step: 'permission_auto_denied', ...event, reason });
       return false;
     }
+    const attemptId = active.attemptId ?? this.taskRepo.getById(task.id)?.activeAttemptId;
     if (decision === 'ask') {
-      // A single approval is only meaningful when the owner can see the actual parameters.
       if (req.rawInput === undefined || redactJson(req.rawInput) !== JSON.stringify(req.rawInput)) {
         denied?.('DENY_SYSTEM: 无法呈现完整未脱敏操作参数');
         this.services.journal?.append(decisionEntry(task.id, { ...verdict, decision: 'deny', source: 'DENY_SYSTEM', detail: '无法呈现完整未脱敏操作参数' }));
         traceEvents.push({ step: 'permission_auto_denied', ...event, decision: 'deny', reason: '无法核对完整操作' });
         return false;
       }
+      const tKey = targetKey(verdict.facts);
+      const digest = canonicalApprovalDigest(toolLabel, rule, tKey, req, this.workspaceDir);
       const key = tool && this.tickets.key(task.id, req);
       let receiptId = phase === 'execute' && key ? this.tickets.consumeReceipt(key) : undefined;
       if (!receiptId) {
-        if (await this.prompt(active, req, details ?? reason!, verdict, id => { receiptId = id; }) !== 'approved' || !this.isAvailable(active)) {
+        receiptId = findDurableUnconsumedApproval(this.approvalRepo, task.id, req, rule, tKey, digest, attemptId);
+        if (receiptId) traceEvents.push({ step: 'approval_reused_once', approvalId: receiptId, toolName: toolLabel });
+      }
+      let keepTicketForExecute = phase === 'provider' && Boolean(key);
+      if (!receiptId) {
+        const answer = await runApprovalPrompt({
+          lifecycle: this.lifecycle, queue: this.queue, locks: this.locks, eventBus: this.eventBus,
+          isDisposed: () => this.disposed, isAvailable: (a) => this.isAvailable(a),
+          getAttemptId: (a) => a.attemptId ?? this.taskRepo.getById(a.task.id)?.activeAttemptId,
+          getPrefix: (id, r) => r.toolName === 'task_budget' ? '' : this.activeTaskLookup?.(id)?.platforms?.prefix() ?? '',
+          admissionHooks: this.admissionHooks,
+        }, active, req, details ?? reason!, verdict, digest, tKey, id => { receiptId = id; });
+        if (answer !== 'approved' || !this.isAvailable(active)) {
           traceEvents.push({ step: 'permission_refused', ...event });
           return false;
         }
         const current = this.evaluate(active, req);
-        if (current.decision === 'deny' || current.decision === 'redirect' ||
-            current.rule !== rule || targetKey(current.facts) !== targetKey(verdict.facts)) {
+        if (current.decision === 'deny' || current.decision === 'redirect' || current.rule !== rule || targetKey(current.facts) !== tKey) {
           this.services.journal?.append(decisionEntry(task.id, current));
           traceEvents.push({ step: 'permission_auto_denied', ...event, decision: 'deny', reason: '等待期间审批策略已收紧' });
           return false;
         }
-        if (phase === 'provider' && key && current.decision === 'ask') this.tickets.issue(key, receiptId);
+        keepTicketForExecute = phase === 'provider' && Boolean(key) && current.decision === 'ask';
+      }
+      if (keepTicketForExecute && key) {
+        this.tickets.issue(key, receiptId);
+      } else if (receiptId && this.approvalRepo.consumeApproved) {
+        if (!attemptId || !this.approvalRepo.consumeApproved(receiptId, task.id, attemptId)) {
+          denied?.('Approval receipt already consumed or expired.');
+          traceEvents.push({ step: 'permission_refused', ...event, reason: 'approval_consumed' });
+          return false;
+        }
       }
       if (receiptId) approvedOnce?.(receiptId);
     } else if (phase !== 'provider' || !tool) {
       traceEvents.push({ step: 'permission_auto_approved', ...event });
     }
     if (effect && (phase === 'execute' || !tool)) {
-      const attemptId = active.attemptId ?? this.taskRepo.getById(task.id)?.activeAttemptId;
       if (!this.lifecycle.markSideEffect(task.id, attemptId)) {
         denied?.('Stale or inactive task attempt.');
         traceEvents.push({ step: 'permission_refused', ...event, reason: 'stale_attempt' });
@@ -248,46 +292,9 @@ export class TaskApprovalGate {
     }
     return true;
   }
+
   private deny(req: PermissionRequest): PermissionDecision {
     const reject = req.options.find((o) => o.kind === 'reject_once');
     return reject ? { outcome: 'selected', optionId: reject.optionId } : cancelled('Denied by approval gate.');
-  }
-  private async prompt(active: ActiveTaskContext, req: PermissionRequest, reason: string, verdict: PermissionVerdict, receipt: (id: string) => void): Promise<'approved' | 'denied'> {
-    const { task, signal } = active;
-    if (!this.isAvailable(active)) return 'denied';
-    const attemptId = active.attemptId ?? this.taskRepo.getById(task.id)?.activeAttemptId;
-    if (!attemptId) return 'denied';
-    try { this.lifecycle.requestApproval(task.id, attemptId); }
-    catch (err) { if (err instanceof TaskTransitionError) return 'denied'; throw err; }
-    const prefix = req.toolName === 'task_budget' ? '' : this.activeTaskLookup?.(task.id)?.platforms?.prefix() ?? '';
-    const { id: approvalId, toolName, title, announce, answer } = this.queue.create(task, req, verdict, reason, prefix);
-    receipt(approvalId);
-    const onAbort = () => this.queue.cancel(approvalId, 'Task cancelled');
-    try {
-      signal?.addEventListener('abort', onAbort, { once: true });
-      this.locks.releaseAll(task.id);
-      active.traceEvents.push({ step: 'approval_paused', approvalId, toolName, reason, rule: verdict.rule, scopeId: task.scopeId });
-      this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'waiting_approval', summary: `Awaiting approval ${title}` });
-      announce();
-      active.onLocksReleased();
-      const decision = await answer;
-      while (this.isAvailable(active)) {
-        if (this.locks.acquire(task.id, active.resourceKeys).acquired) {
-          try { this.lifecycle.resumeFromApproval(task.id, attemptId); }
-          catch (err) {
-            this.locks.releaseAll(task.id);
-            if (err instanceof TaskTransitionError) return 'denied';
-            throw err;
-          }
-          this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'running', summary: `Approval ${decision}; resumed.` });
-          return decision;
-        }
-        await delay(40, undefined, { signal }).catch(() => undefined);
-      }
-      return 'denied';
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
-      this.queue.cancel(approvalId, 'Approval interrupted');
-    }
   }
 }

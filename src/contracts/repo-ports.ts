@@ -97,9 +97,13 @@ export interface TaskRepo {
 export interface ApprovalRepo {
   create(record: ApprovalRecord): void;
   getById(id: string): ApprovalRecord | null;
+  listByTask?(taskId: string): ApprovalRecord[];
   listPending(): ApprovalRecord[];
   listAll(limit?: number): ApprovalRecord[];
   resolve(id: string, status: ApprovalStatus, reason?: string): ApprovalRecord | null;
+  findUnconsumedApproved?(taskId: string, toolName: string, actionDigest: string, nowIso?: string): ApprovalRecord | null;
+  consumeApproved?(id: string, taskId: string, attemptId: string, nowIso?: string): boolean;
+  markConsumed?(id: string, attemptId?: string, nowIso?: string): boolean;
 }
 
 export interface ResourceLockRepo {
@@ -202,26 +206,11 @@ export interface ArchivePort {
 }
 
 export interface WorkstreamMetaRow {
-  slug: string;
-  workId?: string;
-  title: string;
-  status: string;
-  autonomy: string;
-  controlRevision?: number;
-  bodyRevision?: string;
-  waitFor?: string;
-  waitReason?: string;
-  monitor?: string;
-  monitorIntervalSec: number;
-  monitorNetwork: boolean;
-  maxTurnsPerBurst: number;
-  platforms: string[];
-  browserProfile?: string;
-  cadence: string;
-  artifactDir?: string;
-  skillIds: string[];
-  keywords: string[];
-  updatedAt: string;
+  slug: string; workId?: string; title: string; status: string; autonomy: string;
+  controlRevision?: number; bodyRevision?: string; waitFor?: string; waitReason?: string;
+  monitor?: string; monitorIntervalSec: number; monitorNetwork: boolean; maxTurnsPerBurst: number;
+  platforms: string[]; browserProfile?: string; cadence: string; artifactDir?: string;
+  skillIds: string[]; keywords: string[]; updatedAt: string;
 }
 
 export interface WorkstreamRuns {

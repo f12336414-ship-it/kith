@@ -45,7 +45,11 @@ export function taskPin(task: TaskRecord): ModelPin | undefined {
   try { return JSON.parse(task.payloadJson)._model; } catch { return undefined; }
 }
 
-export function modelAdmission(catalog: ModelCatalog, task: TaskRecord, active: Iterable<{ task: TaskRecord }>) {
+export function modelAdmission(
+  catalog: ModelCatalog,
+  task: TaskRecord,
+  active: Iterable<{ task: TaskRecord; phase?: 'running' | 'paused_approval' | 'resuming_approval' }>,
+) {
   if (task.kind === 'system-sandbox') return 'ready';
   const pin = workerTaskModelPin(task);
   if (!pin) {
@@ -56,6 +60,10 @@ export function modelAdmission(catalog: ModelCatalog, task: TaskRecord, active: 
   if (!target || target.version !== pin.version || (pin.model ? !target.models.includes(pin.model) : target.kind !== 'acp')) return 'review';
   let used = 0;
   for (const item of active) {
+    if (item.task.id === task.id) continue;
+    // Stateless API connections hold no upstream socket during approval pause;
+    // stateful ACP connections keep a live subprocess open and continue consuming maxTasks.
+    if (item.phase && item.phase !== 'running' && target.kind !== 'acp') continue;
     if (taskPin(item.task)?.connectionId === pin.connectionId && ++used >= target.maxTasks) return 'wait';
   }
   return 'ready';

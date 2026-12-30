@@ -4,20 +4,23 @@ import { createHash, randomUUID } from 'node:crypto';
 import { projectSlug as canonicalSlug } from '../../kernel/project-slug.js';
 import { isTempScopeId, normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../../contracts/context-types.js';
 import type { EventBusPort } from '../../contracts/events.js';
-import type { ApprovalRepo, SchedulerControlRepo, TaskRepo, WorkstreamRepo } from '../../contracts/ports.js';
+import type { ApprovalRepo, ExternalActionRepo, SchedulerControlRepo, TaskRepo, WorkstreamRepo } from '../../contracts/ports.js';
 import type { TaskCapabilityCeiling, TaskTrustedContext, TaskTrustedOrigin } from '../../contracts/task-control-types.js';
-import type { DispatchTaskInput, DispatchTaskResult, TaskHumanCheckReason, TaskRecord } from '../../contracts/types.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
 import { intersectCapabilityCeilings, isUserInitiatedOrigin, narrowerAutonomy, normalizeAutonomy } from '../../domain/permissions/capability-ceiling.js';
 import { CircuitBreaker } from '../../kernel/circuit-breaker.js';
 import { redactJson, redactSecrets } from '../../kernel/dlp.js';
 import { stableJson } from '../../kernel/stable-json.js';
 import { TaskLifecycleService } from './task-lifecycle-service.js';
+import { reconcileTasksOnStartup, type TaskStartupReconcileResult } from './task-startup-reconcile.js';
 
 export interface TaskStoreAdmissionOptions {
   workstreams?: Pick<WorkstreamRepo, 'getBySlug'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listByTask' | 'listRecent'>;
   schedulerControl?: SchedulerControlRepo;
   locks?: { releaseAll(taskId: string): number; releaseOrphaned?(): number };
   lifecycle?: TaskLifecycleService;
+  isTaskPlanActive?: (task: TaskRecord) => boolean;
 }
 
 const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted', '_memoryLineage', '_worker', 'workerAssignment', 'workerId', 'workerProfile'] as const;
@@ -37,48 +40,18 @@ export class TaskStoreService {
     this.lifecycle = lifecycle ?? admission?.lifecycle ?? new TaskLifecycleService(taskRepo);
   }
 
-  reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
-    const active = this.taskRepo.listActive();
-    const recoveredIds: string[] = [];
-    const needsCheckIds: string[] = [];
-    const ctrl = this.admission?.schedulerControl?.getControlState();
-
-    for (const task of active) {
-      if (task.kind === 'system-sandbox' && (task.status === 'queued' || task.status === 'waiting_approval')) {
-        this.lifecycle.cancel(task.id, { reason: 'Cancelled interrupted system sandbox task on startup.', ignoreTerminal: true });
-        this.admission?.locks?.releaseAll(task.id);
-        continue;
-      }
-      if (task.status === 'queued' && ctrl && (task.stopGeneration ?? 0) < ctrl.stopGeneration) {
-        const receipt = { taskId: task.id, scopeId: task.scopeId, status: 'cancelled' as const, summary: 'Cancelled queued task from superseded stop generation.', finishedAt: new Date().toISOString() };
-        this.lifecycle.cancel(task.id, { reason: receipt.summary, receipt, fromStatuses: ['queued'], ignoreTerminal: true });
-        this.admission?.locks?.releaseAll(task.id);
-        this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled stale queued task after stop generation advance.' });
-        continue;
-      }
-      if (task.status !== 'running' && task.status !== 'waiting_approval') continue;
-      if (task.sideEffect || task.effectStarted || task.status === 'waiting_approval') {
-        const wasApproval = task.status === 'waiting_approval';
-        const reason: TaskHumanCheckReason = wasApproval ? 'approval_interrupted' : 'crash_interrupted';
-        this.lifecycle.pauseForReview(task.id, reason, { recovery: true });
-        this.admission?.locks?.releaseAll(task.id);
-        needsCheckIds.push(task.id);
-        this.eventBus.emit('task.updated', {
-          taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
-          summary: wasApproval ? 'Approval prompt interrupted by service restart; awaiting human check.' : 'Interrupted during previous run with side effects; awaiting human check.',
-        });
-      } else {
-        this.lifecycle.requeueAfterCrash(task.id);
-        this.admission?.locks?.releaseAll(task.id);
-        recoveredIds.push(task.id);
-        this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'queued', summary: 'Re-queued idempotent task after restart.' });
-      }
-    }
-    this.admission?.locks?.releaseOrphaned?.();
-    if (this.approvalRepo) {
-      for (const appr of this.approvalRepo.listPending()) this.approvalRepo.resolve(appr.id, 'denied', 'Cleared orphaned approval after service restart');
-    }
-    return { recoveredIds, needsCheckIds };
+  reconcileOnStartup(): TaskStartupReconcileResult {
+    return reconcileTasksOnStartup({
+      taskRepo: this.taskRepo,
+      lifecycle: this.lifecycle,
+      eventBus: this.eventBus,
+      approvalRepo: this.approvalRepo,
+      actionRepo: this.admission?.actionRepo,
+      workstreams: this.admission?.workstreams,
+      schedulerControl: this.admission?.schedulerControl,
+      locks: this.admission?.locks,
+      isTaskPlanActive: this.admission?.isTaskPlanActive,
+    });
   }
 
   dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext<TaskRecord>): DispatchTaskResult {

@@ -87,37 +87,51 @@ export function decideTaskTransition(
 
     case 'REQUEST_APPROVAL': {
       assertNotOtherActiveAttempt(current, event.attemptId, event.type);
-      if (current.status !== 'running') {
-        fail('INVALID_TRANSITION', `Cannot REQUEST_APPROVAL for task ${current.id} from status=${current.status}`);
-      }
+      if (current.status !== 'running') fail('INVALID_TRANSITION', `Cannot REQUEST_APPROVAL for task ${current.id} from status=${current.status}`);
       assertAttemptMatches(current, activeAttempt, event.attemptId, event.type);
       return {
-        expectedStatus: 'running',
-        expectedVersion: currentVersion,
-        expectedActiveAttemptId: event.attemptId,
-        nextStatus: 'waiting_approval',
-        nextActiveAttemptId: event.attemptId,
-        humanCheckReason: null,
-        outboxKind: 'status',
+        expectedStatus: 'running', expectedVersion: currentVersion, expectedActiveAttemptId: event.attemptId,
+        nextStatus: 'waiting_approval', nextActiveAttemptId: event.attemptId, humanCheckReason: null, outboxKind: 'status',
         attemptMutation: { kind: 'update', attemptId: event.attemptId, status: 'waiting_approval' },
       };
     }
 
     case 'RESUME_FROM_APPROVAL': {
       assertNotOtherActiveAttempt(current, event.attemptId, event.type);
-      if (current.status !== 'waiting_approval') {
-        fail('INVALID_TRANSITION', `Cannot RESUME_FROM_APPROVAL for task ${current.id} from status=${current.status}`);
-      }
+      if (current.status !== 'waiting_approval') fail('INVALID_TRANSITION', `Cannot RESUME_FROM_APPROVAL for task ${current.id} from status=${current.status}`);
       assertAttemptMatches(current, activeAttempt, event.attemptId, event.type);
       return {
-        expectedStatus: 'waiting_approval',
-        expectedVersion: currentVersion,
-        expectedActiveAttemptId: event.attemptId,
-        nextStatus: 'running',
-        nextActiveAttemptId: event.attemptId,
-        humanCheckReason: null,
-        outboxKind: 'status',
+        expectedStatus: 'waiting_approval', expectedVersion: currentVersion, expectedActiveAttemptId: event.attemptId,
+        nextStatus: 'running', nextActiveAttemptId: event.attemptId, humanCheckReason: null, outboxKind: 'status',
         attemptMutation: { kind: 'update', attemptId: event.attemptId, status: 'running' },
+      };
+    }
+
+    case 'SUSPEND_APPROVAL_ON_RESTART': {
+      if (event.recovery !== true || current.status !== 'waiting_approval' || current.effectStarted) {
+        fail('INVALID_TRANSITION', `Cannot SUSPEND_APPROVAL_ON_RESTART for task ${current.id} from status=${current.status}`);
+      }
+      return {
+        expectedStatus: 'waiting_approval', expectedVersion: currentVersion, expectedActiveAttemptId: currentActiveAttemptId,
+        nextStatus: 'waiting_approval', nextActiveAttemptId: null, humanCheckReason: null,
+        clearWorkerAssignment: true, outboxKind: 'none',
+        attemptMutation: activeAttempt ? { kind: 'close', attemptId: activeAttempt.id, status: 'interrupted' } : { kind: 'none' },
+      };
+    }
+
+    case 'REQUEUE_FROM_APPROVAL': {
+      if (current.status !== 'waiting_approval' || current.effectStarted) {
+        fail('INVALID_TRANSITION', `Cannot REQUEUE_FROM_APPROVAL for task ${current.id} from status=${current.status}`);
+      }
+      if (!event.approvalId.trim()) fail('INVALID_TRANSITION', `REQUEUE_FROM_APPROVAL requires approvalId for task ${current.id}`);
+      if (!event.recovery && (current.activeAttemptId || activeAttempt)) {
+        fail('INVALID_TRANSITION', `Cannot cold-requeue task ${current.id} while attempt ${current.activeAttemptId ?? activeAttempt?.id} is active`);
+      }
+      return {
+        expectedStatus: 'waiting_approval', expectedVersion: currentVersion, expectedActiveAttemptId: currentActiveAttemptId,
+        nextStatus: 'queued', nextActiveAttemptId: null, humanCheckReason: null,
+        clearWorkerAssignment: true, outboxKind: 'status',
+        attemptMutation: activeAttempt ? { kind: 'close', attemptId: activeAttempt.id, status: 'interrupted' } : { kind: 'none' },
       };
     }
 
@@ -196,17 +210,9 @@ export function decideTaskTransition(
         fail('INVALID_TRANSITION', `Cannot REQUEUE_AFTER_CRASH task ${current.id} from status=${current.status}`);
       }
       return {
-        expectedStatus: 'running',
-        expectedVersion: currentVersion,
-        expectedActiveAttemptId: currentActiveAttemptId,
-        nextStatus: 'queued',
-        nextActiveAttemptId: null,
-        humanCheckReason: null,
-        clearWorkerAssignment: true,
-        outboxKind: 'status',
-        attemptMutation: activeAttempt
-          ? { kind: 'close', attemptId: activeAttempt.id, status: 'interrupted' }
-          : { kind: 'none' },
+        expectedStatus: 'running', expectedVersion: currentVersion, expectedActiveAttemptId: currentActiveAttemptId,
+        nextStatus: 'queued', nextActiveAttemptId: null, humanCheckReason: null, clearWorkerAssignment: true, outboxKind: 'status',
+        attemptMutation: activeAttempt ? { kind: 'close', attemptId: activeAttempt.id, status: 'interrupted' } : { kind: 'none' },
       };
     }
 

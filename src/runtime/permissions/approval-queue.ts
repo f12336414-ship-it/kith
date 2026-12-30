@@ -15,42 +15,72 @@ export function decisionEntry(taskId: string, v: PermissionVerdict): PermissionE
   return { ...facts, taskId, time: new Date().toISOString(), rule, decision, source, notification, notificationSource, reason: detail };
 }
 
-type Status = 'approved' | 'denied';
+type Decision = 'approved' | 'denied';
+export type ApprovalOutcome = Decision | 'shutdown';
 interface Pending {
   entry: PermissionEntry;
   explanation: ApprovalExplanation;
-  resolve: (decision: Status) => void;
+  resolve: (decision: ApprovalOutcome) => void;
+}
+export interface DurableApprovalMeta {
+  attemptId?: string;
+  actionDigest?: string;
+  targetKey?: string;
+  expiresAt?: string;
+}
+
+const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60_000;
+
+function parseExplanation(json?: string): ApprovalExplanation | undefined {
+  if (!json) return undefined;
+  try { return JSON.parse(json) as ApprovalExplanation; } catch { return undefined; }
 }
 
 export class ApprovalQueue {
   private readonly pending = new Map<string, Pending>();
   private readonly digest = new Map<string, string>();
   private timer?: NodeJS.Timeout;
+  private onColdResolved?: (record: ApprovalRecord, decision: Decision) => void;
 
   constructor(private readonly repo: ApprovalRepo, private readonly bus: EventBusPort,
     private readonly notifier: NotifierPort, private readonly workspaceDir?: string,
     private readonly journal?: PermissionJournal, private readonly recordNotice?: (scope: string, text: string) => void,
     private readonly digestMs = 5 * 60_000) {}
 
-  listPending() {
-    return this.repo.listPending().map(row => ({ ...row, explanation: this.pending.get(row.id)?.explanation }));
+  setColdResolvedHandler(handler: (record: ApprovalRecord, decision: Decision) => void): void {
+    this.onColdResolved = handler;
   }
 
-  create(task: TaskRecord, req: PermissionRequest, v: PermissionVerdict, reason: string, prefix: string) {
+  listPending() {
+    return this.repo.listPending().map(row => ({
+      ...row,
+      explanation: this.pending.get(row.id)?.explanation ?? parseExplanation(row.explanationJson),
+    }));
+  }
+
+  create(task: TaskRecord, req: PermissionRequest, v: PermissionVerdict, reason: string, prefix: string, meta: DurableApprovalMeta = {}) {
     const id = 'appr_' + randomUUID().slice(0, 8);
     const entry = { ...decisionEntry(task.id, v), approvalId: id };
     const { scopeId, platform, account, decision, source, notification, notificationSource, rule } = entry;
     if (rule === 'read' || rule === 'action') throw new Error('Unexpected permission prompt');
     const { label, impact } = RULES[rule];
-    const explanation = { scopeId, platform, account, label, impact, rule, ...(v.mailReview ? { mailReview: v.mailReview } : {}), reason: redactSecrets(reason), decision, source, notification,
-      notificationSource };
+    const explanation: ApprovalExplanation = {
+      scopeId, platform, account, label, impact, rule,
+      ...(v.mailReview ? { mailReview: v.mailReview } : {}),
+      reason: redactSecrets(reason), decision, source, notification, notificationSource,
+    };
     const target = [scopeId, platform, account].filter(Boolean).join(' / ');
     const title = prefix + formatApprovalTitle(reason, req, this.workspaceDir);
     const toolName = approvalToolName(req);
-    const record: ApprovalRecord = { id, taskId: task.id, toolName, title,
+    const expiresAt = meta.expiresAt ?? new Date(Date.now() + DEFAULT_APPROVAL_TTL_MS).toISOString();
+    const record: ApprovalRecord = {
+      id, taskId: task.id, attemptId: meta.attemptId, toolName, title,
       rawInputJson: req.rawInput !== undefined ? redactJson(req.rawInput) : undefined,
-      status: 'pending', createdAt: entry.time };
-    const answer = new Promise<Status>(resolve => this.pending.set(id, { entry, explanation, resolve }));
+      actionDigest: meta.actionDigest, rule, targetKey: meta.targetKey,
+      explanationJson: JSON.stringify(explanation), expiresAt,
+      status: 'pending', createdAt: entry.time,
+    };
+    const answer = new Promise<ApprovalOutcome>(resolve => this.pending.set(id, { entry, explanation, resolve }));
     try {
       this.journal?.append(entry);
       this.repo.create(record);
@@ -68,7 +98,7 @@ export class ApprovalQueue {
     return { id, title, toolName, answer, announce };
   }
 
-  resolve(id: string, decision: Status, reason?: string, grant: Grant = 'once') {
+  resolve(id: string, decision: Decision, reason?: string, grant: Grant = 'once') {
     const row = this.repo.getById(id);
     const waiter = this.pending.get(id);
     if (!row || row.status !== 'pending') return row;
@@ -79,6 +109,9 @@ export class ApprovalQueue {
     waiter?.resolve(decision);
     if (waiter) this.journal?.append({ ...waiter.entry, outcome: decision === 'approved' ? grant : decision });
     this.bus.emit('task.approval_resolved', { approvalId: id, taskId: row.taskId, decision });
+    if (!waiter && updated && updated.status === decision) {
+      this.onColdResolved?.(updated, decision);
+    }
     return updated;
   }
 
@@ -93,6 +126,16 @@ export class ApprovalQueue {
       this.pending.delete(id);
       this.digest.delete(id);
     }
+  }
+
+  /** Detach live in-memory waiters during graceful service shutdown without mutating durable DB rows. */
+  detachAll() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.digest.clear();
+    const waiters = [...this.pending.values()];
+    this.pending.clear();
+    for (const waiter of waiters) waiter.resolve('shutdown');
   }
 
   clear(taskId?: string) {

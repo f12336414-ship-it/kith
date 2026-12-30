@@ -121,6 +121,40 @@ export class TaskLifecycleService {
     );
   }
 
+  suspendApprovalOnRestart(taskId: string, expectedVersion?: number): TaskTransitionResult {
+    return this.taskRepo.runTransitionTx(taskId, (current, activeAttempt, now) => {
+      if (current.status === 'waiting_approval' && !current.activeAttemptId && !activeAttempt && !current.workerAssignment) {
+        return null;
+      }
+      return decideTaskTransition(
+        current,
+        activeAttempt,
+        { type: 'SUSPEND_APPROVAL_ON_RESTART', recovery: true, expectedVersion },
+        now,
+      );
+    });
+  }
+
+  requeueFromApproval(
+    taskId: string,
+    approvalId: string,
+    opts?: { recovery?: boolean; expectedVersion?: number },
+  ): TaskTransitionResult {
+    return this.taskRepo.runTransitionTx(taskId, (current, activeAttempt, now) =>
+      decideTaskTransition(
+        current,
+        activeAttempt,
+        {
+          type: 'REQUEUE_FROM_APPROVAL',
+          approvalId,
+          recovery: opts?.recovery,
+          expectedVersion: opts?.expectedVersion,
+        },
+        now,
+      ),
+    );
+  }
+
   pauseForReview(
     taskId: string,
     reason: TaskHumanCheckReason,
