@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   goalReasonText,
+  incidentLayerText,
+  incidentStateText,
   issueCodeText,
   recoveryModeText,
   browserStatusText,
@@ -111,10 +113,15 @@ test('All recovery issue codes, modes, browser statuses, blockers, and display s
     'human_review_collect_evidence',
     'human_review_revise_output',
     'human_review_cancelled',
+    'managed_adapter_invocation_failed',
+    'navigation_scope_blocked',
+    'page_navigation_failed',
   ];
   for(const code of recoveryReasons){
     const label=goalReasonText(code);
     assert.notEqual(label,code,`recovery reason ${code} leaked raw enum`);
     assert.match(label,/[\u4e00-\u9fff]/);
   }
+  assert.equal(incidentLayerText('mcp'),'工具适配器');
+  assert.equal(incidentStateText('blocked'),'条件不足');
 });

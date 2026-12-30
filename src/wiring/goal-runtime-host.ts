@@ -283,6 +283,7 @@ export function createGoalRuntimeHost(o:Options){
           authorize:r=>authority.authorize(r),
           active:r=>port.operationActive(r),
           readTargetAllowed:(r,t)=>port.readTargetAllowed(r,t),
+          readTargetDenied:(r,t)=>port.readTargetDenied(r,t),
           authorizeScreenshot:target=>authorizeScreenshot(tool.binding.id,target),
           onScreenshotReceipt:info=>{
             if(!scopeActive(attempt,now()))return null;

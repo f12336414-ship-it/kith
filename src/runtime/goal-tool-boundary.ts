@@ -26,6 +26,7 @@ interface Hooks{
   authorize(req:GoalOperationRequest):GoalOperationAdmission;
   active(req:GoalOperationRequest):boolean;
   readTargetAllowed?(req:GoalOperationRequest,target:string):boolean;
+  readTargetDenied?(req:GoalOperationRequest,target:string):boolean;
   authorizeScreenshot?(target:string):boolean;
   onScreenshotReceipt?(info:{target:string;artifactId:string;mimeType:'image/jpeg';at:number}):string|null;
   settle(actionId:string,attemptId:string,proof:GoalEffectProof,now:number):boolean;
@@ -59,6 +60,7 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
         leaseToken:attempt.leaseToken,
         actionId:admission.actionId,
         canReadTarget:target=>active()&&h.readTargetAllowed?.({...req,now:h.now()},target)===true,
+        isTargetDenied:target=>h.readTargetDenied?.({...req,now:h.now()},target)===true,
         canCaptureScreenshot:target=>active()&&h.authorizeScreenshot?.(target)===true,
         onScreenshotCaptured:info=>{
           if(!active()||h.authorizeScreenshot?.(info.target)!==true)return null;
@@ -104,9 +106,16 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
       });
       return ref?{status:'completed',result:text,receipt:ref}:{status:'denied',reason:'read_receipt_fenced'};
     }catch(e){
-      try{if(!signal.aborted)h.incident?.({attemptId:attempt.id,taskId:attempt.taskId,layer:'mcp',code:'managed_adapter_invocation_failed',detail:e instanceof Error?e.message:String(e),binding:tool.binding,at:h.now()});}catch{}
+      const detail=h.sanitize(e instanceof Error?e.message:String(e));
+      const isScopeBlock=e instanceof Error&&e.name==='GoalBrowserScopeError';
+      const isNavError=e instanceof Error&&e.name==='GoalBrowserNavigationError';
+      const isWrite=!!admission.actionId;
+      if(!signal.aborted&&(isWrite||(!isScopeBlock&&!isNavError))){
+        try{h.incident?.({attemptId:attempt.id,taskId:attempt.taskId,layer:'mcp',code:'managed_adapter_invocation_failed',detail,binding:tool.binding,at:h.now()});}catch{}
+      }
       if(admission.actionId)h.settle(admission.actionId,attempt.id,{state:'unknown',evidenceRef:'adapter_invoked_receipt_unavailable'},h.now());
-      return {status:admission.actionId?'uncertain':'failed',reason:'adapter_call_failed'};
+      const reason=isWrite?'adapter_call_failed':isScopeBlock?'navigation_scope_blocked':isNavError?'page_navigation_failed':'adapter_call_failed';
+      return {status:isWrite?'uncertain':'failed',reason,detail};
     }
   }};
 }

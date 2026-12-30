@@ -30,7 +30,7 @@ export interface GoalManagedAdapterTool{
   /** Host-trusted static target admission for dispatch; execution still requires the operation boundary. */
   acceptsTarget?(rule:Pick<GoalAuthorizationRule,'capability'|'target'|'targetMatch'>):boolean;
   classify(args:Readonly<Record<string,unknown>>):{operation:VerifiedGoalOperation;logicalActionKey:string}|null;
-  call(args:Readonly<Record<string,unknown>>,signal:AbortSignal,confirm:()=>boolean,context?:{attemptId:string;taskId:string;leaseToken:string;canReadTarget?:(target:string)=>boolean;actionId?:string}):Promise<unknown>;
+  call(args:Readonly<Record<string,unknown>>,signal:AbortSignal,confirm:()=>boolean,context?:{attemptId:string;taskId:string;leaseToken:string;canReadTarget?:(target:string)=>boolean;isTargetDenied?:(target:string)=>boolean;actionId?:string}):Promise<unknown>;
   matchesEffect?(operation:VerifiedGoalOperation):boolean;
   reconcileEffect?(operation:VerifiedGoalOperation,actionId:string,signal:AbortSignal,confirm:()=>boolean):Promise<GoalEffectProof>;
   verifyEffect?(args:Readonly<Record<string,unknown>>,result:unknown,signal:AbortSignal):Promise<GoalEffectProof>;

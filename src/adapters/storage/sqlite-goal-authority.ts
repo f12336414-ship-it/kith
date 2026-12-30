@@ -161,6 +161,12 @@ export class SqliteGoalAuthority{
     const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&ruleInGoalScope(run.definition,r)&&risks.indexOf(operation.risk)<=risks.indexOf(r.maxRisk));
     return operation.risk!=='critical'&&permitted.length>0&&!permitted.some(r=>r.mode==='approve');
   }
+  readTargetDenied(req:GoalOperationRequest,target:string){
+    const child=this.child(req.taskAuthorizationId),root=child?this.root(child.rootId):null;
+    if(!root)return false;
+    const operation={...req.operation,target};
+    return root.rules.some(r=>r.mode==='deny'&&goalRuleMatches(r,operation));
+  }
   operationActive(req:GoalOperationRequest):boolean{
     const a=getAttempt(this.db,req.attemptId),t=a?getTask(this.db,a.taskId):null,r=t?getRun(this.db,t.runId):null;
     const c=this.child(req.taskAuthorizationId),root=c?this.root(c.rootId):null;

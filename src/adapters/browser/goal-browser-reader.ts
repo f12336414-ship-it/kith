@@ -8,6 +8,12 @@ import {CdpSessionClient} from './cdp-session.js';
 import {resolveBrowserWsUrl} from './cdp-profile.js';
 import {evalCdpValue,readCdpMeta,sleep} from './cdp-browser-guards.js';
 import {buildExtractScript} from './cdp-browser-scripts.js';
+import {
+  evaluateReadNavigationTarget,GoalBrowserNavigationError,GoalBrowserScopeError,
+  isBenignFetchRaceError,isSafeLinkPattern,MAX_LINK_PATTERN_LEN,sameSiteHost,type BrowserScopeBlockCode,
+} from './goal-browser-scope.js';
+
+export {GoalBrowserNavigationError,GoalBrowserScopeError,sameSiteHost};
 
 const digest=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 type Profile=GoalReviewedBrowserProfile;
@@ -22,102 +28,12 @@ interface WaitOutcome{probe:PageProbe|null;timedOut:boolean;settledForEmpty:bool
 
 const DEFAULT_TIMEOUT_MS=10_000,DEFAULT_HYDRATION_MS=8_000;
 const MIN_TIMEOUT_MS=1_000,MAX_TIMEOUT_MS=20_000;
-const MAX_LINK_PATTERN_LEN=120,MAX_REQUIRED_TEXT_ITEMS=8,MAX_REQUIRED_TEXT_LEN=120;
+const MAX_REQUIRED_TEXT_ITEMS=8,MAX_REQUIRED_TEXT_LEN=120;
 const isLocalEndpoint=(v:string)=>/^http:\/\/127\.0\.0\.1:\d+$/.test(v);
-const TWO_PART_SUFFIXES=new Set([
-  'com.cn','net.cn','org.cn','gov.cn','edu.cn','co.uk','org.uk','ac.uk',
-  'co.jp','ne.jp','or.jp','com.hk','com.tw','com.au','com.sg',
-]);
 const PASSIVE_ASSET_TYPES=new Set(['Stylesheet','Font','Image','Media']);
 const FORBIDDEN_CLICK_RE=/删除|移除|清空|发布|提交|发送|确认|退出|注销|登录|支付|付款|购买|下单|保存|创建|新建|delete|remove|publish|submit|send|confirm|logout|sign\s*out|pay|purchase|save|create/i;
 const ALLOWED_READ_KEYS=new Set(['url','clickText','readyWhen','timeoutMs','captureScreenshot']);
 const ALLOWED_READY_KEYS=new Set(['minArticles','minLinks','requiredText','linkPattern']);
-
-function registrableDomain(host:string):string|null{
-  const h=host.trim().toLowerCase().replace(/\.+$/,'');
-  if(!h||h==='localhost'||h.endsWith('.localhost')||/^\d+\.\d+\.\d+\.\d+$/.test(h)||h.includes(':'))return null;
-  const parts=h.split('.');
-  if(parts.length<2)return null;
-  if(parts.length>=3&&TWO_PART_SUFFIXES.has(parts.slice(-2).join('.')))return parts.slice(-3).join('.');
-  return parts.slice(-2).join('.');
-}
-
-/** Return true when two non-local DNS hosts share the same registrable root domain. */
-export function sameSiteHost(hostA:string,hostB:string):boolean{
-  const rootA=registrableDomain(hostA),rootB=registrableDomain(hostB);
-  return !!rootA&&rootA===rootB;
-}
-
-/** Reject regex patterns that exceed length, fail compilation, use backreferences, or nest quantifiers/alternations under repetition. */
-function isSafeLinkPattern(pattern:string):boolean{
-  if(!pattern||pattern.length>MAX_LINK_PATTERN_LEN)return false;
-  try{new RegExp(pattern);}catch{return false;}
-  const stack:Array<{hasQuant:boolean;hasAlt:boolean}>=[{hasQuant:false,hasAlt:false}];
-  let inClass=false,lastWasQuant=false;
-  let closedGroup:{hasQuant:boolean;hasAlt:boolean}|null=null;
-  const reset=()=>{lastWasQuant=false;closedGroup=null;};
-  const applyQuant=(repeating:boolean,idx:number)=>{
-    if(lastWasQuant||(closedGroup&&repeating&&(closedGroup.hasQuant||closedGroup.hasAlt)))return -1;
-    stack[stack.length-1].hasQuant=true;
-    lastWasQuant=true;
-    closedGroup=null;
-    return pattern[idx+1]==='?'?idx+1:idx;
-  };
-  for(let i=0;i<pattern.length;i++){
-    const ch=pattern[i];
-    if(ch==='\\'){
-      if(i+1>=pattern.length||(!inClass&&/[1-9]/.test(pattern[++i])))return false;
-      reset();continue;
-    }
-    if(inClass){if(ch===']')inClass=false;continue;}
-    if(ch==='['){
-      inClass=true;
-      reset();continue;
-    }
-    if(ch==='('){
-      stack.push({hasQuant:false,hasAlt:false});
-      if(pattern[i+1]==='?'){
-        const p2=pattern[i+2];
-        if(p2===':'||p2==='='||p2==='!')i+=2;
-        else if(p2==='<'&&(pattern[i+3]==='='||pattern[i+3]==='!'))i+=3;
-        else if(p2==='<'){
-          const close=pattern.indexOf('>',i+3);
-          if(close<0)return false;
-          i=close;
-        }
-      }
-      reset();continue;
-    }
-    if(ch===')'){
-      if(stack.length<=1)return false;
-      const popped=stack.pop()!;
-      if(popped.hasQuant)stack[stack.length-1].hasQuant=true;
-      closedGroup=popped;
-      lastWasQuant=false;continue;
-    }
-    if(ch==='|'){
-      stack[stack.length-1].hasAlt=true;
-      reset();continue;
-    }
-    if(ch==='*'||ch==='+'||ch==='?'){
-      const nextIdx=applyQuant(ch!=='?',i);
-      if(nextIdx<0)return false;
-      i=nextIdx;continue;
-    }
-    if(ch==='{'){
-      const m=/^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i));
-      if(m){
-        const min=Number(m[1]),max=m[2]===undefined?min:(m[2]===''?Infinity:Number(m[2]));
-        if(max<min)return false;
-        const nextIdx=applyQuant(max>1||m[2]==='',i+m[0].length-1);
-        if(nextIdx<0)return false;
-        i=nextIdx;continue;
-      }
-    }
-    reset();
-  }
-  return !inClass&&stack.length===1;
-}
 
 function parseReadyWhen(raw:unknown):BrowserReadyWhen|null|undefined{
   if(raw===undefined)return undefined;
@@ -392,6 +308,7 @@ export class GoalBrowserReader{
     const r=this.journal.reserve(context,daemon,endpoint,this.now());
     if(!r)throw Error('Browser resource admission denied');
     let browser:CdpSessionClient|undefined;
+    let closing=false;
     try{
       browser=await CdpSessionClient.connect(daemon);
       const created=await browser.send('Target.createTarget',{url:r.marker,background:true},5000) as {targetId:string};
@@ -401,9 +318,21 @@ export class GoalBrowserReader{
       if(!target||target.url!==r.marker)throw Error('Owned browser target unavailable');
       const attached=await browser.send('Target.attachToTarget',{targetId:id,flatten:true}) as {sessionId:string};
       const cdp=browser.session(attached.sessionId);
-      const permitted=(t:string)=>urlFor(t,profile.origin)!==null&&(t===url||context.canReadTarget?.(t)===true)&&confirm()&&!signal.aborted;
-      let filterFailed=false;
+      const frameTree=await cdp.send('Page.getFrameTree').catch(()=>null) as {frameTree?:{frame?:{id?:string}}}|null;
+      const mainFrameId=frameTree?.frameTree?.frame?.id??id;
+      const evalTarget=(t:string)=>evaluateReadNavigationTarget(t,{
+        initialUrl:url,
+        profileOrigin:profile.origin,
+        canReadTarget:context.canReadTarget,
+        isTargetDenied:context.isTargetDenied,
+      });
+      const navState:{
+        filterFailed:boolean;
+        filterFailureReason?:string;
+        lastMainBlock:{code:BrowserScopeBlockCode;reason:string}|null;
+      }={filterFailed:false,lastMainBlock:null};
       const profileHost=new URL(profile.origin).hostname;
+      let currentHost=profileHost;
       const resources=new Set([profile.origin,...profile.subresourceOrigins]);
       const inFlight=new Set<string>();
       let lastActivityAt=Date.now();
@@ -411,19 +340,45 @@ export class GoalBrowserReader{
       cdp.onEvent('Network.requestWillBeSent',event=>{
         const req=event.request as {url?:string}|undefined,kind=typeof event.type==='string'?event.type:'';
         if(kind==='WebSocket'||kind==='EventSource'||typeof event.requestId!=='string'||!req?.url)return;
-        try{const u=new URL(req.url);if(resources.has(u.origin)||sameSiteHost(u.hostname,profileHost)){inFlight.add(event.requestId);lastActivityAt=Date.now();}}catch{}
+        try{
+          const u=new URL(req.url);
+          if(resources.has(u.origin)||sameSiteHost(u.hostname,profileHost)||(currentHost!==profileHost&&sameSiteHost(u.hostname,currentHost))){
+            inFlight.add(event.requestId);lastActivityAt=Date.now();
+          }
+        }catch{}
       });
       cdp.onEvent('Network.loadingFinished',markDone);
       cdp.onEvent('Network.loadingFailed',markDone);
       cdp.onEvent('Fetch.requestPaused',event=>{
         const req=event.request as {url:string;method:string},requestId=event.requestId;
+        const isMainDoc=event.resourceType==='Document'&&(!mainFrameId||event.frameId===mainFrameId);
         let allowed=false;
         try{
           const u=new URL(req.url),method=['GET','HEAD','OPTIONS'].includes(req.method);
-          const subOk=resources.has(u.origin)||sameSiteHost(u.hostname,profileHost)||(u.protocol==='https:'&&PASSIVE_ASSET_TYPES.has(String(event.resourceType??'')));
-          allowed=method&&!signal.aborted&&confirm()&&(!u.username&&!u.password)&&(event.resourceType==='Document'?permitted(req.url):subOk);
-        }catch{}
-        void cdp.send(allowed?'Fetch.continueRequest':'Fetch.failRequest',allowed?{requestId}:{requestId,errorReason:'BlockedByClient'}).catch(()=>{filterFailed=true;});
+          if(isMainDoc){
+            if(!method){
+              navState.lastMainBlock={code:'write_method_blocked',reason:`已拦截只读浏览中的非只读请求（${req.method}）：${u.origin}${u.pathname}`};
+            }else if(!signal.aborted&&confirm()){
+              const decision=evalTarget(req.url);
+              if(decision.allowed){
+                allowed=true;
+                resources.add(u.origin);
+                currentHost=u.hostname;
+              }
+              else navState.lastMainBlock={code:decision.code,reason:decision.reason};
+            }
+          }else{
+            const subOk=resources.has(u.origin)||sameSiteHost(u.hostname,profileHost)||(currentHost!==profileHost&&sameSiteHost(u.hostname,currentHost))||(u.protocol==='https:'&&PASSIVE_ASSET_TYPES.has(String(event.resourceType??'')));
+            allowed=method&&!signal.aborted&&confirm()&&(!u.username&&!u.password)&&(event.resourceType==='Document'?evalTarget(req.url).allowed:subOk);
+          }
+        }catch{
+          if(isMainDoc)navState.lastMainBlock={code:'invalid_url',reason:`无效的页面跳转地址：${String(req?.url??'').slice(0,200)}`};
+        }
+        void cdp.send(allowed?'Fetch.continueRequest':'Fetch.failRequest',allowed?{requestId}:{requestId,errorReason:'BlockedByClient'}).catch(err=>{
+          if(closing||signal.aborted||!confirm()||isBenignFetchRaceError(err))return;
+          navState.filterFailed=true;
+          navState.filterFailureReason=err instanceof Error?err.message:String(err);
+        });
       });
       await cdp.send('Network.enable');
       await cdp.send('Network.setBypassServiceWorker',{bypass:true});
@@ -431,13 +386,16 @@ export class GoalBrowserReader{
       signal.throwIfAborted();
       if(!confirm()||!this.journal.admitNavigation(r.id,context,this.now()))throw Error('Browser navigation fenced');
       const nav=await cdp.send('Page.navigate',{url},15000) as {errorText?:string};
-      if(nav.errorText)throw Error('Scoped navigation blocked or unavailable');
+      if(nav.errorText){
+        if(navState.lastMainBlock)throw new GoalBrowserScopeError(navState.lastMainBlock.code,navState.lastMainBlock.reason);
+        throw new GoalBrowserNavigationError(nav.errorText,`页面导航失败（${nav.errorText}）：${url}`);
+      }
 
       const hasReady=hasActiveReadyWhen(parsed.readyWhen);
       const waitBudgetMs=hasReady?parsed.timeoutMs:Math.min(parsed.timeoutMs,DEFAULT_HYDRATION_MS);
       const waitStartMs=Date.now(),overallDeadline=waitStartMs+waitBudgetMs;
       const navDeadline=Math.min(overallDeadline,waitStartMs+8000);
-      while(Date.now()<navDeadline&&!signal.aborted&&confirm()&&!filterFailed){
+      while(Date.now()<navDeadline&&!signal.aborted&&confirm()&&!navState.filterFailed){
         try{if(await evalCdpValue<boolean>(cdp,`location.href!==${JSON.stringify(r.marker)}&&document.readyState==='complete'`,2000))break;}catch{}
         await sleep(100);
       }
@@ -447,7 +405,7 @@ export class GoalBrowserReader{
         const loopStart=Date.now();
         let prevSig='',stableCount=0,settledForEmpty=false;
         let lastProbe:PageProbe|null=null;
-        while(Date.now()<deadline&&!signal.aborted&&confirm()&&!filterFailed){
+        while(Date.now()<deadline&&!signal.aborted&&confirm()&&!navState.filterFailed){
           try{
             const p=await evalCdpValue<PageProbe>(cdp,probeExpr,2000);
             lastProbe=p;
@@ -476,7 +434,7 @@ export class GoalBrowserReader{
           }catch{stableCount=0;settledForEmpty=false;}
           await sleep(150);
         }
-        if(!lastProbe&&!signal.aborted&&confirm()&&!filterFailed)lastProbe=await evalCdpValue<PageProbe>(cdp,probeExpr,2000).catch(()=>null);
+        if(!lastProbe&&!signal.aborted&&confirm()&&!navState.filterFailed)lastProbe=await evalCdpValue<PageProbe>(cdp,probeExpr,2000).catch(()=>null);
         return {probe:lastProbe,timedOut:true,settledForEmpty:settledForEmpty&&inFlight.size===0&&(Date.now()-lastActivityAt)>=350};
       };
 
@@ -486,7 +444,7 @@ export class GoalBrowserReader{
         const preOutcome=await waitLoop(overallDeadline,'pre_click');
         const pre=preOutcome.probe;
         const preSig=pre?{url:pre.url,mainLen:pre.mainLen,bodyHash:pre.bodyHash,activeTab:pre.activeTab}:undefined;
-        const clickRes:{applied:boolean;matchedText?:string}=(!signal.aborted&&confirm()&&!filterFailed)
+        const clickRes:{applied:boolean;matchedText?:string}=(!signal.aborted&&confirm()&&!navState.filterFailed)
           ?await evalCdpValue<{applied:boolean;matchedText?:string}>(cdp,buildSafeTabClickScript(parsed.clickText),3000).catch(()=>({applied:false}))
           :{applied:false};
         if(!clickRes.applied){
@@ -508,9 +466,15 @@ export class GoalBrowserReader{
       }
 
       const meta=await readCdpMeta(cdp,id);
-      if(filterFailed||!permitted(meta.url))throw Error('Browser redirected outside the goal scope');
+      if(navState.filterFailed)throw Error(`浏览器请求过滤器异常中止（${navState.filterFailureReason??'unknown'}）：${meta.url||url}`);
+      if(!confirm()||signal.aborted)throw Error('Browser scope ended');
+      const metaDecision=evalTarget(meta.url);
+      if(!metaDecision.allowed)throw new GoalBrowserScopeError(metaDecision.code,metaDecision.reason);
       const extracted=await evalCdpValue<Record<string,unknown>>(cdp,buildExtractScript(undefined,true,16000,60));
-      if(!permitted(String(extracted.url))||filterFailed)throw Error('Browser scope changed during observation');
+      if(navState.filterFailed)throw Error(`浏览器请求过滤器异常中止（${navState.filterFailureReason??'unknown'}）：${String(extracted.url||meta.url)}`);
+      if(!confirm()||signal.aborted)throw Error('Browser scope ended');
+      const extractedDecision=evalTarget(String(extracted.url));
+      if(!extractedDecision.allowed)throw new GoalBrowserScopeError(extractedDecision.code,extractedDecision.reason);
       const waitedMs=Date.now()-waitStartMs,observedAt=this.now();
       const status=classifyStatus(outcome.probe,hasReady,outcome.settledForEmpty,clickResult);
       const emptySignal=status==='EMPTY_CONFIRMED'?(outcome.probe?.emptySignal??null):null;
@@ -520,7 +484,7 @@ export class GoalBrowserReader{
         const raw=await cdp.send('Page.captureScreenshot',{format:'jpeg',quality:75,captureBeyondViewport:false},10000) as {data?:string};
         const after=await readCdpMeta(cdp,id);
         if(checkIndependentAuth&&(context.canCaptureScreenshot?.(after.url)!==true||!confirm()||signal.aborted))return {denied:true as const};
-        if(!raw.data||raw.data.length>2800000||filterFailed||!permitted(after.url)||after.url!==meta.url)throw Error('Screenshot unavailable or target changed');
+        if(!raw.data||raw.data.length>2800000||navState.filterFailed||!confirm()||signal.aborted||!evalTarget(after.url).allowed||after.url!==meta.url)throw Error('Screenshot unavailable or target changed');
         const shotAt=this.now();
         const artifactId=this.journal.saveScreenshot(context,after.url,Buffer.from(raw.data,'base64'),shotAt);
         if(!artifactId)throw Error('Screenshot artifact admission denied');
@@ -548,6 +512,7 @@ export class GoalBrowserReader{
       }
       return {...result,screenshot:{artifactId:cap.artifactId,mimeType:'image/jpeg',target:cap.after.url}};
     }finally{
+      closing=true;
       try{if(!await this.stop(r.id))throw Error('Browser target stop unverified');}
       finally{browser?.close();}
     }

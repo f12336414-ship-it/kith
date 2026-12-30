@@ -14,6 +14,9 @@ const outputReasons={
   execution_prompt_failed:'执行阶段模型调用中断或失败（未登记成果）。',
   execution_prepare_failed:'执行环境准备失败（尚未开始执行）。',
   execution_validate_failed:'执行结果校验未通过（未登记成果）。',
+  managed_adapter_invocation_failed:'受控工具调用失败',
+  navigation_scope_blocked:'页面跳转被安全边界拦截',
+  page_navigation_failed:'页面导航失败',
   verifier_unavailable:'独立验收阶段调用失败（尚未验收，不会重做外部操作），可排查模型或环境后重新触发验收。',
   verifier_timeout:'独立验收超时（模型响应较慢），系统将自动重试验收，不会重做外部操作。',
   acceptance_not_verified:'独立验收未通过：执行产出未满足验收标准，不会自动重放外部操作。',
@@ -124,7 +127,14 @@ export function goalReasonText(code){
   return code??'';
 }
 const diagnosticLabels={queued:'等待诊断',running:'正在检查',backoff:'冷却后重试',complete:'诊断已结束',exhausted:'自主诊断已达限额'};
+const incidentLayerLabels={model:'模型',mcp:'工具适配器',skill:'技能',environment:'运行环境',harness:'调度内核',unknown:'未知层'};
 const labels={observed:'待诊断',investigating:'诊断中',reproduced:'已复现',mitigated:'已缓解',verifying:'核实恢复',resolved:'已解决',blocked:'条件不足',closed_unresolved:'未解决关闭',active:'全局可用',candidate:'候选',retired:'已退役',quarantined:'隔离',promote:'本模型启用',retain:'本模型保留',retire:'本模型不再绑定',quarantine:'本模型禁用',insufficient:'证据不足'};
+export function incidentLayerText(layer){
+  return Object.hasOwn(incidentLayerLabels,layer)?incidentLayerLabels[layer]:(layer??'');
+}
+export function incidentStateText(state){
+  return Object.hasOwn(labels,state)?labels[state]:(state??'');
+}
 export function scheduleText(g){
   if(g.kind!=='recurring')return '';
   const formatted=(g.triggerSpec??[]).filter(t=>t.kind!=='manual').map(t=>{
@@ -142,7 +152,7 @@ export function scheduleText(g){
 export function renderGrowth(snapshot,esc,chip){
   const skills=snapshot.skills??[],incidents=snapshot.incidents??[];
   const unique=new Map(incidents.map(i=>[i.id,i]));
-  document.getElementById('growth-list').innerHTML='<h2>能力评估</h2>'+(skills.length?skills.map(s=>`<article class="card"><div class="card-head"><strong>${esc(s.id)}</strong><span class="chip">${esc(s.currentProfile?.usable===false&&['promote','retain'].includes(s.currentProfile.decision)?'当前条件待复核':labels[s.currentProfile?.decision]??labels[s.state]??s.state)}</span></div><p class="meta">${esc(s.version.slice(0,12))} · ${esc(s.currentProfile?.reason??s.reviewReason??'尚无独立复评记录')}</p><p>${esc(s.provides.join(' · '))}</p>${s.currentProfile?.at?'<p class="meta">本模型最近复评 '+esc(new Date(s.currentProfile.at).toLocaleString())+'</p>':''}</article>`).join(''):'<p class="muted">暂无独立 Skill 评估记录。</p>')+'<h2>故障与恢复</h2>'+(Array.from(unique.values()).map(i=>`<article class="card"><div class="card-head"><strong>${esc(i.evidence.code)}</strong><span class="chip">${esc(labels[i.state]??i.state)}</span></div><p class="meta">疑似 ${esc(i.suspectedLayer)} · ${i.confirmedLayer?'已核实 '+esc(i.confirmedLayer):'尚未归因'} · 观察 ${i.count} 次 · 影响 ${i.affectedTaskIds?.length??1} 项任务</p>${i.diagnostic?'<p class="meta">自主诊断：'+esc(diagnosticLabels[i.diagnostic.state]??i.diagnostic.state)+' · '+esc(i.diagnostic.checks)+'/'+esc(i.diagnostic.maxChecks)+' 次</p>':''}<details><summary>核实证据</summary><pre>${esc(i.evidence.detail)}</pre>${i.reproduction?'<p>独立复现：'+esc(i.reproduction.evidenceRef)+'</p>':''}${i.resolutionRef?'<p>处理证据：'+esc(i.resolutionRef)+'</p>':''}${i.issueDraft?'<p>本地 Issue 草稿（未提交）：</p><pre>'+esc(i.issueDraft.title)+'\n'+esc(i.issueDraft.body)+'</pre>':''}</details></article>`).join('')||'<p class="muted">暂无故障记录。</p>');
+  document.getElementById('growth-list').innerHTML='<h2>能力评估</h2>'+(skills.length?skills.map(s=>`<article class="card"><div class="card-head"><strong>${esc(s.id)}</strong><span class="chip">${esc(s.currentProfile?.usable===false&&['promote','retain'].includes(s.currentProfile.decision)?'当前条件待复核':labels[s.currentProfile?.decision]??labels[s.state]??s.state)}</span></div><p class="meta">${esc(s.version.slice(0,12))} · ${esc(s.currentProfile?.reason??s.reviewReason??'尚无独立复评记录')}</p><p>${esc(s.provides.join(' · '))}</p>${s.currentProfile?.at?'<p class="meta">本模型最近复评 '+esc(new Date(s.currentProfile.at).toLocaleString())+'</p>':''}</article>`).join(''):'<p class="muted">暂无独立 Skill 评估记录。</p>')+'<h2>故障与恢复</h2>'+(Array.from(unique.values()).map(i=>`<article class="card"><div class="card-head"><strong>${esc(goalReasonText(i.evidence.code))}</strong><span class="chip">${esc(labels[i.state]??i.state)}</span></div><p class="meta">来源：${esc(incidentLayerText(i.suspectedLayer))} · ${i.confirmedLayer?'已核实 '+esc(incidentLayerText(i.confirmedLayer)):'尚未归因'} · 观察 ${i.count} 次 · 影响 ${i.affectedTaskIds?.length??1} 项任务</p>${i.diagnostic?'<p class="meta">自主诊断：'+esc(diagnosticLabels[i.diagnostic.state]??i.diagnostic.state)+' · '+esc(i.diagnostic.checks)+'/'+esc(i.diagnostic.maxChecks)+' 次</p>':''}<details><summary>具体原因与证据</summary><pre>${esc(i.evidence.detail)}</pre>${i.reproduction?'<p>独立复现：'+esc(i.reproduction.evidenceRef)+'</p>':''}${i.resolutionRef?'<p>处理证据：'+esc(i.resolutionRef)+'</p>':''}${i.issueDraft?'<p>本地 Issue 草稿（未提交）：</p><pre>'+esc(i.issueDraft.title)+'\n'+esc(i.issueDraft.body)+'</pre>':''}</details></article>`).join('')||'<p class="muted">暂无故障记录。</p>');
 }
 export function renderWork(snapshot,esc,chip,btn){
   const card=w=>`<article class="card worker-card"><div class="card-head"><span class="worker-avatar" aria-hidden="true">${esc((w.title||'W').slice(0,1))}</span><strong>${esc(w.title)}</strong>${chip(w.state==='eligible'&&!w.capabilities.length?'能力暂不可用':w.state)}</div><p class="meta">${w.lifecycle==='temporary'?'临时协作者':'长期工位'} · ${esc(w.role)}</p><progress value="${w.occupied}" max="${w.capacity}"></progress><p>${w.occupied}/${w.capacity} 工位占用</p><details><summary>已登记能力（${w.capabilities.length}）</summary><p>${esc(w.capabilities.join(' · '))}</p>${w.state==='eligible'?btn('下线并回收','worker-retire',w.id,w.revision):''}</details></article>`;

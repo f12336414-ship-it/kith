@@ -348,6 +348,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   restrictTaskAuthorization(c:TaskAuthorization,n:number,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.restrict(c,n,v));}
   authorize(req:GoalOperationRequest,opValid:(op:GoalOperationRequest['operation'])=>boolean,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.authorize(req,opValid,v));}
   readTargetAllowed(req:GoalOperationRequest,target:string){return !this.isStopped()&&this.authority.readTargetAllowed(req,target);}
+  readTargetDenied(req:GoalOperationRequest,target:string){return this.authority.readTargetDenied(req,target);}
   operationActive(req:GoalOperationRequest){return this.authority.operationActive(req);}
   resolveApproval(id:string,key:string,yes:boolean,n:number){return this.tx(()=>this.authority.resolve(id,key,yes,n));}
   approval(id:string){return this.authority.approval(id);}

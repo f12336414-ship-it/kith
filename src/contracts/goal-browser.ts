@@ -49,6 +49,7 @@ export interface GoalBrowserContext {
   taskId: string;
   leaseToken: string;
   canReadTarget?: (target: string) => boolean;
+  isTargetDenied?: (target: string) => boolean;
   canCaptureScreenshot?: (target: string) => boolean;
   onScreenshotCaptured?: (info: {
     target: string;

@@ -4,6 +4,7 @@ import {
   blockerText,
   displayStatusText,
   goalReasonText,
+  incidentLayerText,
   issueCodeText,
   recoveryModeText,
   scheduleText,
@@ -1069,7 +1070,21 @@ export function createTasksController(deps) {
                 </div>
                 ${recoveryMarkup}
                 ${tv && tv.state === 'blocked' ? `<div class="task-callout compact" data-tone="warn"><div><p>验收阻塞：${esc(goalReasonText(tv.reason))}</p></div>${hasExplicitActions ? '' : btn('重新验收', 'retry-verification', JSON.stringify({ subject: tv.subject, id: tv.id }))}</div>` : ''}
-                ${taskIncidents.length ? taskIncidents.map((i) => `<p class="task-step-incident">失败原因：${esc(i.label)}${i.detail && i.detail !== i.code ? `（${esc(i.detail.slice(0, 220))}）` : ''}</p>`).join('') : (t.incidents ?? []).map((i) => `<p class="task-step-incident">问题记录：${esc(i.suspectedLayer)} · ${esc(i.state)} · ${esc(goalReasonText(i.evidence.code))}</p>`).join('')}
+                ${taskIncidents.length
+                  ? taskIncidents.map((i) => `<p class="task-step-incident">失败原因：${esc(i.label)}${i.detail && i.detail !== i.code ? `（${esc(i.detail.slice(0, 220))}）` : ''}</p>`).join('')
+                  : (t.incidents ?? []).length
+                    ? (t.state === 'succeeded'
+                        ? `<details class="task-step-incident-note"><summary>执行期间曾记录 ${esc(t.incidents.length)} 条异常（已恢复并通过验收）</summary>${t.incidents.map((i) => {
+                            const label = goalReasonText(i.evidence?.code);
+                            const detail = String(i.evidence?.detail ?? '').trim();
+                            return `<p class="meta">${esc(incidentLayerText(i.suspectedLayer))} · ${esc(label)}${detail && detail !== i.evidence?.code ? `：${esc(detail.slice(0, 260))}` : ''}</p>`;
+                          }).join('')}</details>`
+                        : t.incidents.map((i) => {
+                            const label = goalReasonText(i.evidence?.code);
+                            const detail = String(i.evidence?.detail ?? '').trim();
+                            return `<p class="task-step-incident">问题记录：${esc(label)}${detail && detail !== i.evidence?.code ? `（${esc(detail.slice(0, 220))}）` : ''}</p>`;
+                          }).join(''))
+                    : ''}
                 ${(t.artifacts ?? []).map((a) => `<p class="meta"><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/${encodeURIComponent(a.id)}">查看本次截图</a> · ${esc(a.target)}</p>`).join('')}
                 ${(t.attempts ?? []).map((a) => {
                   const obs = a.observation ? String(a.observation) : '';

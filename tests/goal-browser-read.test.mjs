@@ -8,6 +8,12 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
 import {GoalBrowserReader,sameSiteHost} from '../dist/adapters/browser/goal-browser-reader.js';
+import {
+  evaluateReadNavigationTarget,
+  GoalBrowserNavigationError,
+  GoalBrowserScopeError,
+  isBenignFetchRaceError,
+} from '../dist/adapters/browser/goal-browser-scope.js';
 import {SqliteGoalBrowserResources} from '../dist/adapters/storage/sqlite-goal-browser-resources.js';
 import {SqliteGoalResources} from '../dist/adapters/storage/sqlite-goal-resources.js';
 import {SqliteGoalKernel} from '../dist/adapters/storage/sqlite-goal-kernel.js';
@@ -77,6 +83,7 @@ async function withTestBrowser(t,handler){
     authorize:r=>authority.authorize(r),
     active:r=>port.operationActive(r),
     readTargetAllowed:(r,u)=>port.readTargetAllowed(r,u),
+    readTargetDenied:(r,u)=>port.readTargetDenied(r,u),
     settle:(id,a,p,n)=>port.settleEffect(id,a,p,n),
     read:r=>evidence.recordRead(r),
     pending:()=>assert.fail('unexpected approval'),
@@ -110,6 +117,104 @@ test('sameSiteHost allows same registrable root domain and rejects local/IP/spoo
   assert.equal(sameSiteHost('127.0.0.1','127.0.0.1'),false);
   assert.equal(sameSiteHost('localhost','localhost'),false);
   assert.equal(sameSiteHost('x.com','x.com.evil'),false);
+  assert.equal(sameSiteHost('alice.github.io','bob.github.io'),false);
+  assert.equal(sameSiteHost('site-a.pages.dev','site-b.pages.dev'),false);
+  assert.equal(sameSiteHost('blog.csdn.net','rss.csdn.net'),true);
+});
+
+test('evaluateReadNavigationTarget permits non-sensitive same-site/authorized redirects and explains sensitive or cross-site blocks',()=>{
+  const base={
+    initialUrl:'https://blog.csdn.net/m0_59392335/rss/list',
+    profileOrigin:'https://blog.csdn.net',
+    canReadTarget:target=>target.startsWith('https://blog.csdn.net/')||target.startsWith('https://mp.csdn.net/'),
+    isTargetDenied:target=>target.startsWith('https://blocked.csdn.net/'),
+  };
+  // Benign same-site subdomain redirect (e.g. blog.csdn.net -> rss.csdn.net) passes without interruption.
+  assert.deepEqual(evaluateReadNavigationTarget('https://rss.csdn.net/m0_59392335/rss/map',base),{allowed:true});
+  // Cross-origin redirect to another origin authorized in the same Goal passes.
+  assert.deepEqual(evaluateReadNavigationTarget('https://mp.csdn.net/mp_blog/manage/article',base),{allowed:true});
+  // Explicit deny always blocks with clear reason even on same-site subdomain.
+  const denied=evaluateReadNavigationTarget('https://blocked.csdn.net/page',base);
+  assert.equal(denied.allowed,false);
+  assert.equal(denied.code,'explicit_deny');
+  assert.match(denied.reason,/明确禁止规则.*blocked\.csdn\.net/);
+  // Sensitive payment/account subdomain redirects are blocked with concrete target & reason.
+  const pay=evaluateReadNavigationTarget('https://pay.csdn.net/order/1',base);
+  assert.equal(pay.allowed,false);
+  assert.equal(pay.code,'sensitive_redirect');
+  assert.match(pay.reason,/敏感页面.*pay\.csdn\.net/);
+  const sensitivePath=evaluateReadNavigationTarget('https://i.csdn.net/settings/security',base);
+  assert.equal(sensitivePath.allowed,false);
+  assert.equal(sensitivePath.code,'sensitive_redirect');
+  assert.match(sensitivePath.reason,/敏感页面.*i\.csdn\.net\/settings\/security/);
+  // Auth/login subdomain redirects are blocked with login-specific reason.
+  const auth=evaluateReadNavigationTarget('https://passport.csdn.net/login',base);
+  assert.equal(auth.allowed,false);
+  assert.equal(auth.code,'auth_redirect');
+  assert.match(auth.reason,/登录或认证页.*passport\.csdn\.net/);
+  // Cross-site external redirects are blocked with concrete source & destination.
+  const external=evaluateReadNavigationTarget('https://evil.example/steal',base);
+  assert.equal(external.allowed,false);
+  assert.equal(external.code,'cross_site_redirect');
+  assert.match(external.reason,/跨站重定向.*blog\.csdn\.net.*evil\.example/);
+  // Multi-tenant hosting sibling subdomain is treated as cross-site, never same-site.
+  const multiTenant=evaluateReadNavigationTarget('https://bob.github.io/secret',{
+    initialUrl:'https://alice.github.io/post',
+    profileOrigin:'https://alice.github.io',
+    canReadTarget:target=>target.startsWith('https://alice.github.io/'),
+  });
+  assert.equal(multiTenant.allowed,false);
+  assert.equal(multiTenant.code,'cross_site_redirect');
+  // Benign CDP fetch cancellation races are recognized and real disconnects are not.
+  assert.equal(isBenignFetchRaceError(new Error('Invalid InterceptionId.')),true);
+  assert.equal(isBenignFetchRaceError(new Error('Cannot find request with given id')),true);
+  assert.equal(isBenignFetchRaceError(new Error('CDP WebSocket closed.')),false);
+});
+
+test('bindGoalTool returns concrete detail and avoids noisy mcp incidents for read-only scope/navigation rejections',async()=>{
+  const incidents=[];
+  const makeTool=(err)=>({
+    name:'browser_read_test',
+    description:'test',
+    inputSchema:{type:'object',properties:{url:{type:'string'}},required:['url']},
+    binding:{id:'browser-profile:default',version:'v1'},
+    classify:args=>({
+      logicalActionKey:'browser.read:test',
+      operation:{adapterId:'browser-profile:default',capability:'browser.read',target:String(args.url),argumentDigest:'d',risk:'low',effect:'read',verified:true,systemBoundary:'permitted'},
+    }),
+    call:async()=>{throw err;},
+  });
+  const attempt={id:'att-1',taskId:'task-1',leaseToken:'lease-1',number:1};
+  const hooks={
+    authorize:()=>({admitted:true,reason:'authorized'}),
+    active:()=>true,
+    settle:()=>true,
+    read:()=>'rcpt-1',
+    pending:()=>{},
+    incident:e=>incidents.push(e),
+    sanitize:s=>s,
+    now:()=>100,
+  };
+  const scopeTool=bindGoalTool(makeTool(new GoalBrowserScopeError('cross_site_redirect','已拦截跨站重定向：https://x.com/a -> https://evil.example/b')),attempt,'grant-1',hooks);
+  const scopeRes=await scopeTool.invoke({url:'https://x.com/a'},AbortSignal.timeout(1000));
+  assert.equal(scopeRes.status,'failed');
+  assert.equal(scopeRes.reason,'navigation_scope_blocked');
+  assert.match(scopeRes.detail,/已拦截跨站重定向.*evil\.example/);
+  assert.equal(incidents.length,0,'read-only scope block should not file a noisy mcp adapter crash incident');
+
+  const navTool=bindGoalTool(makeTool(new GoalBrowserNavigationError('net::ERR_TIMED_OUT','页面导航失败（net::ERR_TIMED_OUT）：https://x.com/a')),attempt,'grant-1',hooks);
+  const navRes=await navTool.invoke({url:'https://x.com/a'},AbortSignal.timeout(1000));
+  assert.equal(navRes.status,'failed');
+  assert.equal(navRes.reason,'page_navigation_failed');
+  assert.match(navRes.detail,/ERR_TIMED_OUT/);
+  assert.equal(incidents.length,0,'routine read-only page navigation timeout should not file an mcp crash incident');
+
+  const crashTool=bindGoalTool(makeTool(new Error('Browser identity changed since route review')),attempt,'grant-1',hooks);
+  const crashRes=await crashTool.invoke({url:'https://x.com/a'},AbortSignal.timeout(1000));
+  assert.equal(crashRes.status,'failed');
+  assert.equal(crashRes.reason,'adapter_call_failed');
+  assert.match(crashRes.detail,/Browser identity changed/);
+  assert.equal(incidents.length,1,'real adapter fault must still record an incident');
 });
 
 test('origin rule matches only canonical in-scope read URLs and explicit deny still covers writes',()=>{
@@ -193,7 +298,7 @@ test('read tool validates readyWhen regex safety, schema bounds, and rejects uns
 
 test('real Chromium owned-page security guards, origin lock, POST block, streaming SPA, and tab cleanup',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:65000},async t=>{
   let writes=0,otherCalls=0;
-  const other=http.createServer((req,res)=>{otherCalls++;res.end('outside');});
+  const other=http.createServer((req,res)=>{if(req.url!=='/favicon.ico')otherCalls++;res.end('outside');});
   await new Promise(r=>other.listen(0,'127.0.0.1',r));
   const outside='http://127.0.0.1:'+other.address().port;
   t.after(async()=>{other.closeAllConnections();await new Promise(r=>other.close(r));});
@@ -210,7 +315,7 @@ test('real Chromium owned-page security guards, origin lock, POST block, streami
     if(req.url==='/streaming-spa'){
       res.setHeader('Content-Type','text/html');
       const filler='Streaming hydrated content block. '.repeat(16);
-      res.end(`<html><title>Streaming</title><body><main><article><h1>streaming ready</h1><p>${filler}</p></article></main><script>fetch("/slow-poll").catch(()=>{})</script></body></html>`);
+      res.end(`<html><title>Streaming</title><body><main><article><h1>streaming ready</h1><p>${filler}</p></article></main><script>fetch("/slow-poll").catch(()=>{});for(let i=0;i<6;i++){const c=new AbortController();fetch("/spa-data?burst="+i,{signal:c.signal}).catch(()=>{});setTimeout(()=>c.abort(),i);}</script></body></html>`);
       return;
     }
     res.setHeader('Content-Type','text/html');
@@ -256,12 +361,25 @@ test('real Chromium owned-page security guards, origin lock, POST block, streami
 
   const redirect=await env.bound[0].invoke({url:env.origin+'/redirect'},signal);
   assert.equal(redirect.status,'failed');
+  assert.equal(redirect.reason,'navigation_scope_blocked');
+  assert.match(redirect.detail,/跨站重定向/);
+  assert.ok(redirect.detail.includes(outside),`expected blocked redirect target in detail, got: ${redirect.detail}`);
   assert.equal(otherCalls,0);
+  // Aborted SPA subresource fetch must not trigger a spurious filterFailed / out-of-scope error.
+  const sameGoalRedirect=await env.tools[0].call(
+    {url:env.origin+'/redirect'},
+    signal,
+    ()=>true,
+    env.context({canReadTarget:target=>target.startsWith(outside)}),
+  );
+  assert.equal(sameGoalRedirect.url,outside+'/forbidden');
+  assert.match(sameGoalRedirect.text,/outside/);
+  assert.equal(otherCalls,1);
   assert.equal(writes,0);
   assert.equal(env.port.pendingApprovals().length,0);
   assert.equal(env.journal.outstanding().length,0);
   const owned=env.db.prepare('SELECT target_id FROM goal_browser_resources WHERE target_id IS NOT NULL').all().map(r=>r.target_id);
-  assert.equal(owned.length,5);
+  assert.equal(owned.length,6);
   const after=(await fetch(env.endpoint+'/json/list').then(r=>r.json())).filter(tab=>tab.type==='page');
   assert.ok(env.baseline.every(id=>after.some(tab=>tab.id===id)));
   assert.ok(owned.every(id=>!after.some(tab=>tab.id===id)));

@@ -21,7 +21,7 @@ const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限',human_review:'待人工复核'};
-let snapshot,view='chat',tab='once',loading=false,pendingForceRefresh=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null;const legacyCache=new Map(),recoverFeedback=new Map();
+let snapshot,view='chat',tab='once',loading=false,pendingForceRefresh=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null,pendingTriggerNotice=null;const legacyCache=new Map(),recoverFeedback=new Map();
 const btn=(text,action,id,revision='')=>`<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
 const permissionChoice=(risk,mode,id,allowDeny=false)=>{
@@ -258,7 +258,18 @@ async function refresh(force=false){if(loading){if(force)pendingForceRefresh=tru
   let full=force||!!pendingGoalCreate||!snapshot||Date.now()-lastFull>=10000;
   if(!full){try{const events=await api('/events?after='+snapshot.eventSeq);full=events.resetRequired||events.events.length>0||events.latest!==snapshot.eventSeq;}catch{full=true;}}
   if(full){snapshot=await api();lastFull=Date.now();const json=JSON.stringify(snapshot);if(json!==lastSnapshot){lastSnapshot=json;render();}}
-  if(snapshot)reconcilePendingGoal(snapshot);
+  if(snapshot){
+    reconcilePendingGoal(snapshot);
+    if(pendingTriggerNotice){
+      const {goalId,prevRunIds,startedAt}=pendingTriggerNotice;
+      const newRun=(snapshot.runs??[]).some(r=>r.goalId===goalId&&!prevRunIds.has(r.id));
+      const stillPlanning=(snapshot.occurrences??[]).some(o=>o.goalId===goalId&&['pending','planning'].includes(o.state));
+      if(newRun||(!stillPlanning&&Date.now()-startedAt>3000)||Date.now()-startedAt>90000){
+        pendingTriggerNotice=null;
+        if(!settingsDialog.open&&$('notice').textContent.includes('规划'))message('');
+      }
+    }
+  }
   if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div></article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;if(pendingForceRefresh){pendingForceRefresh=false;void refresh(true);}}}
 goalKind.addEventListener('change',()=>{$('interval-label').hidden=goalKind.value!=='recurring';});
 newGoalForm.addEventListener('submit',async e=>{
@@ -389,8 +400,18 @@ document.addEventListener('click',async e=>{
   b.disabled=true;
   try{
     const res=await api(route,body);
-    if(a==='goal-run')message(res?.state==='skipped'?'该目标当前已有执行或规划在进行中，未重复入队。':'已触发执行，正在规划任务步骤（通常 15–60 秒）…');
-    else if(a==='retry-plan')message('已重新入队规划，请稍候…');
+    if(a==='goal-run'){
+      if(res?.state==='skipped')message('该目标当前已有执行或规划在进行中，未重复入队。');
+      else{
+        pendingTriggerNotice={goalId:b.dataset.id,prevRunIds:new Set((snapshot?.runs??[]).filter(r=>r.goalId===b.dataset.id).map(r=>r.id)),startedAt:Date.now()};
+        message('已触发执行，正在规划任务步骤（通常 15–60 秒）…');
+      }
+    }
+    else if(a==='retry-plan'){
+      const target=JSON.parse(b.dataset.id);
+      pendingTriggerNotice={goalId:target.goalId,prevRunIds:new Set((snapshot?.runs??[]).filter(r=>r.goalId===target.goalId).map(r=>r.id)),startedAt:Date.now()};
+      message('已重新入队规划，请稍候…');
+    }
     else if(a==='goal-authorize-auto')message('已切换为目标内全自动授权。');
     else if(a==='goal-authorize')message('目标授权已更新。');
     else message('');
