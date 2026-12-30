@@ -1,4 +1,5 @@
 import {GoalModelOutputError} from '../contracts/goal-model-output.js';
+import {GoalUpstreamProviderError} from './goal-model-coordinator.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
 import type {GoalAttempt,GoalClaim,GoalRunSnapshot,GoalTaskSnapshot,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
@@ -58,7 +59,7 @@ export class GoalRuntimeScheduler{
   constructor(private readonly d:Options){}
   private now(){return (this.d.now??Date.now)();}
   private reportError(code:string,e:unknown){
-    const detail=(e instanceof Error?`${e.name}: ${e.message}`:String(e)).replace(/\s+/g,' ').slice(0,240);
+    const detail=(e instanceof Error?`${e.name}: ${e.message}`:String(e)).replace(/\s+/g,' ').slice(0,400);
     this.d.onError?.(`${code}:${detail}`);
   }
   start(){
@@ -194,7 +195,7 @@ export class GoalRuntimeScheduler{
       }
     }catch(e){
       const timedOut=!this.controller.signal.aborted&&(planTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
-      const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':timedOut?'goal_plan_timeout':'goal_plan_failed';
+      const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalUpstreamProviderError?'goal_provider_quota_or_transient':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':timedOut?'goal_plan_timeout':'goal_plan_failed';
       store.settlePlan(c,null,reason,this.now());
       if(reason==='goal_plan_timeout'){
         const count=(this.planRetries.get(retryKey)?.count??0)+1;
@@ -203,7 +204,7 @@ export class GoalRuntimeScheduler{
           if(this.planRetries.size>256)this.planRetries.delete(this.planRetries.keys().next().value!);
         }
       }
-      if(reason==='goal_plan_failed'||reason==='goal_plan_timeout'||reason==='goal_plan_output_invalid'){
+      if(reason==='goal_plan_failed'||reason==='goal_plan_timeout'||reason==='goal_plan_output_invalid'||reason==='goal_provider_quota_or_transient'){
         this.reportError(reason,e);
       }
     }
@@ -365,7 +366,7 @@ export class GoalRuntimeScheduler{
       }
     }catch(e){
       const timedOut=!this.controller.signal.aborted&&(verifyTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
-      const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':timedOut?'verifier_timeout':'verifier_unavailable';
+      const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalUpstreamProviderError?'goal_provider_quota_or_transient':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':timedOut?'verifier_timeout':'verifier_unavailable';
       const settled=this.d.store.settleVerification(c,false,reason,this.now());
       if(settled&&reason==='verifier_timeout'){
         const count=(this.verifyRetries.get(verifyKey)?.count??0)+1;
@@ -375,7 +376,7 @@ export class GoalRuntimeScheduler{
           this.d.store.wakeVerification(c.subject,c.id,this.now()+count*10000);
         }
       }
-      if(reason==='verifier_unavailable'||reason==='verifier_timeout'||reason==='goal_verifier_output_invalid'){
+      if(reason==='verifier_unavailable'||reason==='verifier_timeout'||reason==='goal_verifier_output_invalid'||reason==='goal_provider_quota_or_transient'){
         this.reportError(reason,e);
       }
     }

@@ -14,6 +14,24 @@ interface Options{
   evidence(input:GoalVerificationInput):GoalEvidence|null;
   writeAllowed?(input:GoalOccurrencePlanInput,task:GoalTaskSpec):boolean;
   hasUnknownEffect?(input:GoalVerificationInput):boolean;
+  sanitize?(text:string):string;
+}
+export class GoalUpstreamProviderError extends Error{
+  constructor(readonly preview:string){
+    super(`Upstream provider error (no token usage): ${preview}`);
+    this.name='GoalUpstreamProviderError';
+  }
+}
+const UPSTREAM_PROVIDER_TEXT_RE=/(?:quota|rate\s*limit|too many requests|\b429\b|capacity|exhausted|overloaded|temporarily unavailable|service unavailable|econnrefused|etimedout|timed?\s*out|network error|socket hang up|unauthorized|authentication|please log ?in|forbidden|\b502\b|\b503\b|\b504\b|配额|限流|额度|不可用|网络异常)/i;
+export function classifyZeroUsageOutputError(result:{text:string;inputTokens?:number|null;outputTokens?:number|null},parseError:unknown,sanitize?:(text:string)=>string):never{
+  if(result.inputTokens===null&&result.outputTokens===null){
+    const clean=(sanitize?sanitize(result.text):result.text).replace(/\s+/g,' ').trim().slice(0,180);
+    if(clean&&UPSTREAM_PROVIDER_TEXT_RE.test(clean))throw new GoalUpstreamProviderError(clean);
+    if(clean&&parseError instanceof Error){
+      parseError.message=`${parseError.message}; no_usage_preview=${clean}`;
+    }
+  }
+  throw parseError;
 }
 export interface DetailedVerificationResult{
   evidence:string|null;
@@ -76,7 +94,11 @@ export class GoalModelCoordinator{
     try{
       const result=await model.prompt(prompt,[],{...COORDINATOR_MODEL_LIMITS,outputFormat:'json-object'},signal);
       if(!['stop','end_turn'].includes(result.stopReason)||result.toolCalls!==0||!result.text.trim())return null;
-      return readGoalModelOutput(result.text,schema);
+      try{
+        return readGoalModelOutput(result.text,schema);
+      }catch(parseError){
+        classifyZeroUsageOutputError(result,parseError,this.d.sanitize);
+      }
     }catch(e){failure=e;throw e;}
     finally{
       try{

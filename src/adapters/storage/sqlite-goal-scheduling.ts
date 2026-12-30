@@ -135,7 +135,7 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
   }
   settleVerification(c:GoalVerificationClaim,accepted:boolean,reason:string,now:number){
     safeTime(now);
-    const verdict:VerificationVerdict=accepted?'accepted':(['verifier_unavailable','goal_provider_unavailable','verifier_timeout'].includes(reason)?'inconclusive':'rejected');
+    const verdict:VerificationVerdict=accepted?'accepted':(['verifier_unavailable','goal_provider_unavailable','goal_provider_quota_or_transient','verifier_timeout'].includes(reason)?'inconclusive':'rejected');
     const decision:VerificationDecision={verdict,issues:[],summary:reason};
     return this.tx(()=>{
       // The acceptance call is separately fenced by immutable current Attempt + physical stop.

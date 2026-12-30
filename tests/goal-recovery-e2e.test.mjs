@@ -8,7 +8,8 @@ import {SqliteGoalScheduling} from '../dist/adapters/storage/sqlite-goal-schedul
 import {SqliteGoalChat} from '../dist/adapters/storage/sqlite-goal-chat.js';
 import {GoalKernel} from '../dist/runtime/goal-kernel.js';
 import {GoalRuntimeScheduler} from '../dist/runtime/goal-runtime-scheduler.js';
-import {GoalModelCoordinator} from '../dist/runtime/goal-model-coordinator.js';
+import {GoalModelOutputError} from '../dist/contracts/goal-model-output.js';
+import {GoalModelCoordinator,GoalUpstreamProviderError} from '../dist/runtime/goal-model-coordinator.js';
 import {GoalExecutionSupervisor} from '../dist/runtime/goal-execution-supervisor.js';
 import {GoalMainChat} from '../dist/runtime/goal-main-chat.js';
 import {bindGoalTool,createToolProgressTracker,filterToolsForRecovery} from '../dist/runtime/goal-tool-boundary.js';
@@ -637,4 +638,72 @@ test('GoalNativeAcpProvider mentions reservedToolCalls in boundaryNotice when > 
     assert.ok(seenPrompt.includes('budget of at most 24 gateway tool calls'));
     assert.ok(seenPrompt.includes('reserving the last 4 calls'));
   }finally{await provider.stop();}
+});
+
+test('Zero-usage upstream provider replies are classified and redacted instead of mislabeled as format errors',async t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),store=new SqliteGoalScheduling(db);
+  const def={id:'g-up',kind:'once',title:'Upstream test',objective:'check',acceptance:['ok'],constraints:[],authorizationRef:null,requiredCapabilities:['goal.compute'],triggerSpec:null};
+  kernel.createGoal(def);port.enqueue('g-up','once','manual',1);
+  const mkSession=(reply)=>({
+    pin:testPin,
+    prompt:async()=>({text:reply.text,stopReason:'end_turn',toolCalls:0,inputTokens:reply.inTok,outputTokens:reply.outTok}),
+    stop:async()=>({confirmed:true,evidence:'ok'}),
+  });
+  let currentReply={text:'Rate limit exceeded 429 for key sk-secret-12345',inTok:null,outTok:null};
+  const coordinator=new GoalModelCoordinator({
+    model:()=>mkSession(currentReply),
+    candidates:()=>[{capabilities:['goal.compute'],readOnly:true}],
+    evidence:()=>({subject:'task',id:'t1',objective:'check',criteria:['ok'],requiredCapabilities:[],requiresWrite:false,facts:[{ref:'obs:1',kind:'observation',text:'done'}]}),
+    sanitize:s=>s.replace(/sk-[a-z0-9-]+/gi,'[REDACTED]'),
+  });
+  const errors=[];
+  const scheduler=new GoalRuntimeScheduler({
+    port,store,now:()=>10,onError:e=>errors.push(e),
+    plan:i=>coordinator.plan(i),
+    execute:async()=>{},
+    verify:i=>coordinator.verifyDetailed(i),
+  });
+  try{
+    await scheduler.tick();await setImmediate();
+    assert.equal(store.blockedPlans(5)[0]?.reason,'goal_provider_quota_or_transient');
+    assert.ok(errors.some(e=>e.startsWith('goal_provider_quota_or_transient:GoalUpstreamProviderError:')&&e.includes('[REDACTED]')&&!e.includes('sk-secret-12345')));
+
+    // Zero-usage non-matching prose keeps GoalModelOutputError with redacted no_usage_preview
+    currentReply={text:'Something unusual happened with token sk-secret-99999',inTok:null,outTok:null};
+    await assert.rejects(
+      ()=>coordinator.plan({occurrence:{goalId:'g-up',goalRevision:1,key:'k2',triggerId:'manual',at:1,state:'planning',reason:null},definition:def,signal:new AbortController().signal}),
+      e=>e instanceof GoalModelOutputError&&e.message.includes('no_usage_preview=Something unusual happened with token [REDACTED]')&&!e.message.includes('sk-secret-99999'),
+    );
+
+    // Real-usage non-JSON stays GoalModelOutputError WITHOUT leaking prose preview
+    currentReply={text:'Sure, here is a long non-json plan explanation',inTok:120,outTok:30};
+    await assert.rejects(
+      ()=>coordinator.plan({occurrence:{goalId:'g-up',goalRevision:1,key:'k3',triggerId:'manual',at:1,state:'planning',reason:null},definition:def,signal:new AbortController().signal}),
+      e=>e instanceof GoalModelOutputError&&!e.message.includes('no_usage_preview'),
+    );
+
+    // Verifier zero-usage quota error settles as inconclusive goal_provider_quota_or_transient
+    const run=port.startRun('g-up','once',[{key:'t1',objective:'check',acceptance:['ok'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1}],11);
+    const task=port.listTasks(run.id)[0];
+    const skill={id:'s',version:'v',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+    kernel.registerWorker({id:'w',revision:'v',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:true,bindings:{skills:[{id:'s',version:'v'}],mcp:[]}},{skills:[skill],mcp:[]},11);
+    const claim=port.claim(task.id,12,30000);
+    assert.ok(claim);
+    assert.ok(port.observe(claim.attempt.id,claim.attempt.leaseToken,'done',13));
+    assert.ok(port.confirmStopped(claim.attempt.id,'stopped',14));
+    currentReply={text:'429 Too Many Requests: model quota exhausted',inTok:null,outTok:null};
+    const vScheduler=new GoalRuntimeScheduler({
+      port,store,now:()=>20,onError:e=>errors.push(e),
+      plan:async()=>null,execute:async()=>{},
+      verify:i=>coordinator.verifyDetailed(i),
+    });
+    try{
+      await vScheduler.tick();await setImmediate();
+      const vs=store.verificationStatus(run.id).find(v=>v.subject==='task');
+      assert.equal(vs?.reason,'goal_provider_quota_or_transient');
+      assert.equal(store.verificationHistory(run.id).at(-1)?.verdict,'inconclusive');
+    }finally{await vScheduler.dispose();}
+  }finally{await scheduler.dispose();}
+  assert.ok(new GoalUpstreamProviderError('x') instanceof Error);
 });

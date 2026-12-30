@@ -1,4 +1,5 @@
 import {GoalModelOutputError,readArtifactOutput} from '../domain/goals/goal-model-output.js';
+import {classifyZeroUsageOutputError,GoalUpstreamProviderError} from './goal-model-coordinator.js';
 import {deriveEvidenceRequirements,formatBusinessDate} from '../domain/goals/goal-recovery-policy.js';
 import {isNativeExecutionKind} from '../contracts/goal-native-provider.js';
 import {goalProviderBlocker,type GoalProviderBlocker} from '../contracts/goal-provider-health.js';
@@ -22,6 +23,7 @@ interface Options{
   prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void,onScope:(id:string)=>void,onCollaboration:(r:GoalCollaborationRequest)=>void):Promise<GoalPreparedExecution>;
   incident?(e:GoalFaultEvidence):void;
   providerUnavailable?(claim:GoalClaim,reason:GoalProviderBlocker):void;
+  sanitize?(text:string):string;
   now?:()=>number;
 }
 function buildPreflightSection(task:GoalTaskSnapshot,limits:GoalPromptLimits,nowMs:number,extraPreflight?:string):string{
@@ -61,7 +63,8 @@ export class GoalExecutionSupervisor{
     const incident=(code:string,error:unknown)=>{try{
       const reason=isNativeExecutionKind(claim.worker.executionKind)||claim.worker.executionKind==='acp-api'?goalProviderBlocker(error):null;
       if(reason){providerBlocked=true;this.d.providerUnavailable?.(claim,reason);}
-      this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'?'environment':phase==='prompt'||error instanceof GoalModelOutputError?'model':'unknown',code:reason??(error instanceof GoalModelOutputError?'goal_worker_output_invalid':code),detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
+      const isUpstream=error instanceof GoalUpstreamProviderError;
+      this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'||isUpstream?'environment':phase==='prompt'||error instanceof GoalModelOutputError?'model':'unknown',code:reason??(isUpstream?'goal_provider_quota_or_transient':error instanceof GoalModelOutputError?'goal_worker_output_invalid':code),detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
     }catch{}};
     let prep:GoalPreparedExecution|undefined,pending:{id:string;scope:boolean}|{collaboration:GoalCollaborationRequest}|undefined,observed=false,stopped=false,interrupted=false,authorizationStopped=false;
     const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000)){authorizationStopped=port.executionScopeValid?.(t.id,now())===false;controller.abort();}},5000).unref();
@@ -91,7 +94,10 @@ export class GoalExecutionSupervisor{
       }
       phase='validate';
       if(!result||bounded.aborted||!['stop','end_turn'].includes(result.stopReason)||!result.text.trim())throw Error('Incomplete Worker result');
-      if(t.outputs?.length)readArtifactOutput(result.text,t.outputs);
+      if(t.outputs?.length){
+        try{readArtifactOutput(result.text,t.outputs);}
+        catch(parseError){classifyZeroUsageOutputError(result,parseError,this.d.sanitize);}
+      }
       // One host transaction commits the entire declared output set with its observation and lease fence.
       observed=port.observe(a.id,a.leaseToken,result.text,now());
       if(!observed)throw Error('Fenced Worker observation');

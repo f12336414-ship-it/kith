@@ -18,6 +18,7 @@ const outputReasons={
   verifier_timeout:'独立验收超时（模型响应较慢），系统将自动重试验收，不会重做外部操作。',
   acceptance_not_verified:'独立验收未通过：执行产出未满足验收标准，不会自动重放外部操作。',
   goal_provider_unavailable:'等待模型执行环境恢复',
+  goal_provider_quota_or_transient:'模型配额不足、限流或上游网络异常，请检查模型配额或代理后重试。',
   goal_budget_exhausted:'目标预算已达上限',
   invalid_request:'请求参数无效，请刷新后重试',
   duplicate_request:'操作已提交过，请勿重复点击',

@@ -65,7 +65,7 @@ export class SqliteGoalPlans{
     const trigger=goal.definition.triggerSpec?.find(t=>t.id===triggerId);
     if(goal.definition.kind==='once'&&triggerId!=='manual'||goal.definition.kind==='recurring'&&!trigger)return null;
     if(goal.definition.kind==='once'&&this.db.prepare("SELECT 1 FROM goal_occurrences WHERE goal_id=? AND state<>'skipped'").get(id))return null;
-    const STALE_PLAN_REASONS="('goal_plan_failed','goal_plan_timeout','goal_plan_output_invalid','goal_plan_requires_input')";
+    const STALE_PLAN_REASONS="('goal_plan_failed','goal_plan_timeout','goal_plan_output_invalid','goal_plan_requires_input','goal_provider_quota_or_transient')";
     if(goal.definition.kind==='recurring'&&trigger?.overlap==='skip'){
       const hasActiveRun=!!this.db.prepare("SELECT 1 FROM goal_runs WHERE goal_id=? AND state IN ('active','verifying')").get(id);
       const hasPendingOrWait=!!this.db.prepare(`SELECT 1 FROM goal_occurrences WHERE goal_id=? AND (state IN ('queued','planning') OR (state='blocked' AND (reason IS NULL OR reason NOT IN ${STALE_PLAN_REASONS})))`).get(id);

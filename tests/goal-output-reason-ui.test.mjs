@@ -14,6 +14,7 @@ test('Goal result blockers distinguish missing artifacts, invalid return format,
   assert.match(goalReasonText('goal_plan_output_invalid'),/规划模型已回复.+没有开始执行/);
   assert.match(goalReasonText('goal_worker_output_invalid'),/成果格式无效/);
   assert.equal(goalReasonText('goal_provider_unavailable'),'等待模型执行环境恢复');
+  assert.match(goalReasonText('goal_provider_quota_or_transient'),/配额不足|限流|网络异常/);
   assert.equal(goalReasonText('goal_budget_exhausted'),'目标预算已达上限');
   assert.equal(goalReasonText(undefined),'');
 });
