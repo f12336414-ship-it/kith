@@ -468,3 +468,42 @@ test('P1-3b failed_safe never downgrades confirmed/unknown writes or wipes prior
   assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k4' AND status='active'").get().n),1);
   assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k4' AND status='failed_safe'").get().n),1);
 });
+
+test('CSDN publish reconciles missing externalId via findPublishedArticle and accepts optional articleId',async t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const clock=Date.parse('2026-12-30T06:00:00.000Z');
+  const journal=new SqliteGoalBrowserResources(db,()=>true);
+  let capturedArticleId=null,foundCount=0;
+  const transport={
+    async saveDraft(){throw Error('unused');},
+    async publishArticle(input){
+      capturedArticleId=input.articleId??null;
+      throw Error('CSDN articleId not observed after submit');
+    },
+    async replyComment(){throw Error('unused');},
+    async verifyArticle(){return {confirmed:false};},
+    async findPublishedArticle(_acct,title,_sig,bodyProof){
+      foundCount++;
+      assert.match(title,/可对账发布/);
+      assert.ok(bodyProof&&typeof bodyProof==='object');
+      return {confirmed:true,articleId:'173299999',url:'https://blog.csdn.net/'+ACCOUNT+'/article/details/173299999'};
+    },
+    async verifyCommentReply(){return {confirmed:false};},
+  };
+  const writer=new GoalCsdnWriter(journal,()=>clock,()=>transport);
+  const pubTool=writer.tools({account:ACCOUNT,profile:'',connect:async()=>({endpoint:'http://127.0.0.1:9222',verifiedWs:'ws://127.0.0.1:9222/devtools/browser/x'})}).find(x=>x.name==='csdn_publish');
+  const args={articleKey:'reconcile-pub-1',title:'可对账发布标题',markdownContent:VALID_BODY,summary:VALID_SUMMARY,tags:['Kith'],articleId:'173294254'};
+  const classified=pubTool.classify(args);
+  assert.ok(classified);
+  await assert.rejects(()=>pubTool.call(args,new AbortController().signal,()=>true,{attemptId:'a1',leaseToken:'l1',actionId:'act-pub-1'}),/CSDN articleId not observed/);
+  assert.equal(capturedArticleId,'173294254');
+
+  // Simulate post-submit record with externalId=null (as when submit timed out without draft articleId)
+  journal.recordCsdnWrite({logicalKey:'csdn:publish:reconcile-pub-null',capability:'csdn.publish',account:ACCOUNT,state:'reserved',externalId:null,actionId:'act-pub-null',meta:JSON.stringify({title:'可对账发布标题',bodyProof:buildCsdnBodyProof(VALID_BODY)}),at:clock});
+  const proof=await pubTool.reconcileEffect(classified.operation,'act-pub-null',new AbortController().signal,()=>true);
+  assert.equal(foundCount,1);
+  assert.deepEqual(proof,{state:'confirmed',evidenceRef:'csdn_published:173299999'});
+  const saved=journal.findCsdnWrite('csdn:publish:reconcile-pub-null');
+  assert.equal(saved?.state,'confirmed');
+  assert.equal(saved?.externalId,'173299999');
+});

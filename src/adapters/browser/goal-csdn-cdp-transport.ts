@@ -30,6 +30,7 @@ export interface CsdnWriteTransport{
   publishArticle(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
   replyComment(input:CsdnReplyInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;commentId:string}>;
   verifyArticle(account:string,articleId:string,expectedTitle:string,expectPublished:boolean,signal:AbortSignal,expectedBody?:string|CsdnBodyProof):Promise<{confirmed:boolean;url?:string}>;
+  findPublishedArticle?(account:string,expectedTitle:string,signal:AbortSignal,expectedBody?:string|CsdnBodyProof):Promise<{confirmed:boolean;articleId?:string;url?:string}>;
   verifyCommentReply(account:string,articleId:string,parentCommentId:string,expectedSnippet:string,signal:AbortSignal):Promise<{confirmed:boolean;replyId?:string}>;
 }
 
@@ -75,7 +76,7 @@ function extractArticleIdFromUrl(url:string):string|null{
   try{
     const u=new URL(url),q=u.searchParams.get('articleId');
     if(q&&ID_ONLY_RE.test(q))return q;
-    const m=/\/article\/details\/(\d{4,20})/.exec(u.pathname);
+    const m=/\/(?:article\/details|success)\/(\d{4,20})/.exec(u.pathname);
     return m?m[1]:null;
   }catch{return null;}
 }
@@ -83,12 +84,14 @@ function extractArticleIdFromUrl(url:string):string|null{
 function parseSaveResponseBody(raw:string,base64Encoded?:boolean):{articleId:string|null;error?:string}{
   try{
     const text=base64Encoded?Buffer.from(raw,'base64').toString('utf8'):raw;
-    const body=JSON.parse(text) as {code?:unknown;success?:unknown;message?:unknown;msg?:unknown;id?:unknown;articleId?:unknown;data?:{id?:unknown;articleId?:unknown}};
+    const body=JSON.parse(text) as {code?:unknown;success?:unknown;message?:unknown;msg?:unknown;id?:unknown;articleId?:unknown;url?:unknown;data?:{id?:unknown;articleId?:unknown;url?:unknown}};
     if(body?.success===false)return {articleId:null,error:String(body.message??body.msg??'api_success_false')};
     if(typeof body?.code==='number'&&body.code!==200&&body.code!==0)return {articleId:null,error:`api_code_${body.code}`};
     const candidate=body?.data?.id??body?.data?.articleId??body?.id??body?.articleId;
     const str=candidate===undefined||candidate===null?'':String(candidate);
-    return {articleId:ID_ONLY_RE.test(str)?str:null};
+    if(ID_ONLY_RE.test(str))return {articleId:str};
+    const urlCand=typeof body?.data?.url==='string'?body.data.url:typeof body?.url==='string'?body.url:'';
+    return {articleId:urlCand?extractArticleIdFromUrl(urlCand):null};
   }catch{return {articleId:null};}
 }
 
@@ -421,9 +424,12 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
         if(!submitted)throw new CsdnPreSubmitError('CSDN final publish button not found');
       }
       const waitStart=Date.now();
-      while(Date.now()-waitStart<5000&&!signal.aborted){
+      while(Date.now()-waitStart<8000&&!signal.aborted){
         await sleep(200);
-        if(writeReqs.size>0&&pendingBodyReqIds.size===0&&Date.now()-waitStart>=400)break;
+        const vals=[...writeReqs.values()];
+        const hasArticleId=vals.some(x=>x.ok&&!!x.articleId);
+        const hasExplicitFailure=vals.some(x=>!x.ok&&isExplicitSaveUrl(x.url));
+        if((hasArticleId||hasExplicitFailure)&&pendingBodyReqIds.size===0&&Date.now()-waitStart>=400)break;
       }
       await Promise.allSettled(bodyReads);
       const attempts=[...writeReqs.values()];
@@ -433,7 +439,8 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       if(succeeded.length===0)throw Error(`CSDN ${publish?'publish':'save'} response not confirmed (no 2xx response)`);
       const after=await readCdpMeta(cdp,targetId);
       const bodyArticleId=[...succeeded].reverse().find(x=>x.articleId)?.articleId??null;
-      const articleId=bodyArticleId||extractArticleIdFromUrl(after.url)||input.articleId||null;
+      const domArticleId=publish&&!bodyArticleId?await evalCdpValue<string|null>(cdp,`(()=>{const a=[...document.querySelectorAll('a[href*="/article/details/"]')].map(x=>x.getAttribute('href')||'').find(h=>h.includes(${JSON.stringify(profile.account)}));const m=a&&/\\/article\\/details\\/(\\d{4,20})/.exec(a);return m?m[1]:null;})()`).catch(()=>null):null;
+      const articleId=bodyArticleId||extractArticleIdFromUrl(after.url)||domArticleId||input.articleId||null;
       if(!articleId)throw Error('CSDN articleId not observed after submit');
       return {articleId,url:`${blogOrigin}/${profile.account}/article/details/${articleId}`};
     });
@@ -519,6 +526,27 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
           browser.close();
         }
       }catch{return {confirmed:false};}
+    },
+    async findPublishedArticle(account,expectedTitle,signal,expectedBody){
+      const titleHead=expectedTitle.trim().slice(0,24);
+      if(!titleHead)return {confirmed:false};
+      const listUrl=`${blogOrigin}/community/home-api/v1/get-business-list?page=1&size=20&businessType=blog&username=${encodeURIComponent(account)}`;
+      const list=await fetchText(listUrl,blogOrigin,`${blogOrigin}/${encodeURIComponent(account)}`,signal,profile.proxyUrl?.());
+      if(!list.ok)return {confirmed:false};
+      let items:Array<{articleId?:string|number;title?:string;url?:string}>=[];
+      try{
+        const body=JSON.parse(list.text) as {data?:{list?:Array<{articleId?:string|number;title?:string;url?:string}>}};
+        items=Array.isArray(body.data?.list)?body.data.list:[];
+      }catch{return {confirmed:false};}
+      const candidates=items.filter(x=>String(x.title??'').includes(titleHead)&&ID_ONLY_RE.test(String(x.articleId??''))).slice(0,3);
+      for(const hit of candidates){
+        const articleId=String(hit.articleId);
+        const detailUrl=hit.url||`${blogOrigin}/${encodeURIComponent(account)}/article/details/${encodeURIComponent(articleId)}`;
+        const page=await fetchText(detailUrl,blogOrigin,`${blogOrigin}/${encodeURIComponent(account)}`,signal,profile.proxyUrl?.());
+        if(!page.ok)continue;
+        if(verifyBodyMatches(extractPublishedBodyText(page.text),expectedBody))return {confirmed:true,articleId,url:detailUrl};
+      }
+      return {confirmed:false};
     },
     async verifyCommentReply(account,articleId,parentCommentId,expectedSnippet,signal){
       const url=`${blogOrigin}/phoenix/web/v1/comment/list/${encodeURIComponent(articleId)}?page=1&size=20`;
