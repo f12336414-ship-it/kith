@@ -115,7 +115,7 @@ export function deriveEvidenceRequirements(
       required:true,
     });
   }
-  for(const capability of task.capabilities){
+  for(const capability of task.capabilities??[]){
     if(capability==='goal.compute')continue;
     if(capability.includes('screenshot')){
       reqs.push({
@@ -386,6 +386,9 @@ export function evaluateTaskDisplayStatus(
     case 'failed':
       return base('failed','失败',latestVerification?.reason??task.repairFeedback??'Task failed',false);
     case 'verifying':
+      if(latestVerification?.state==='blocked'){
+        return base('pending_action','验收未通过',latestVerification.reason??'Verification blocked and requires review',true);
+      }
       return base('verifying','验收中',latestVerification?.reason??'Independent verification in progress',false);
     case 'running':
       if(repairActive){

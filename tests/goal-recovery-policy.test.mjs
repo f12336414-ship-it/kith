@@ -222,6 +222,10 @@ test('deriveEvidenceRequirements and formatBusinessDate are generic and determin
   assert.deepEqual(derived.map(r=>r.kind),['action_receipt','read_receipt','screenshot','structured_data']);
   assert.equal(derived.some(r=>r.capability==='goal.compute'),false);
   assert.equal(derived.some(r=>r.capability==='service.write'),false);
+  assert.deepEqual(deriveEvidenceRequirements({outputs:['one','two']}),[
+    {id:'req:out:one',kind:'structured_data',label:'Output artifact one',required:true},
+    {id:'req:out:two',kind:'structured_data',label:'Output artifact two',required:true},
+  ]);
 
   const utcInstant=Date.parse('2026-12-30T16:30:00Z');
   assert.equal(formatBusinessDate(utcInstant,'UTC'),'2026-12-30');
@@ -328,6 +332,14 @@ test('display status explainer and available actions stay consistent across task
   const unverified=evaluateTaskDisplayStatus(task({state:'waiting',blocker:'effect_unverified'}));
   assert.equal(unverified.code,'pending_action');
   assert.deepEqual(unverified.actions,['reconcile_effect']);
+
+  const blockedVerifying=evaluateTaskDisplayStatus(task({state:'verifying'}),{state:'blocked',reason:'missing proof'});
+  assert.equal(blockedVerifying.code,'pending_action');
+  assert.equal(blockedVerifying.needsUserAction,true);
+  assert.equal(blockedVerifying.reason,'missing proof');
+  const activeVerifying=evaluateTaskDisplayStatus(task({state:'verifying'}),{state:'checking',reason:null});
+  assert.equal(activeVerifying.code,'verifying');
+  assert.equal(activeVerifying.needsUserAction,false);
 
   const reviewTask=task({state:'waiting',blocker:'human_review',repairIssues:[issue('access_required')]});
   const review=evaluateTaskDisplayStatus(reviewTask);
