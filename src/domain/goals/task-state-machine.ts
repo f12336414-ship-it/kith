@@ -47,7 +47,8 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
     case 'recovery_requested':{
       const currentCount=t.recoveryCount??0;
       const maxRounds=t.maxRecoveryRounds??MAX_AUTO_RECOVERY_ROUNDS;
-      if(t.state==='verifying'&&e.requestKey.trim()&&Number.isSafeInteger(e.count)&&e.count===currentCount+1&&e.count<=maxRounds&&t.attemptCount<12){
+      const withinRounds=e.manual===true||e.count<=maxRounds;
+      if(t.state==='verifying'&&e.requestKey.trim()&&Number.isSafeInteger(e.count)&&e.count===currentCount+1&&withinRounds&&t.attemptCount<12){
         return next(t,'ready',null,{
           recoveryCount:e.count,
           recoveryMode:e.mode,
@@ -70,6 +71,21 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
       break;
     case 'human_review_required':
       if(t.state==='verifying')return next(t,'waiting','human_review',{recoveryMode:null,repairCapabilities:null});
+      break;
+    case 'human_review_resolved':
+      if(t.state==='waiting'&&t.blocker==='human_review'){
+        if(e.action==='cancel')return next(t,'cancelled',null,clearActiveRepair);
+        if(e.action==='reverify')return next(t,'verifying',null,{recoveryMode:null,repairCapabilities:null});
+        if(e.requestKey.trim()&&t.attemptCount<12){
+          return next(t,'ready',null,{
+            recoveryCount:(t.recoveryCount??0)+1,
+            recoveryMode:e.action,
+            repairFeedback:e.feedback??t.repairFeedback??null,
+            repairCapabilities:e.capabilities??(e.action==='revise_output'?[]:null),
+            lastRecoveryKey:e.requestKey,
+          });
+        }
+      }
       break;
     case 'cancelled':if(t.state==='ready'||t.state==='verifying'||t.state==='waiting'&&t.blocker!=='execution_stopping'&&t.blocker!=='effect_unverified')return next(t,'cancelled',null,clearActiveRepair);break;
   }

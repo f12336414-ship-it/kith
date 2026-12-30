@@ -93,10 +93,11 @@ export type GoalTaskEvent=
  |{type:'effect_resolved';effect:'none'|'confirmed';cancel:boolean}
  |{type:'accepted';evidence:string}
  |{type:'rejected';evidence:string}
- |{type:'recovery_requested';mode:'collect_evidence'|'revise_output';count:number;feedback:string;capabilities:readonly string[];issues:readonly VerificationIssue[];progressFingerprint:string|null;requestKey:string}
+ |{type:'recovery_requested';mode:'collect_evidence'|'revise_output';count:number;feedback:string;capabilities:readonly string[];issues:readonly VerificationIssue[];progressFingerprint:string|null;requestKey:string;manual?:boolean}
  |{type:'recovery_blocked';reason:string}
  |{type:'reconcile_requested'}
  |{type:'human_review_required'}
+ |{type:'human_review_resolved';action:'reverify'|'collect_evidence'|'revise_output'|'cancel';feedback?:string;capabilities?:readonly string[];requestKey:string}
  |{type:'cancelled'};
 export type GoalTaskReducer=(task:GoalTaskSnapshot,event:GoalTaskEvent)=>GoalTaskSnapshot;
 export interface GoalClaim {attempt:GoalAttempt;task:GoalTaskSnapshot;worker:GoalWorkerRegistration}

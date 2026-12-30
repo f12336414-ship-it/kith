@@ -156,6 +156,62 @@ test('state machine enforces recovery bounds, separate crash counts, and human_r
   assert.equal(blocked.blocker,'human_review');
   assert.equal(blocked.repairFeedback,'no progress');
   assert.equal(blocked.recoveryMode,null);
+
+  const manualBeyondMax=reduceGoalTask(task({recoveryCount:2,maxRecoveryRounds:2,attemptCount:11}),{
+    ...reqEvent,
+    count:3,
+    requestKey:'manual-3',
+    manual:true,
+  });
+  assert.equal(manualBeyondMax.state,'ready');
+  assert.equal(manualBeyondMax.recoveryCount,3);
+  assert.throws(()=>reduceGoalTask(task({recoveryCount:2,maxRecoveryRounds:2,attemptCount:12}),{
+    ...reqEvent,
+    count:3,
+    requestKey:'manual-cap',
+    manual:true,
+  }));
+  assert.throws(()=>reduceGoalTask(task({recoveryCount:2,maxRecoveryRounds:2,attemptCount:5}),{
+    ...reqEvent,
+    count:4,
+    requestKey:'manual-skip',
+    manual:true,
+  }));
+
+  const resolvedCancel=reduceGoalTask(review,{type:'human_review_resolved',action:'cancel',requestKey:'hr-cancel'});
+  assert.equal(resolvedCancel.state,'cancelled');
+  assert.equal(resolvedCancel.recoveryMode,null);
+  assert.equal(resolvedCancel.repairCapabilities,null);
+
+  const resolvedReverify=reduceGoalTask(review,{type:'human_review_resolved',action:'reverify',requestKey:'hr-reverify'});
+  assert.equal(resolvedReverify.state,'verifying');
+  assert.equal(resolvedReverify.blocker,null);
+  assert.equal(resolvedReverify.recoveryMode,null);
+
+  const resolvedCollect=reduceGoalTask(
+    task({state:'waiting',blocker:'human_review',recoveryCount:2,attemptCount:4,repairFeedback:'old'}),
+    {type:'human_review_resolved',action:'collect_evidence',feedback:'re-check tab',capabilities:['browser.read'],requestKey:'hr-collect'},
+  );
+  assert.equal(resolvedCollect.state,'ready');
+  assert.equal(resolvedCollect.blocker,null);
+  assert.equal(resolvedCollect.recoveryCount,3);
+  assert.equal(resolvedCollect.recoveryMode,'collect_evidence');
+  assert.equal(resolvedCollect.repairFeedback,'re-check tab');
+  assert.deepEqual(resolvedCollect.repairCapabilities,['browser.read']);
+  assert.equal(resolvedCollect.lastRecoveryKey,'hr-collect');
+
+  const resolvedRevise=reduceGoalTask(
+    task({state:'waiting',blocker:'human_review',recoveryCount:1,attemptCount:2,maxAttempts:1,failedAttempts:1}),
+    {type:'human_review_resolved',action:'revise_output',requestKey:'hr-revise'},
+  );
+  assert.equal(resolvedRevise.state,'ready');
+  assert.equal(resolvedRevise.recoveryMode,'revise_output');
+  assert.deepEqual(resolvedRevise.repairCapabilities,[]);
+  assert.equal(reduceGoalTask(resolvedRevise,{type:'claimed'}).state,'running');
+
+  assert.throws(()=>reduceGoalTask(task({state:'waiting',blocker:'authorization'}),{type:'human_review_resolved',action:'reverify',requestKey:'bad-blocker'}));
+  assert.throws(()=>reduceGoalTask(review,{type:'human_review_resolved',action:'collect_evidence',requestKey:'   '}));
+  assert.throws(()=>reduceGoalTask(task({state:'waiting',blocker:'human_review',attemptCount:12}),{type:'human_review_resolved',action:'revise_output',requestKey:'cap'}));
 });
 
 test('deriveEvidenceRequirements and formatBusinessDate are generic and deterministic',()=>{
