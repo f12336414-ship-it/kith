@@ -86,12 +86,12 @@ test('ExternalActionGuard prevents intra-task and cross-task duplicate publishes
         status: 'confirmed',
         externalId: '200123456',
         externalUrl: 'https://x.com/MBene99866/status/200123456',
-      }, {taskId:'t_x1',scopeId:'ws:social-ops'});
+      }, {taskId:'t_x1',scopeId:'ws:social-ops'}, 'reserved', 'adapter');
       assert.equal(fin1.updated, true);
       assert.equal(fin1.action?.status, 'confirmed');
-      assert.equal(guard.finish(release, owner).updated, false);
-      assert.equal(guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: '200123456' }, owner).updated, true);
-      assert.equal(guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: 'other' }, owner).updated, false);
+      assert.equal(guard.finish(release, owner, 'reserved', 'adapter').updated, false);
+      assert.equal(guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: '200123456' }, owner, 'reserved', 'adapter').updated, true);
+      assert.equal(guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: 'other' }, owner, 'reserved', 'adapter').updated, false);
 
       const dupAfterConfirmed = guard.reserve({
         platform: 'x', account: '@MBene99866', actionType: 'publish',
@@ -121,10 +121,10 @@ test('ExternalActionGuard prevents intra-task and cross-task duplicate publishes
 
       const review = { taskId: 't_review', scopeId: 'main' };
       const clear = { actionId: rUnc.actionId, status: 'failed_safe' };
-      assert.equal(guard.finish(clear, review, 'uncertain').updated, false);
-      assert.equal(guard.finish({ ...clear, note: 'verified' }, owner, 'uncertain').updated, false);
+      assert.equal(guard.reconcileByUser(clear, review).updated, false);
+      assert.equal(guard.reconcileByUser({ ...clear, note: 'verified' }, owner).updated, false);
       // Reconciled failed_safe releases the lock for retry
-      guard.finish({ actionId: rUnc.actionId, status: 'failed_safe', note: 'Verified absent on CSDN' }, {taskId:'t_review',scopeId:'main'}, 'uncertain');
+      assert.equal(guard.reconcileByUser({ actionId: rUnc.actionId, status: 'failed_safe', note: 'Verified absent on CSDN' }, {taskId:'t_review',scopeId:'main'}).updated, true);
       const retrySafe = guard.reserve({
         platform: 'csdn', account: 'm0_59392335', actionType: 'publish',
         title: 'Ep03', content: 'CSDN draft body', taskId: 't_csdn2',

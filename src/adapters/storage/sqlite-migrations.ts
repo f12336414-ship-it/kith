@@ -13,6 +13,7 @@ import { applyMemoryV24Migration, applyMemoryV25Migration } from './sqlite-v24-s
 import { applyReliabilityV26Migration } from './sqlite-v26-schema.js'; import { applyMailMandateMigration } from './sqlite-v27-schema.js';
 import { applyExactMailConstraintMigration } from './sqlite-v28-schema.js'; import { applyExactPolicyConstraintMigration } from './sqlite-v29-schema.js';
 import { applyPlanAcceptanceCriteriaMigration } from './sqlite-v30-schema.js'; import { applyWorkerProfilesMigration } from './sqlite-v31-schema.js';
+import { applyTrustedExternalActionDedupMigration } from './sqlite-v32-schema.js';
 interface MigrationContext {
   projectSlug: (name: string) => string;
   readArtifact?: (path: string) => string | null;
@@ -29,30 +30,20 @@ const MIGRATIONS: SqliteMigration[] = [
     name: 'scoped_chat_context_and_trigram_fts',
     apply: (db) => {
       const cols = db.prepare('PRAGMA table_info(messages);').all() as Array<Record<string, unknown>>;
-      const hasScopeCol = cols.some((c) => String(c.name) === 'scope_id');
-      if (!hasScopeCol) {
+      if (!cols.some((c) => String(c.name) === 'scope_id')) {
         db.exec("ALTER TABLE messages ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'main';");
       }
-      db.exec('CREATE INDEX IF NOT EXISTS idx_messages_scope_created ON messages(scope_id, created_at DESC);');
       db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_messages_scope_created ON messages(scope_id, created_at DESC);
         CREATE TABLE IF NOT EXISTS scope_contexts (
-          scope_id TEXT PRIMARY KEY,
-          summary_text TEXT NOT NULL DEFAULT '',
-          summary_up_to_msg_id TEXT,
-          window_start_at TEXT,
-          updated_at TEXT NOT NULL
+          scope_id TEXT PRIMARY KEY, summary_text TEXT NOT NULL DEFAULT '',
+          summary_up_to_msg_id TEXT, window_start_at TEXT, updated_at TEXT NOT NULL
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-          message_id UNINDEXED,
-          scope_id UNINDEXED,
-          content,
-          tokenize = 'trigram'
+          message_id UNINDEXED, scope_id UNINDEXED, content, tokenize = 'trigram'
         );
-      `);
-      db.exec(`
         INSERT INTO messages_fts(message_id, scope_id, content)
-        SELECT id, scope_id, content FROM messages
-        WHERE id NOT IN (SELECT message_id FROM messages_fts);
+        SELECT id, scope_id, content FROM messages WHERE id NOT IN (SELECT message_id FROM messages_fts);
       `);
     },
   },
@@ -126,21 +117,10 @@ const MIGRATIONS: SqliteMigration[] = [
     apply(db) {
       db.exec(`
         CREATE TABLE external_actions (
-          id TEXT PRIMARY KEY,
-          task_id TEXT,
-          scope_id TEXT NOT NULL DEFAULT 'main',
-          platform TEXT NOT NULL,
-          account TEXT NOT NULL,
-          action_type TEXT NOT NULL,
-          content_hash TEXT NOT NULL,
-          title TEXT,
-          target_hint TEXT,
-          status TEXT NOT NULL,
-          external_id TEXT,
-          external_url TEXT,
-          note TEXT,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
+          id TEXT PRIMARY KEY, task_id TEXT, scope_id TEXT NOT NULL DEFAULT 'main',
+          platform TEXT NOT NULL, account TEXT NOT NULL, action_type TEXT NOT NULL,
+          content_hash TEXT NOT NULL, title TEXT, target_hint TEXT, status TEXT NOT NULL,
+          external_id TEXT, external_url TEXT, note TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
         );
         CREATE UNIQUE INDEX idx_external_actions_active
           ON external_actions(platform, account, action_type, content_hash)
@@ -273,6 +253,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 26, name: 'task_verifications_reliability_v26', apply(db) { applyReliabilityV26Migration(db); } },
   { version: 27, name: 'mail_mandate_and_task_grants', apply: applyMailMandateMigration },
   { version: 28, name: 'exact_mail_execution_constraint_target', apply: applyExactMailConstraintMigration }, { version: 29, name: 'exact_policy_constraint_target', apply: applyExactPolicyConstraintMigration }, { version: 30, name: 'plan_acceptance_criteria', apply: applyPlanAcceptanceCriteriaMigration }, { version: 31, name: 'worker_profiles_and_history', apply: applyWorkerProfilesMigration },
+  { version: 32, name: 'trusted_external_action_dedup', apply: applyTrustedExternalActionDedupMigration },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 export function getSchemaVersion(db: DatabaseSync): number {

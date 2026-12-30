@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {createSqliteStorage} from '../dist/adapters/storage/sqlite-database.js';
-import {runSqliteMigrations} from '../dist/adapters/storage/sqlite-migrations.js';
+import {LATEST_SCHEMA_VERSION,runSqliteMigrations} from '../dist/adapters/storage/sqlite-migrations.js';
 import {workerMatchesTask,workerTaskModelPin} from '../dist/contracts/worker-types.js';
 import {createWorkerRoutes} from '../dist/adapters/channels/web-routes-workers.js';
 import {WebChannel} from '../dist/adapters/channels/web-channel.js';
@@ -37,7 +37,8 @@ test('V30 migration creates one default worker without inventing historic assign
   db.close();
   let s=createSqliteStorage(file,dir);
   try {
-    assert.equal(s.getSchemaVersion(),31);
+    assert.equal(s.getSchemaVersion(),LATEST_SCHEMA_VERSION);
+    assert.ok(LATEST_SCHEMA_VERSION>=31);
     const [w]=s.workers.list();assert.equal(w.id,'default');assert.equal(w.maxConcurrency,7);
     assert.equal(s.tasks.getById('old').workerAssignment,undefined);assert.deepEqual(s.workers.history('default'),[]);
     assert.equal(s.workers.update('default',w.revision,{enabled:false}).enabled,false);

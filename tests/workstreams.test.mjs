@@ -256,6 +256,7 @@ test('An old active task remains counted and archived links never expand to a SQ
       for (let i = 0; i < 100; i++) {
         const task = { ...seed, id: 'arch-' + i, idempotencyKey: 'k' + i, title: 'done ' + i };
         store.tasks.create(task);
+        store.tasks.claim(task);
         store.tasks.finish({ taskId: task.id, summary: task.title, status: 'done', finishedAt: new Date().toISOString() });
       }
       const one = workstreams.getWorkstream('alpha');

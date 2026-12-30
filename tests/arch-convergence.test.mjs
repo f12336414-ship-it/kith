@@ -194,7 +194,7 @@ test('03 & 04: Reverse-order B-only confirmation leaves A needs_check, and Exter
         taskId, scopeId: 'ws:blog-ops',
       });
       assert.equal(resvB.allowed, true);
-      guard.finish({ actionId: resvB.actionId, status: 'confirmed', externalId: '222B', externalUrl: 'https://blog.csdn.net/me/article/details/100#222B' }, { taskId, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: resvB.actionId, status: 'confirmed', externalId: '222B', externalUrl: 'https://blog.csdn.net/me/article/details/100#222B' }, { taskId, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
 
       // Canonical dedup blocks second reply to 222B with rewritten text via '#222B' or 'csdn:comment:222B' or 'reply_comment'
       const dup1 = guard.reserve({
@@ -229,7 +229,7 @@ test('03 & 04: Reverse-order B-only confirmation leaves A needs_check, and Exter
       const cnPlan = planEventSettlement([rCn], [{
         id: 'act_cn1', taskId, scopeId: 'ws:blog-ops', platform: 'cnblogs', account: 'me',
         actionType: 'reply', contentHash: 'h', targetKey: 'comment:555',
-        status: 'confirmed', createdAt: now, updatedAt: now,
+        status: 'confirmed', evidenceSource: 'adapter', createdAt: now, updatedAt: now,
       }], task, { taskId, scopeId: 'ws:blog-ops', status: 'done', summary: 'Done', finishedAt: now });
       assert.equal(cnPlan.ops[0]?.status, 'needs_check');
     } finally {
@@ -388,7 +388,7 @@ test('10: pendingScopeActions finds old uncertain actions past 30 global actions
           platform: 'x', account: 'other', actionType: 'post', targetHint: `post-${i}`,
           content: `msg-${i}`, taskId: `tx-${i}`, scopeId: 'ws:social-ops',
         });
-        guard.finish({ actionId: res.actionId, status: 'confirmed' }, { taskId: `tx-${i}`, scopeId: 'ws:social-ops' });
+        guard.finish({ actionId: res.actionId, status: 'confirmed' }, { taskId: `tx-${i}`, scopeId: 'ws:social-ops' }, 'reserved', 'adapter');
       }
       const pending = pendingScopeActions(store.actions, 'blog-ops');
       assert.equal(pending.length, 1);

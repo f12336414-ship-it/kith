@@ -1,8 +1,13 @@
-import type { ExternalActionRecord, TaskVerificationRecord } from '../../contracts/external-action-types.js';
+import {
+  isTrustedEvidenceSource,
+  isTrustedVerificationEvidence,
+  isUnverifiedExternalAction,
+  type ExternalActionRecord,
+  type TaskVerificationRecord,
+} from '../../contracts/external-action-types.js';
 import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
-import { isTrustedVerificationEvidence } from '../tasks/external-action-guard.js';
 import { assessWorkstreamSafety, needsReadOnlyReconcileForTask, resolveRootHumanCheckTarget } from './workstream-human-check.js';
-import { transitionWorkstreamWait } from './workstream-state-machine.js';
+import { collectLiveTaskIds, listScopeUnverifiedActions, partitionPendingActions, transitionWorkstreamWait } from './workstream-state-machine.js';
 
 export type RootVerificationStatus = 'not_required' | 'pending' | 'confirmed' | 'failed_safe' | 'mixed_settled';
 
@@ -18,8 +23,7 @@ export interface RootVerificationSnapshot {
 }
 
 const isTrustedTaskVer = (v: TaskVerificationRecord): boolean =>
-  (v.status === 'confirmed' || v.status === 'failed_safe')
-  && (v.evidenceSource === 'adapter' || v.evidenceSource === 'verified_readonly' || v.evidenceSource === 'user_reconcile');
+  (v.status === 'confirmed' || v.status === 'failed_safe') && isTrustedEvidenceSource(v.evidenceSource);
 
 export function collectRootActions(
   rootTask: import('../../contracts/types.js').TaskRecord | null | undefined,
@@ -66,7 +70,7 @@ export function evaluateRootVerification(input: {
     else pendingActionIds.push(a.id);
   }
   for (const a of scopePending) {
-    if (!seenActionIds.has(a.id)) pendingActionIds.push(a.id);
+    if (!seenActionIds.has(a.id) && isUnverifiedExternalAction(a)) pendingActionIds.push(a.id);
   }
   if (pendingActionIds.length > 0) {
     return {
@@ -108,32 +112,44 @@ export function confirmWorkstreamVerification(
   const ws = deps.workstreams.getWorkstream(slug);
   if (!ws) return { ok: false, reason: 'not_found' as const };
   const scopeId = `ws:${ws.slug}`;
-  if (input.actionId && deps.actionRepo?.finish) {
+  const activeTasks = deps.taskRepo?.listActive() ?? [];
+  const circuit = deps.schedule.getCircuit(ws.slug);
+  const safety = deps.taskRepo
+    ? assessWorkstreamSafety(ws.slug, { activeTasks, actionRepo: deps.actionRepo, circuit })
+    : null;
+  const targetId = input.taskId?.trim() || (safety ? resolveRootHumanCheckTarget(safety.loopHumanChecks, safety.allHumanChecks)?.id : undefined);
+  const targetTask = targetId ? (deps.taskRepo?.getById?.(targetId) ?? activeTasks.find((t) => t.id === targetId) ?? null) : null;
+  if (targetTask && targetTask.scopeId && targetTask.scopeId !== scopeId) {
+    return { ok: false, reason: 'task_scope_mismatch' as const, settled: false };
+  }
+  const matchesEffectCircuit = circuit?.reason === 'effect_started' && (!circuit.taskId || circuit.taskId === targetId);
+  if (input.taskId?.trim() && !input.actionId && targetTask?.status !== 'needs_human_check' && !matchesEffectCircuit) {
+    return { ok: false, reason: 'task_not_awaiting_human_check' as const, settled: false };
+  }
+  if (input.actionId) {
+    if (!deps.actionRepo?.finish) return { ok: false, reason: 'action_not_reconcilable' as const, settled: false };
     const act = deps.actionRepo.getById?.(input.actionId);
+    if (act && act.scopeId !== scopeId) return { ok: false, reason: 'action_scope_mismatch' as const, settled: false };
     // Mail is reconciled only by the paired-owner management path, not a generic workstream resolution.
     if (act?.platform === 'email' && act.actionType === 'send') return { ok: false, reason: 'mail_owner_review_required' as const };
-    deps.actionRepo.finish(
-      { actionId: input.actionId, status: input.outcome, note: input.note || `人工确认：${input.outcome}` },
-      { taskId: act?.taskId ?? input.taskId ?? 'manual_verify', scopeId },
+    const reconciled = deps.actionRepo.finish(
+      { actionId: input.actionId, status: input.outcome, note: input.note?.trim() || `人工确认：${input.outcome}` },
+      { taskId: act?.taskId ?? input.taskId?.trim() ?? 'manual_verify', scopeId },
       'uncertain',
       'user_reconcile',
     );
-  }
-  const safety = deps.taskRepo
-    ? assessWorkstreamSafety(ws.slug, { activeTasks: deps.taskRepo.listActive(), actionRepo: deps.actionRepo, circuit: deps.schedule.getCircuit(ws.slug) })
-    : null;
-  const targetId = input.taskId?.trim() || (safety ? resolveRootHumanCheckTarget(safety.loopHumanChecks, safety.allHumanChecks)?.id : undefined);
-  if (targetId && deps.verifications && !input.actionId) {
+    if (!reconciled) return { ok: false, reason: 'action_not_reconcilable' as const, settled: false };
+  } else if (targetId && deps.verifications) {
     deps.verifications.upsert({
       taskId: targetId, operationKey: input.operationKey?.trim() || '__task__', scopeId,
       status: input.outcome, evidenceSource: 'user_reconcile', verifiedBy: input.actor || 'user',
       note: input.note, verifiedAt: new Date().toISOString(),
     });
   }
-  const activeTasks = deps.taskRepo?.listActive() ?? [];
-  const circuit = deps.schedule.getCircuit(ws.slug);
-  const targetTask = targetId ? (deps.taskRepo?.getById?.(targetId) ?? activeTasks.find((t) => t.id === targetId) ?? null) : null;
-  const scopePending = deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }).filter((a) => a.scopeId === scopeId) ?? [];
+  const scopePending = partitionPendingActions(
+    listScopeUnverifiedActions(deps.actionRepo, scopeId),
+    collectLiveTaskIds(activeTasks, scopeId, targetId),
+  ).unresolvedActions;
   const ver = evaluateRootVerification({
     rootTask: targetTask,
     rootActions: collectRootActions(targetTask, deps.actionRepo),
@@ -141,9 +157,13 @@ export function confirmWorkstreamVerification(
     taskVerifications: targetId && deps.verifications ? deps.verifications.listByTask(targetId) : [],
     circuit,
   });
-  if (ver.canSettleRoot && targetId && deps.taskRepo) {
-    deps.taskRepo.updateStatus(targetId, 'cancelled', JSON.stringify({ taskId: targetId, status: 'cancelled', summary: `人工核验确认：${input.outcome}`, finishedAt: new Date().toISOString() }));
-    if (ver.status === 'failed_safe') deps.events?.resolveByTask(targetId, 'queued', '人工确认未生效，释放事件占用');
+  if (ver.canSettleRoot && targetTask && targetTask.status === 'needs_human_check' && deps.taskRepo) {
+    deps.taskRepo.updateStatus(
+      targetTask.id,
+      'cancelled',
+      JSON.stringify({ taskId: targetTask.id, status: 'cancelled', summary: `人工核验确认：${input.outcome}`, finishedAt: new Date().toISOString() }),
+    );
+    if (ver.status === 'failed_safe') deps.events?.resolveByTask(targetTask.id, 'queued', '人工确认未生效，释放事件占用');
   }
   if (ver.canSettleRoot && circuit?.reason === 'effect_started') deps.schedule.clearCircuit(ws.slug);
   const remaining = deps.taskRepo

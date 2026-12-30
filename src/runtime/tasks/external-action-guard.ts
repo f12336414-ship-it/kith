@@ -11,6 +11,7 @@ import type {
   ExternalActionReserveResult,
   NotifierPort,
 } from '../../contracts/ports.js';
+import { isTrustedEvidenceSource, isTrustedVerificationEvidence } from '../../contracts/external-action-types.js';
 import { mailAddress, mailAddressList, type MailMandateStore, type MailSendPermit } from '../../contracts/mail-mandates.js';
 import { buildMailAction } from '../permissions/mail-intent.js';
 import { redactSecrets } from '../../kernel/dlp.js';
@@ -27,15 +28,11 @@ function isValidPublicHttpUrl(raw?: string): boolean {
   }
 }
 
-export function isTrustedActionEvidence(action: ExternalActionRecord): boolean {
-  if (action.status !== 'confirmed') return false;
-  const src = action.evidenceSource;
-  if (src === 'adapter' || src === 'user_reconcile' || src === 'verified_readonly') return true;
-  if (src === 'model_reported' || src === 'model_reconcile') return isValidPublicHttpUrl(action.externalUrl);
-  return isValidPublicHttpUrl(action.externalUrl);
+export function isTrustedActionEvidence(action: Pick<ExternalActionRecord, 'status' | 'evidenceSource'>): boolean {
+  return action.status === 'confirmed' && isTrustedEvidenceSource(action.evidenceSource);
 }
 
-export { isTrustedVerificationEvidence } from '../../contracts/external-action-types.js';
+export { isTrustedVerificationEvidence };
 
 function normalizeText(raw: string | undefined): string {
   return (raw ?? '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();

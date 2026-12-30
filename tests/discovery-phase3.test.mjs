@@ -376,6 +376,7 @@ test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-s
         finishedAt: new Date().toISOString(),
       };
       coord.start();
+      store.tasks.claim(store.tasks.getById(opsHandoff.taskId));
       store.tasks.finish(opsReceipt, opsArtifactText);
       bus.emit('task.completed', { receipt: opsReceipt });
       await new Promise((r) => setTimeout(r, 30));

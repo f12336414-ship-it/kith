@@ -2,6 +2,7 @@ import { commitScheduledOccurrence } from './scheduled-occurrence.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { EmailPort } from '../../contracts/email-types.js';
+import { isTrustedVerificationEvidence } from '../../contracts/external-action-types.js';
 import type {
   EventInboxRepo,
   EventSubscriptionRepo,
@@ -258,7 +259,7 @@ export class MonitorCoordinator {
   ): ReturnType<typeof parseMonitorScriptOutput> {
     if (!this.deps.actionRepo) return parsed;
     const actions = this.deps.actionRepo.listRecent({ scopeId: 'ws:' + plan.slug, platform: plan.platform, limit: 30 })
-      .filter((a) => a.status === 'confirmed' && isReplyActionType(a.actionType));
+      .filter((a) => a.status === 'confirmed' && isTrustedVerificationEvidence(a) && isReplyActionType(a.actionType));
     if (actions.length === 0) return parsed;
     const sinceMs = (plan.lastSuccessAt ? Date.parse(plan.lastSuccessAt) : nowMs - 15 * 60_000) - 120_000;
     const kept: IngestEventInput[] = [];

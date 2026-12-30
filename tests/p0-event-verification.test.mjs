@@ -40,7 +40,7 @@ test('T05: Strict 1-to-1 per-event verification, zero prose/single-candidate gue
         taskId: t1.id, scopeId: 'ws:blog-ops',
       });
       assert.equal(rev1.allowed, true);
-      env.actionGuard.finish({ actionId: rev1.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/c/101' }, { taskId: t1.id, scopeId: 'ws:blog-ops' });
+      env.actionGuard.finish({ actionId: rev1.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/c/101' }, { taskId: t1.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const partialPlan = planEventSettlement(dispatched, env.store.actions.listByTask(t1.id), t1, {
         taskId: t1.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'replied 101', finishedAt: now,
       });
@@ -203,7 +203,7 @@ test('T07b: post-count events match confirmed replies by post ID and reconcile s
       env.actionGuard.finish({
         actionId: actA.actionId, status: 'confirmed', externalId: '5432946',
         externalUrl: 'https://www.cnblogs.com/smilexmr/p/23946497#5432946', note: 'done A',
-      }, { taskId: tBatch.id, scopeId: 'ws:blog-ops' });
+      }, { taskId: tBatch.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
 
       // Single reply on post 23946497 settles ONLY evA -> verified; evB stays needs_check (wrong post!)
       const dispatched = env.store.events.listDispatchedByTask(tBatch.id);
@@ -223,7 +223,7 @@ test('T07b: post-count events match confirmed replies by post ID and reconcile s
       env.actionGuard.finish({
         actionId: actB.actionId, status: 'confirmed', externalId: '5432948',
         externalUrl: 'https://www.cnblogs.com/smilexmr/p/23954514#5432948', note: 'done B',
-      }, { taskId: tBatch.id, scopeId: 'ws:blog-ops' });
+      }, { taskId: tBatch.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
 
       const echoA = env.store.events.ingest({
         source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',

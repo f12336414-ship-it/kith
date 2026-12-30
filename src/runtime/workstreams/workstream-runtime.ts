@@ -8,7 +8,7 @@ import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { readStep } from './workstream-protocol.js';
 import { executionReportForTask } from './workstream-result.js';
-import { isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
+import { isReconcileTask, matchesLoginWait, pendingScopeActions } from './workstream-recovery.js';
 import { buildTriggerPayload, taskExecutionSlice } from './workstream-task-contract.js';
 import { evaluateWorkstreamExecutionGate, type ReconcileAuthContext } from './workstream-execution-gate.js';
 import { assessWorkstreamSafety, parseWorkstreamTaskMeta, planManualHumanCheckTrigger, readSupersedesTaskId, resolveRootHumanCheckTarget } from './workstream-human-check.js';
@@ -256,7 +256,7 @@ export class WorkstreamRuntime {
       const rootId = meta.supersedesTaskId ?? readSupersedesTaskId(task);
       const rootTask = rootId ? (this.deps.taskRepo?.getById?.(rootId) ?? activeTasks.find((t) => t.id === rootId) ?? null) : null;
       const rootActions = collectRootActions(rootTask, this.deps.actionRepo);
-      const scopePending = this.deps.actionRepo?.listRecent({ scopeId: `ws:${slug}`, statuses: ['reserved', 'uncertain'], limit: 100 }).filter((a) => a.scopeId === `ws:${slug}`) ?? [];
+      const scopePending = pendingScopeActions(this.deps.actionRepo, slug, activeTasks, task.id);
       const taskVers = rootTask && this.deps.verifications ? this.deps.verifications.listByTask(rootTask.id) : [];
       const verification = evaluateRootVerification({ rootTask, rootActions, scopePendingActions: scopePending, taskVerifications: taskVers, circuit });
       const otherHumanCheckCount = activeTasks.filter((t) => t.status === 'needs_human_check' && t.scopeId === `ws:${slug}` && t.id !== rootTask?.id && !parseWorkstreamTaskMeta(t).isReadOnlyReconcile).length;

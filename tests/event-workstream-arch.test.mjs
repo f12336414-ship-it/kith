@@ -274,7 +274,7 @@ test('3, 4, 5, 6, 7, 8: Multi-layer dedupe, monitoring decoupled from running/ap
       const guard = new ExternalActionGuard({ repo: env.store.actions, eventBus: env.bus });
       const r1 = guard.reserve({ platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetHint: 'https://www.cnblogs.com/smilexmr/p/239#5432888', content: '谢谢支持！', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
       assert.equal(r1.allowed, true);
-      guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: '999' }, { taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: '999' }, { taskId: busyTask.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const r2Dup = guard.reserve({ platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetHint: 'https://www.cnblogs.com/smilexmr/p/239#5432888', content: '完全换一套新措辞再回复一次', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
       assert.equal(r2Dup.allowed, false);
       const upd1 = guard.reserve({ platform: 'juejin', account: 'me', actionType: 'article_update', targetHint: 'Ep01', content: '加 Ep02 链接', taskId: busyTask.id, scopeId: 'ws:blog-ops' });

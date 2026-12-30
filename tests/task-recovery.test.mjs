@@ -356,7 +356,7 @@ test('Multi-platform budget and failure show the affected platform and preserve 
     assert.match(text, /kith_platform_step/);
     h.store.actions.reserve({ id:'post', taskId:req.taskId, scopeId:'ws:blog', platform:'cnblogs',
       account:'demo', actionType:'publish', contentHash:'digest' });
-    h.store.actions.finish({ actionId:'post', status:'confirmed', externalId:'123' }, {taskId:req.taskId,scopeId:'ws:blog'}, 'reserved');
+    h.store.actions.finish({ actionId:'post', status:'confirmed', externalId:'123' }, {taskId:req.taskId,scopeId:'ws:blog'}, 'reserved', 'adapter');
     h.manager.reportPlatform(req.taskId,{platform:'juejin',status:'blocked',detail:'昵称核对需登录'});
     assert.throws(() => h.manager.reportPlatform(req.taskId,{platform:'unknown',status:'running',detail:'other'}));
     for (let i=0;i<11;i++) cb.onToolUpdate(String(i),'browser','pending');

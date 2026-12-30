@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { HumanEventDecision } from '../../contracts/monitoring-types.js';
+import { TRUSTED_EVIDENCE_SOURCES_SQL } from './sqlite-v32-schema.js';
 
 const COUNT_KEY_RE = /^(.+):count:(\d+)$/;
 const POST_COUNT_KEY_RE = /^([^:]+):post:([^:]+):count:(\d+)$/i;
@@ -34,6 +35,7 @@ function reconcilePostCountNeedsCheckInTx(db: DatabaseSync, now = new Date().toI
   const listActs = db.prepare(
     `SELECT id, target_hint, external_url, updated_at FROM external_actions
      WHERE scope_id = ? AND lower(platform) = lower(?) AND status = 'confirmed'
+       AND evidence_source IN (${TRUSTED_EVIDENCE_SOURCES_SQL})
        AND action_type IN ('reply', 'comment_reply', 'reply_comment') AND external_url LIKE 'http%'
      ORDER BY updated_at DESC LIMIT 40`
   );

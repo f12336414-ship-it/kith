@@ -62,6 +62,7 @@ test('Scoped idempotency and transactional outbox survive archive, crash, replay
   assert.notEqual(tasks.dispatchTask(create('1')).task.id, tasks.dispatchTask(create('2')).task.id);
   assert.throws(() => tasks.dispatchTask({ ...create('x'), scopeId: 'ws:beta' }), /scope/);
   const raw = 'result '.repeat(400) + 'END_OF_ORIGINAL';
+  store.tasks.claim(a);
   store.tasks.markSideEffect(a.id);
   store.tasks.finish(result(a), raw);
   assert.equal(store.tasks.getById(a.id).deliveryStatus, 'pending');

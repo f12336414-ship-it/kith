@@ -353,6 +353,7 @@ test('Webhook recovery remains tied to the tripped step across unrelated tasks a
     try {
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha' });
       const run = runtime.triggerStep('alpha', { source: 'user', summary: 'publish' }).task;
+      store.tasks.claim(run);
       store.tasks.markSideEffect(run.id);
       const receipt = { taskId: run.id, status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
       store.tasks.finish(receipt);
@@ -376,6 +377,7 @@ test('A busy workstream keeps its continuation after delivery acknowledgement, r
       const other = tasks.dispatchTask({ project: 'alpha', kind: 'research', title: 'Read only' }).task;
       const rawOutput = wrapNext('ok', { action: 'continue', nextGoal: 'NEXT_GOAL' });
       const receipt = { taskId: first.id, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
+      store.tasks.claim(first);
       store.tasks.finish(receipt, rawOutput);
       bus.emit('task.completed', { receipt, rawOutput });
       assert.equal(store.tasks.listPendingDeliveries().length, 0);
@@ -418,6 +420,7 @@ test('Directory signals reach every matching workstream once across busy, approv
       await delay(10);
       assert.equal(tasks.listTasks().length, 2);
       const receipt = { status: 'done', taskId: busy.id, summary: 'done', finishedAt: new Date().toISOString() };
+      store.tasks.updateStatus(busy.id, 'running');
       store.tasks.finish(receipt);
       bus.emit('task.completed', { receipt });
       await delay(10);
@@ -463,6 +466,7 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
       const active = assert.rejects(chat.sendMessage('hello', { scopeId: 'ws:alpha' }), /cancel/i);
       await started.promise;
       const step = runtime.triggerStep('beta', { source: 'user', summary: 'start' }).task;
+      store.tasks.claim(step);
       const receipt = { taskId: step.id, status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
       store.tasks.finish(receipt);
       bus.emit('task.completed', { receipt });
@@ -546,6 +550,7 @@ test('A completion received during pause preserves the exact next step and origi
     try {
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: mode, nextStep:'COORDINATOR_STEP' });
       const task = runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'start' }).task;
+      store.tasks.claim(task);
       runtime.updateAndResume('alpha', { status: 'paused' });
       const receipt = { taskId: task.id, status: 'done', summary: 'ready', finishedAt: new Date().toISOString() };
       store.tasks.finish(receipt);
@@ -583,6 +588,7 @@ test('Reopening SQLite restores a scheduled retry once and keeps a different wor
       for (const slug of ['protected', 'recoverable']) {
         first.workstreams.createWorkstream({ slug, title: slug });
         const { task } = first.runtime.triggerStep(slug, { source: 'user', summary: 'start' });
+        first.store.tasks.claim(task);
         if (slug === 'protected') first.store.tasks.markSideEffect(task.id);
         const receipt = { taskId: task.id, status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
         first.store.tasks.finish(receipt);
@@ -681,6 +687,7 @@ test('Partial platform issues survive historical reads and keep a premature done
     try {
       h.workstreams.createWorkstream({slug:'blog', title:'Blog', platforms:['博客园','稀土掘金'], autonomy:'full'});
       const {task} = h.runtime.triggerStep('blog', {source:'user', summary:'check platforms'});
+      h.store.tasks.claim(task);
       const receipt = {taskId:task.id, status:'done', finishedAt:new Date().toISOString(), summary:'稀土掘金受阻，博客园已确认',
         platformIssues:[{platform:'稀土掘金', status:'blocked', detail:'昵称核对需登录'}]};
       const rawOutput = '\x60\x60\x60kith-result\n{"status":"completed","summary":"all done"}\n\x60\x60\x60';

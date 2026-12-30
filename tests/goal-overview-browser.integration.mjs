@@ -57,6 +57,7 @@ async function fixture(t) {
   ]});
   function finish(taskId,status,summary) {
     const task=store.tasks.getById(taskId);
+    if(task?.status==='queued')store.tasks.claim(task);
     const receipt={taskId,scopeId:task.scopeId,status,summary,...(status==='done'?{reportedOutcome:{status:'completed',summary}}:{}),finishedAt:new Date().toISOString()};
     store.tasks.finish(receipt,summary);
     missions.onTaskSettled(task,receipt,summary);

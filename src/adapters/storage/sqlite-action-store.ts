@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { isTrustedEvidenceSource, isTrustedVerificationEvidence } from '../../contracts/external-action-types.js';
 import type {
   ExternalActionFinishInput,
   ExternalActionListQuery,
@@ -7,6 +8,7 @@ import type {
   ExternalActionReserveResult,
   ExternalActionStatus,
 } from '../../contracts/ports.js';
+import { BLOCKING_EXTERNAL_ACTION_SQL } from './sqlite-v32-schema.js';
 
 const ACTION_ROWS = `SELECT external_actions.*, (SELECT CASE external_actions.status
   WHEN 'reserved' THEN CASE WHEN r.started_at IS NULL THEN 'reserved' ELSE 'sending' END
@@ -45,6 +47,9 @@ function buildBlockedReason(existing: ExternalActionRecord): string {
   if (existing.status === 'reserved') {
     return `Action is currently reserved/in-flight (id=${existing.id}); do not submit concurrently.`;
   }
+  if (existing.status === 'failed_safe') {
+    return `Previous submit reported failed_safe without trusted verification (id=${existing.id}); duplicate lock remains active until verified.`;
+  }
   return `Previous submit ended with uncertain outcome (id=${existing.id}); verify on platform and reconcile before retrying.`;
 }
 
@@ -59,19 +64,19 @@ export class SqliteActionStore implements ExternalActionRepo {
     const findStmt = this.db.prepare(
       `SELECT * FROM external_actions
        WHERE platform = ? AND account = ? AND action_type = ? AND content_hash = ?
-         AND status IN ('reserved', 'uncertain', 'confirmed')
+         AND ${BLOCKING_EXTERNAL_ACTION_SQL}
        LIMIT 1`
     );
     const findTargetStmt = this.db.prepare(
       `SELECT * FROM external_actions
        WHERE platform = ? AND account = ? AND action_type = ? AND target_key = ?
-         AND status IN ('reserved', 'uncertain', 'confirmed')
+         AND ${BLOCKING_EXTERNAL_ACTION_SQL}
        LIMIT 1`
     );
     const findIntentStmt = this.db.prepare(
       `SELECT * FROM external_actions
        WHERE platform = ? AND account = ? AND action_type = ? AND publish_intent_id = ?
-         AND status IN ('reserved', 'uncertain', 'confirmed')
+         AND ${BLOCKING_EXTERNAL_ACTION_SQL}
        LIMIT 1`
     );
     const insStmt = this.db.prepare(
@@ -132,19 +137,30 @@ export class SqliteActionStore implements ExternalActionRepo {
   ): ExternalActionRecord | null {
     const previous = this.getById(input.actionId);
     if (!previous || previous.scopeId !== owner.scopeId || !owner.taskId) return null;
-    if (previous.platform === 'email' && previous.actionType === 'send' && !['adapter','user_reconcile','verified_readonly'].includes(evidenceSource ?? '')) return null;
-    if (expected === 'reserved' && previous.taskId !== owner.taskId) return null;
-    if (previous.status === 'confirmed' && input.status === 'confirmed' && previous.taskId === owner.taskId &&
-        (!input.externalId || input.externalId === previous.externalId) &&
-        (!input.externalUrl || input.externalUrl === previous.externalUrl)) return previous;
-    if (previous.status !== expected) return null;
-    if (expected === 'uncertain' && (!input.note?.trim() || input.status === 'uncertain')) return null;
+    const trustedSource = isTrustedEvidenceSource(evidenceSource);
+    if (previous.platform === 'email' && previous.actionType === 'send' && !trustedSource) return null;
+    if (isTrustedVerificationEvidence(previous)) {
+      const sameExtId = !input.externalId || input.externalId === previous.externalId;
+      const sameExtUrl = !input.externalUrl || input.externalUrl === previous.externalUrl;
+      if (trustedSource && input.status === previous.status && previous.taskId === owner.taskId && sameExtId && sameExtUrl) {
+        return previous;
+      }
+      return null;
+    }
+    if (expected === 'reserved') {
+      if (previous.status !== 'reserved' || previous.taskId !== owner.taskId) return null;
+    } else {
+      if (!input.note?.trim() || input.status === 'uncertain') return null;
+      const canReconcile = previous.status === 'uncertain'
+        || (trustedSource && (previous.status === 'confirmed' || previous.status === 'failed_safe'));
+      if (!canReconcile) return null;
+    }
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
         `UPDATE external_actions
          SET status = ?, external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
-             note = COALESCE(?, note), evidence_source = COALESCE(?, evidence_source), updated_at = ?
+             note = COALESCE(?, note), evidence_source = ?, updated_at = ?
          WHERE id = ? AND status = ? AND task_id IS ? AND scope_id = ? AND updated_at = ?`
       )
       .run(
@@ -154,7 +170,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         input.note ?? null,
         evidenceSource ?? null,
         now,
-        input.actionId, expected, previous.taskId ?? null, owner.scopeId, previous.updatedAt
+        input.actionId, previous.status, previous.taskId ?? null, owner.scopeId, previous.updatedAt
       );
     if (res.changes === 0) return null;
     return this.getById(input.actionId);

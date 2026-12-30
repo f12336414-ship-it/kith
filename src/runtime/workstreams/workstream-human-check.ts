@@ -5,7 +5,7 @@ import type { TaskRecord } from '../../contracts/types.js';
 import type { ReconcileAuthContext } from '../../contracts/workstream-types.js';
 import { readStep } from './workstream-protocol.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
-import { collectLiveTaskIds, partitionPendingActions } from './workstream-state-machine.js';
+import { collectLiveTaskIds, listScopeUnverifiedActions, partitionPendingActions } from './workstream-state-machine.js';
 
 export interface ParsedWorkstreamTaskMeta {
   slug: string;
@@ -119,8 +119,7 @@ export function assessWorkstreamSafety(
     });
   const loopHumanChecks = allHumanChecks.filter(isWorkstreamLoopTask);
   const scopeId = `ws:${slug}`;
-  const rawActions = (opts.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
-    .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
+  const rawActions = listScopeUnverifiedActions(opts.actionRepo, scopeId);
   const unresolvedActions = partitionPendingActions(rawActions, collectLiveTaskIds(opts.activeTasks, scopeId, opts.excludeTaskId)).unresolvedActions;
   const requiresReadOnly = unresolvedActions.length > 0
     || allHumanChecks.some(needsReadOnlyReconcileForTask)
@@ -155,22 +154,25 @@ export function listWorkstreamHumanCheckTasks(taskRepo: Pick<TaskRepo, 'listActi
 }
 
 export function clearSupersededHumanCheckTasks(
-  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
+  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'> & Partial<Pick<TaskRepo, 'getById'>>,
   slug: string,
   taskIds: readonly string[],
   reason: string,
   onCancelledTask?: (taskId: string) => void,
 ): number {
-  const allow = new Set(taskIds);
+  const allow = new Set(taskIds.filter(Boolean));
+  if (allow.size === 0) return 0;
   const now = new Date().toISOString();
   let count = 0;
   for (const task of taskRepo.listActive()) {
-    if (task.status !== 'needs_human_check') continue;
+    if (task.status !== 'needs_human_check' || task.receipt) continue;
     const taskSlug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
     if (taskSlug !== slug) continue;
     const meta = parseWorkstreamTaskMeta(task);
     const isIntermediateReconcile = meta.isReadOnlyReconcile && Boolean(meta.supersedesTaskId && allow.has(meta.supersedesTaskId));
     if (!allow.has(task.id) && !isIntermediateReconcile) continue;
+    const latest = taskRepo.getById?.(task.id) ?? task;
+    if (latest.status !== 'needs_human_check' || latest.receipt) continue;
     taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now }));
     onCancelledTask?.(task.id);
     count += 1;

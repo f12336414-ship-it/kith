@@ -228,7 +228,17 @@ test('Batch 1 (P0): partial two-platform verification keeps root needs_human_che
       h.actionGuard.finish({ actionId: actB.actionId, status: 'uncertain', note: 'timeout' }, { taskId: orig.id, scopeId: 'ws:multi-pub' }, 'reserved', 'adapter');
 
       // model_reconcile URL alone MUST NOT settle actB or orig!
-      h.actionGuard.finish({ actionId: actB.actionId, status: 'confirmed', externalUrl: 'https://x.com/me/status/123' }, { taskId: orig.id, scopeId: 'ws:multi-pub' }, 'uncertain', 'model_reconcile');
+      const modelRec = h.actionGuard.finish(
+        { actionId: actB.actionId, status: 'confirmed', externalUrl: 'https://x.com/me/status/123', note: 'model claims live on X' },
+        { taskId: orig.id, scopeId: 'ws:multi-pub' }, 'uncertain', 'model_reconcile',
+      );
+      assert.equal(modelRec.updated, true);
+      assert.equal(modelRec.action?.status, 'confirmed');
+      assert.equal(modelRec.action?.evidenceSource, 'model_reconcile');
+      const storedActB = h.store.actions.getById(actB.actionId);
+      assert.equal(storedActB?.status, 'confirmed');
+      assert.equal(storedActB?.evidenceSource, 'model_reconcile');
+
       const m = h.runtime.triggerStep('multi-pub', { source: 'user', actor: 'user', summary: '' });
       assert.equal(m.accepted, true);
       assert.equal(m.task.sideEffect, false);
@@ -236,9 +246,11 @@ test('Batch 1 (P0): partial two-platform verification keeps root needs_human_che
       assert.equal(h.calls[0].task.capabilityCeiling?.readOnly,true);
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check', 'model_reconcile alone cannot settle root');
 
-      // Explicit user confirmation settles root cleanly.
+      // Explicit user confirmation upgrades actB to user_reconcile and settles root cleanly.
       const res = h.runtime.confirmVerification('multi-pub', { taskId: orig.id, actionId: actB.actionId, outcome: 'confirmed', note: 'verified' });
       assert.equal(res.settled, true);
+      assert.equal(h.store.actions.getById(actB.actionId)?.status, 'confirmed');
+      assert.equal(h.store.actions.getById(actB.actionId)?.evidenceSource, 'user_reconcile');
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
     } finally { await h.close(); }
   });

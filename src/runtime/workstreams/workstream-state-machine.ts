@@ -1,4 +1,4 @@
-import type { ExternalActionRecord } from '../../contracts/external-action-types.js';
+import { isUnverifiedExternalAction, type ExternalActionRecord, type ExternalActionRepo } from '../../contracts/external-action-types.js';
 import type { BusinessHealthRow } from '../../contracts/monitoring-types.js';
 import type { TaskRecord } from '../../contracts/types.js';
 import type {
@@ -32,6 +32,22 @@ export function collectLiveTaskIds(
   return ids;
 }
 
+/** Fetch all unverified actions in a scope without letting >100 settled rows hide old reserved/uncertain entries. */
+export function listScopeUnverifiedActions(
+  repo: Pick<ExternalActionRepo, 'listRecent'> | undefined,
+  scopeId: string,
+): ExternalActionRecord[] {
+  if (!repo) return [];
+  const byId = new Map<string, ExternalActionRecord>();
+  for (const a of repo.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 })) {
+    if (a.scopeId === scopeId && isUnverifiedExternalAction(a)) byId.set(a.id, a);
+  }
+  for (const a of repo.listRecent({ scopeId, limit: 100 })) {
+    if (a.scopeId === scopeId && isUnverifiedExternalAction(a)) byId.set(a.id, a);
+  }
+  return [...byId.values()];
+}
+
 /** Partition pending external actions into live in-flight locks vs. truly unresolved actions. */
 export function partitionPendingActions(
   actions: readonly ExternalActionRecord[],
@@ -42,7 +58,7 @@ export function partitionPendingActions(
   for (const action of actions) {
     if (action.status === 'reserved' && action.taskId && liveTaskIds.has(action.taskId)) {
       inFlightActions.push(action);
-    } else if (action.status === 'uncertain' || action.status === 'reserved') {
+    } else if (isUnverifiedExternalAction(action)) {
       unresolvedActions.push(action);
     }
   }

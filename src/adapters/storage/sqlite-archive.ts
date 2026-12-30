@@ -5,6 +5,7 @@ import type { ArchivePort } from '../../contracts/ports.js';
 import type { ArchiveResult } from '../../contracts/runtime-types.js';
 import { scrubAckedPayloadJson } from './sqlite-memory-outbox.js';
 import { mapTaskRow, storedTaskScope } from './sqlite-schema.js';
+import { UNVERIFIED_EXTERNAL_ACTION_SQL } from './sqlite-v32-schema.js';
 
 const ARCHIVE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
@@ -119,7 +120,7 @@ export class SqliteArchive implements ArchivePort {
          WHERE updated_at < ?
            AND status IN ('done', 'failed', 'cancelled')
            AND NOT EXISTS (SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id)
-           AND NOT EXISTS (SELECT 1 FROM external_actions WHERE task_id = tasks.id AND status IN ('reserved', 'uncertain'))
+           AND NOT EXISTS (SELECT 1 FROM external_actions WHERE task_id = tasks.id AND ${UNVERIFIED_EXTERNAL_ACTION_SQL})
            AND NOT (tasks.kind = 'workstream-step' AND EXISTS (SELECT 1 FROM workstream_runs WHERE task_id = tasks.id AND applied = 0))
            AND NOT EXISTS (SELECT 1 FROM event_inbox WHERE task_id = tasks.id AND status IN ('queued', 'dispatched', 'needs_check'))
            AND NOT EXISTS (

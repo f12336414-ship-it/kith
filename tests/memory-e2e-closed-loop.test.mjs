@@ -286,6 +286,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     assert.equal(JSON.parse(dispatched.task.payloadJson)._originMessageId, undefined);
 
     // Finish task -> receipt outbox -> sync.
+    assert.equal(storage.tasks.claim(dispatched.task), true);
     storage.tasks.finish({
       taskId: dispatched.task.id,
       status: 'done',

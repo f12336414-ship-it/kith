@@ -12,6 +12,7 @@ import { historicalActivityStatus } from './workstream-mapper.js';
 import {
   classifyWorkstreamMood,
   collectLiveTaskIds,
+  listScopeUnverifiedActions,
   partitionPendingActions,
   resolveWorkstreamStatusLabel,
 } from './workstream-state-machine.js';
@@ -29,8 +30,7 @@ export interface WorkstreamViewDeps {
 /** Partition scoped pending external actions into live in-flight locks vs. unresolved records. */
 function partitionScopeActions(deps: WorkstreamViewDeps, ws: Pick<WorkstreamRecord, 'slug' | 'recentRuns'>) {
   const scopeId = workstreamScopeId(ws.slug);
-  const raw = (deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
-    .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
+  const raw = listScopeUnverifiedActions(deps.actionRepo, scopeId);
   const liveTaskIds = collectLiveTaskIds([...(deps.tasks?.listActiveTasks() ?? []), ...ws.recentRuns], scopeId);
   return partitionPendingActions(raw, liveTaskIds);
 }

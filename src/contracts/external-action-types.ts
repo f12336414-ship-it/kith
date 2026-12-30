@@ -23,10 +23,26 @@ export interface ExternalActionRecord {
   updatedAt: string;
 }
 
+export const TRUSTED_EVIDENCE_SOURCES = ['adapter', 'verified_readonly', 'user_reconcile'] as const;
+
+export function isTrustedEvidenceSource(source?: string): boolean {
+  return typeof source === 'string' && (TRUSTED_EVIDENCE_SOURCES as readonly string[]).includes(source);
+}
+
 /** Strict external-result evidence; reported URLs/claims alone cannot prove completion or safe retry. */
-export function isTrustedVerificationEvidence(action: Pick<ExternalActionRecord,'status'|'evidenceSource'>): boolean {
+export function isTrustedVerificationEvidence(action: Pick<ExternalActionRecord, 'status' | 'evidenceSource'>): boolean {
   return (action.status === 'confirmed' || action.status === 'failed_safe')
-    && (action.evidenceSource === 'adapter' || action.evidenceSource === 'verified_readonly' || action.evidenceSource === 'user_reconcile');
+    && isTrustedEvidenceSource(action.evidenceSource);
+}
+
+/** Any external action except a trusted-source failed_safe keeps deduplication blocking active. */
+export function isBlockingExternalAction(action: Pick<ExternalActionRecord, 'status' | 'evidenceSource'>): boolean {
+  return !(action.status === 'failed_safe' && isTrustedEvidenceSource(action.evidenceSource));
+}
+
+/** External actions without trusted confirmed/failed_safe verification remain unverified. */
+export function isUnverifiedExternalAction(action: Pick<ExternalActionRecord, 'status' | 'evidenceSource'>): boolean {
+  return !isTrustedVerificationEvidence(action);
 }
 
 /** Immutable operation identity must belong to the exact durable attempt and scope. */

@@ -105,7 +105,7 @@ test('WorkstreamService projects all 4 authoritative mood states and frontend mi
       ws = h.workstreams.getWorkstream('alpha');
       assert.equal(ws.mood, 'attention');
       assert.equal(classifyWorkerMood(ws), 'attention');
-      h.store.actions.finish({ actionId: 'act_unc_mood', status: 'confirmed', note: 'confirmed live' }, { taskId: 't_act_mood', scopeId: 'ws:alpha' }, 'uncertain');
+      h.store.actions.finish({ actionId: 'act_unc_mood', status: 'confirmed', note: 'confirmed live' }, { taskId: 't_act_mood', scopeId: 'ws:alpha' }, 'uncertain', 'user_reconcile');
 
       // 3. working: active + running task
       const { task } = h.runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'Run alpha' });
@@ -266,7 +266,7 @@ test('SSOT projection: live reserved lock stays working/running, concurrent sibl
       h.workstreams.updateWorkstream('douyin-ops', { status: 'active' });
 
       // Once taskA finishes and only real uncertain action remains -> attention with unified label '待核实'
-      h.store.actions.finish({ actionId: 'act_live_dy', status: 'confirmed', note: 'published' }, { taskId: taskA.id, scopeId: 'ws:douyin-ops' }, 'reserved');
+      h.store.actions.finish({ actionId: 'act_live_dy', status: 'confirmed', note: 'published' }, { taskId: taskA.id, scopeId: 'ws:douyin-ops' }, 'reserved', 'adapter');
       h.store.tasks.finish({ taskId: taskA.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'published', finishedAt: new Date().toISOString() });
       const wsIdleUncertain = h.workstreams.getWorkstream('douyin-ops');
       assert.equal(wsIdleUncertain.mood, 'attention');

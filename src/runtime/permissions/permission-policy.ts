@@ -17,6 +17,7 @@ import {
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane !== 'task').map(([name]) => name)
 );
+const NON_EFFECT_RULES = new Set<Rule>(['read', 'shellRead', 'publicRead', 'budget']);
 const NATIVE_FILE_EDIT_TOOL_RE = /^(?:write|edit|multiedit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch_file|apply_patch|move_file|delete_file|remove_file)$/i;
 const NATIVE_FILE_READ_TOOL_RE = /^(?:read|grep|read_file|view_file|read_files|list_dir|list_directory|search_files|grep_search|find_by_name|glob|file_search|search_code|view_file_outline)$/i;
 const HIGH_RISK_TOOL_RE = /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i;
@@ -145,16 +146,16 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && ctx.monitorPlatform && !target.platform) {
     target.platform = platformId(ctx.monitorPlatform);
   }
-  function evaluate(items: { rule: Rule; reason: string }[], effect: boolean, name?: InternalToolName): PermissionVerdict {
+  function evaluate(items: { rule: Rule; reason: string }[], name?: InternalToolName): PermissionVerdict {
     const facts = { ...target, rules: [...new Set(items.map(row => row.rule))],
       full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly, denyPlatformWrites: ctx.denyPlatformWrites, ephemeralWorker: ctx.ephemeralWorker };
     const match = matchPermissions(facts, ctx.notices);
     const detail = items.find(item => item.rule === match.rule)!.reason;
+    const effect = name ? INTERNAL_TOOLS[name].access !== 'read' : items.some((item) => !NON_EFFECT_RULES.has(item.rule));
     return { ...match, facts, effect, detail, reason: match.decision === 'allow' ? null : detail, tool: name };
   }
   function decide(rule: Rule, reason: string, name?: InternalToolName) {
-    const effect = name ? INTERNAL_TOOLS[name].access !== 'read' : !['read', 'shellRead', 'budget'].includes(rule);
-    return evaluate([{ rule, reason }], effect, name);
+    return evaluate([{ rule, reason }], name);
   }
   if (tool) {
     const entry = INTERNAL_TOOLS[tool];
@@ -174,7 +175,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       if ((tool === 'kith_sandbox_provision' && raw?.profile !== undefined && !isSandboxRuntimeProfile(raw.profile)) || (tool === 'kith_sandbox_exec' && raw?.runtime !== undefined && !isSandboxRuntimeProfile(raw.runtime))) return decide('protected', '非法的沙箱运行时配方', tool);
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
       if (tool === 'kith_sandbox_exec' && ctx.monitorProbe) return evaluate(
-        [{ rule: 'sandbox', reason: '巡检脚本需要核对本次执行' }, { rule: 'publicRead', reason: '巡检目标的读取限制' }], true, tool);
+        [{ rule: 'sandbox', reason: '巡检脚本需要核对本次执行' }, { rule: 'publicRead', reason: '巡检目标的读取限制' }], tool);
       if (tool === 'kith_sandbox_exec' && ctx.ephemeralWorker && raw?.allowNetwork === true) {
         return decide('protected', '外包临时工禁止启用沙箱网络访问', tool);
       }
@@ -218,11 +219,11 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   }
   if (req.toolName === 'desktop_mcp_mount') {
     if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') return decide('protected', '受限任务禁止控制桌面');
-    return evaluate([{ rule: 'desktopControl', reason: '桌面控制需要确认' }, { rule: 'externalTool', reason: '外部工具执行限制' }], true);
+    return evaluate([{ rule: 'desktopControl', reason: '桌面控制需要确认' }, { rule: 'externalTool', reason: '外部工具执行限制' }]);
   }
   if (req.toolName === 'site_credential_mount') {
     if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') return decide('protected', '受限任务禁止注入托管站点凭据');
-    return evaluate([{ rule: 'siteCredential', reason: '为本次任务按最小权限注入托管站点凭据' }], true);
+    return evaluate([{ rule: 'siteCredential', reason: '为本次任务按最小权限注入托管站点凭据' }]);
   }
   if (req.toolName === 'task_budget') return decide('budget', '追加工具调用额度');
   const browser = !!parsed?.tool.startsWith('browser_');
@@ -264,7 +265,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const targets = paths.join(' ') + ' ' + req.title;
     if (WATCHDOG_PATH_RE.test(targets) || SENSITIVE_PATH_RE.test(targets)) return decide('protected', '修改受保护文件');
     if (!paths.length || !paths.every(allowedPath)) return decide('outside', '修改工作区外或受保护目录文件');
-    if (req.kind === 'delete' || /^(?:delete|remove)_file$/i.test(req.toolName)) return evaluate([{ rule: 'workspaceWrite', reason: '工作区文件操作' }, { rule: 'deleteFile', reason: '删除文件/资源操作' }], true);
+    if (req.kind === 'delete' || /^(?:delete|remove)_file$/i.test(req.toolName)) return evaluate([{ rule: 'workspaceWrite', reason: '工作区文件操作' }, { rule: 'deleteFile', reason: '删除文件/资源操作' }]);
   }
   const danger = classifyDangerousShellCommand(command);
   if (danger && (danger.rule === 'protected' || !hasCommand)) return decide(danger.rule, danger.reason);
@@ -282,7 +283,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (fileChange) operations.push({ rule: 'workspaceWrite', reason: '工作区内文件变更' });
     const checks = operations.filter(row => !danger || row.rule !== 'unverifiedShell');
     if (danger) checks.unshift(danger);
-    return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
+    return evaluate(checks);
   }
   if (fileChange && NATIVE_FILE_EDIT_TOOL_RE.test(req.toolName)) return decide('workspaceWrite', '工作区内文件变更');
   if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');

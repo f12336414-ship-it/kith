@@ -178,7 +178,6 @@ export class TaskCompletionCoordinator {
       if (!this.retry) this.backoff = 250;
     } catch { this.retryLater(); }
   }
-
   private retryLater(): void {
     if (this.retry || !this.unsubs.length) return;
     this.retry = setTimeout(() => {
@@ -187,16 +186,17 @@ export class TaskCompletionCoordinator {
     }, this.backoff).unref();
     this.backoff = Math.min(30_000, this.backoff * 2);
   }
-
   dispose(): void {
     clearTimeout(this.retry);
     this.retry = undefined;
     for (const off of this.unsubs.splice(0)) off();
   }
-
   private handleCompleted(receipt: TaskReceipt, rawOutput?: string, replay = false): void {
     this.deps.onTaskFinished?.();
-    if (receipt.status !== 'done' && receipt.status !== 'failed') return;
+    if (receipt.status !== 'done' && receipt.status !== 'failed') {
+      if (replay && receipt.status === 'cancelled') this.deps.outbox.ackDelivery(receipt.taskId);
+      return;
+    }
     if (this.handledIds.has(receipt.taskId)) return;
     let task;
     try { task = this.deps.outbox.getById(receipt.taskId); }

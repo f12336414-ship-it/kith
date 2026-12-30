@@ -212,7 +212,7 @@ test('T11: MonitorCoordinator suppresses own confirmed-reply count echoes while 
       env.actionGuard.finish({
         actionId: act.actionId, status: 'confirmed', externalId: '5432946',
         externalUrl: 'https://www.cnblogs.com/smilexmr/p/23946497#5432946', note: 'posted',
-      }, { taskId: 't_rep', scopeId: 'ws:blog-ops' });
+      }, { taskId: 't_rep', scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
 
       // Round 1: +1 increment matches our 1 confirmed reply -> suppressed while cursor advances to 17
       await approveMonitor(env,env.runtime.tickMonitors());

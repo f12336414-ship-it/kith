@@ -7,7 +7,7 @@ import type { WorkstreamRecord } from '../../contracts/workstream-types.js';
 import { taskPin } from '../model-routing.js';
 import { platformName } from './platform-catalog.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
-import { collectLiveTaskIds, partitionPendingActions } from './workstream-state-machine.js';
+import { collectLiveTaskIds, listScopeUnverifiedActions, partitionPendingActions } from './workstream-state-machine.js';
 import { parseWorkstreamTaskMeta } from './workstream-human-check.js';
 
 export const TRANSIENT_FAILURE_RE =
@@ -242,9 +242,10 @@ export function pendingScopeActions(
   excludeTaskId?: string,
 ): ExternalActionRecord[] {
   const scopeId = `ws:${slug}`;
-  const raw = (repo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
-    .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
-  return partitionPendingActions(raw, collectLiveTaskIds(liveTasks, scopeId, excludeTaskId)).unresolvedActions;
+  return partitionPendingActions(
+    listScopeUnverifiedActions(repo, scopeId),
+    collectLiveTaskIds(liveTasks, scopeId, excludeTaskId),
+  ).unresolvedActions;
 }
 export function isHalfOpenTask(task: TaskRecord): boolean { return parseWorkstreamTaskMeta(task).isHalfOpen; }
 export function isReconcileTask(task: TaskRecord): boolean { return parseWorkstreamTaskMeta(task).isReadOnlyReconcile; }

@@ -13,6 +13,8 @@ export const SELECT_TASKS = `SELECT *, EXISTS (
   SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id
 ) AS pending FROM tasks`;
 
+const TERMINAL_STATUSES = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
+
 function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
   const execLineage = sanitizeMemoryDelegationLineage(task.executionLineage);
   db.prepare(
@@ -123,12 +125,22 @@ export class SqliteTaskStore implements TaskRepo {
   }
 
   finish(receipt: TaskReceipt, rawOutput?: string): void {
+    if (!TERMINAL_STATUSES.has(receipt.status)) {
+      throw new Error(`Invalid terminal receipt status: ${receipt.status}`);
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = this.getById(receipt.taskId);
-      if (!task || task.status === 'cancelled' || task.receipt) throw new Error('Task no longer running');
+      if (!task || task.status !== 'running' || task.receipt) throw new Error('Task no longer running');
       const scopedReceipt: TaskReceipt = { ...receipt, scopeId: task.scopeId };
-      const now = this.writeStatusRow(task.id, receipt.status, JSON.stringify(scopedReceipt));
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE tasks SET status = ?, human_check_reason = NULL, receipt_json = ?, updated_at = ?
+           WHERE id = ? AND status = 'running' AND receipt_json IS NULL`
+        )
+        .run(receipt.status, JSON.stringify(scopedReceipt), now, task.id);
+      if (Number(res.changes) !== 1) throw new Error('Task no longer running');
       enqueueTaskOutboxInTx(
         this.db,
         { ...task, status: receipt.status, receipt: scopedReceipt, updatedAt: now },
@@ -141,15 +153,19 @@ export class SqliteTaskStore implements TaskRepo {
       }
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try { this.db.exec('ROLLBACK'); } catch {}
       throw err;
     }
   }
 
   listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }> {
-    return this.db.prepare('SELECT receipt_json, raw_output FROM pending_task_deliveries JOIN tasks ON id = task_id ORDER BY updated_at')
-      .all().map((r) => ({
-        receipt: JSON.parse(String(r.receipt_json)) as TaskReceipt,
+    return this.db
+      .prepare('SELECT task_id, status, receipt_json, raw_output, updated_at FROM pending_task_deliveries JOIN tasks ON id = task_id ORDER BY updated_at')
+      .all()
+      .map((r) => ({
+        receipt: typeof r.receipt_json === 'string' && r.receipt_json
+          ? (JSON.parse(r.receipt_json) as TaskReceipt)
+          : { taskId: String(r.task_id), status: String(r.status) as TaskStatus, summary: '', finishedAt: String(r.updated_at ?? '') },
         rawOutput: typeof r.raw_output === 'string' ? r.raw_output : undefined,
       }));
   }
@@ -180,24 +196,38 @@ export class SqliteTaskStore implements TaskRepo {
     return rows.map(mapTaskRow);
   }
 
-  private writeStatusRow(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): string {
-    const now = new Date().toISOString();
-    const reason = status === 'needs_human_check' ? (humanCheckReason ?? null) : null;
-    if (receiptJson !== undefined) {
-      this.db
-        .prepare('UPDATE tasks SET status = ?, human_check_reason = ?, receipt_json = ?, updated_at = ? WHERE id = ?')
-        .run(status, reason, receiptJson, now, id);
-    } else {
-      this.db.prepare('UPDATE tasks SET status = ?, human_check_reason = ?, updated_at = ? WHERE id = ?')
-        .run(status, reason, now, id);
-    }
-    return now;
-  }
-
   updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const now = this.writeStatusRow(id, status, receiptJson, humanCheckReason);
+      const current = this.getById(id);
+      if (!current) {
+        this.db.exec('ROLLBACK;');
+        return;
+      }
+      if (TERMINAL_STATUSES.has(current.status)) {
+        throw new Error(`Cannot overwrite terminal task ${id} (${current.status} -> ${status})`);
+      }
+      const protectReceipt = receiptJson !== undefined || status === 'done' || status === 'failed';
+      if (protectReceipt && current.receipt) {
+        throw new Error(`Cannot overwrite existing receipt on task ${id}`);
+      }
+      const now = new Date().toISOString();
+      const reason = status === 'needs_human_check' ? (humanCheckReason ?? null) : null;
+      const receiptGuard = protectReceipt ? ' AND receipt_json IS NULL' : '';
+      const res = receiptJson !== undefined
+        ? this.db
+          .prepare(
+            `UPDATE tasks SET status = ?, human_check_reason = ?, receipt_json = ?, updated_at = ?
+             WHERE id = ? AND status NOT IN ('done', 'failed', 'cancelled')${receiptGuard}`
+          )
+          .run(status, reason, receiptJson, now, id)
+        : this.db
+          .prepare(
+            `UPDATE tasks SET status = ?, human_check_reason = ?, updated_at = ?
+             WHERE id = ? AND status NOT IN ('done', 'failed', 'cancelled')${receiptGuard}`
+          )
+          .run(status, reason, now, id);
+      if (Number(res.changes) !== 1) throw new Error(`Task ${id} status update rejected`);
       const updated = this.getById(id);
       if (updated) {
         enqueueTaskOutboxInTx(this.db, updated, 'status', { workspaceDir: this.workspaceDir, occurredAt: now });

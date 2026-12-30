@@ -1,5 +1,5 @@
 import { scheduledExecutionOp } from './scheduled-evidence.js';
-import type { ExternalActionRecord } from '../../contracts/external-action-types.js';
+import { isUnverifiedExternalAction, type ExternalActionRecord } from '../../contracts/external-action-types.js';
 import type { EventInboxRecord, EventResolutionOp } from '../../contracts/monitoring-types.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { isTrustedActionEvidence, normalizeExternalTargetKey } from '../tasks/external-action-guard.js';
@@ -163,11 +163,7 @@ function planVerifiedOps(
       ops.push({ eventIds: [ev.id], status: 'verified', externalActionId: hit.id, settlementReason: 'confirmed_action_match' });
     } else if (hit) {
       used.add(hit.id);
-      ops.push({
-        eventIds: [ev.id], status: 'needs_check', externalActionId: hit.id,
-        settlementReason: 'unverified_model_evidence',
-        error: '仅存在模型自报本地标识，缺少可核验的外部链接或适配器/人工凭证',
-      });
+      ops.push({ eventIds: [ev.id], status: 'needs_check', externalActionId: hit.id, settlementReason: 'unverified_model_evidence', error: '仅存在模型自报回执，缺少适配器/只读核验/人工可信凭证' });
     } else {
       ops.push({
         eventIds: [ev.id], status: 'needs_check',
@@ -188,7 +184,7 @@ export function planEventSettlement(
 ): EventSettlementPlan {
   if (dispatched.length === 0) return { slug: '', ops: [], retryEventIds: [], shouldFlush: false };
   const slug = dispatched[0].targetSlug || (task.scopeId?.startsWith('ws:') ? task.scopeId.slice(3) : '');
-  const uncertain = actions.filter((a) => a.status === 'reserved' || a.status === 'uncertain');
+  const uncertain = actions.filter((a) => a.status === 'reserved' || a.status === 'uncertain' || (a.status === 'failed_safe' && isUnverifiedExternalAction(a)));
   const ops: EventResolutionOp[] = [];
   const handledIds = new Set<string>();
   const attemptMap = new Map(dispatched.map((e) => [e.id, e.attemptVersion ?? e.attempts]));
@@ -210,7 +206,12 @@ export function planEventSettlement(
     if (hits.length === 0) continue;
     const ids = hits.map((h) => h.id);
     for (const id of ids) handledIds.add(id);
-    ops.push({ eventIds: ids, status: 'needs_check', error: '外发结果未确认，禁止自动重发', externalActionId: actItem.id, settlementReason: 'uncertain_external_action' });
+    const unverifiedSafe = actItem.status === 'failed_safe';
+    ops.push({
+      eventIds: ids, status: 'needs_check', externalActionId: actItem.id,
+      error: unverifiedSafe ? '模型自报未生效但缺少可信核验，禁止自动重发' : '外发结果未确认，禁止自动重发',
+      settlementReason: unverifiedSafe ? 'unverified_model_evidence' : 'uncertain_external_action',
+    });
   }
 
   const confirmed = actions.filter((a) => a.status === 'confirmed');
@@ -224,11 +225,7 @@ export function planEventSettlement(
     if (isTrustedActionEvidence(hit)) {
       ops.push({ eventIds: [ev.id], status: 'verified', externalActionId: hit.id, settlementReason: 'confirmed_action_match' });
     } else {
-      ops.push({
-        eventIds: [ev.id], status: 'needs_check', externalActionId: hit.id,
-        settlementReason: 'unverified_model_evidence',
-        error: '仅存在模型自报本地标识，缺少可核验的外部链接或适配器/人工凭证',
-      });
+      ops.push({ eventIds: [ev.id], status: 'needs_check', externalActionId: hit.id, settlementReason: 'unverified_model_evidence', error: '仅存在模型自报回执，缺少适配器/只读核验/人工可信凭证' });
     }
   }
 
