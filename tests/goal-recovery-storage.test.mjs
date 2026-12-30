@@ -470,3 +470,48 @@ test('SqliteGoalEvidence persists receipt metadata, preserves 16000-char histori
   assert.equal(runRead.browserStatus,'PARTIAL_CONTENT');
   assert.equal(runRead.contentDigest,sha256('short-ok'));
 });
+
+test('resolveHumanReview retry_step allows safe retry with zero external effects and strictly blocks when any external effect exists',t=>{
+  const f=createFixture(t);
+  f.kernel.createGoal(goalSpec({authorizationRef:'root'}));
+  f.register(['fixture.write']);
+  const run=f.kernel.trigger('g','once',[taskSpec('w1',{capabilities:['fixture.write'],effectRisk:'possible_write',maxAttempts:1})],f.now++);
+  const task=f.port.listTasks(run.id)[0];
+  const child=f.grant(task,run,['fixture.write']);
+
+  // Attempt 1 stops with 0 writes and enters human_review
+  const a1=f.port.claim(task.id,f.now++,1000).attempt;
+  assert.equal(f.port.observe(a1.id,a1.leaseToken,JSON.stringify({answer:'blocked before write'}),f.now++),true);
+  assert.equal(f.port.confirmStopped(a1.id,'stopped-1',f.now++),true);
+  const v1=f.store.claimVerification('task',f.now++,1000);
+  f.store.recordVerificationDecision(v1,decision('rejected',[issue('missing_evidence',{criterionId:'action_receipt'})],'缺少已核实的外部写入回执'),f.now++);
+  assert.equal(f.port.requestTaskRecovery({taskId:task.id,expectedAttemptId:a1.id,mode:'human_review',requestKey:'hr-w1',issues:[issue('missing_evidence',{criterionId:'action_receipt'})],reason:'missing action receipt'},f.now++).admitted,true);
+  assert.equal(f.port.taskHasExternalEffects(task.id),false);
+
+  // retry_step succeeds when 0 external effects exist, clears blocked verification, and enforces idempotency
+  assert.deepEqual(f.port.resolveHumanReview(task.id,'retry_step','retry-w1-1',f.now++),{admitted:true,reason:'recovery_dispatched'});
+  assert.deepEqual(f.port.resolveHumanReview(task.id,'retry_step','retry-w1-1',f.now++),{admitted:false,reason:'duplicate_request'});
+  const afterRetry=f.port.listTasks(run.id)[0];
+  assert.equal(afterRetry.state,'ready');
+  assert.equal(afterRetry.blocker,null);
+  assert.equal(afterRetry.recoveryMode,null);
+  assert.deepEqual(f.store.verificationStatus(run.id),[]);
+
+  // Attempt 2 is claimed, links to_attempt_id, executes a confirmed external write, then re-enters human_review
+  const a2=f.port.claim(task.id,f.now++,1000).attempt;
+  assert.equal(a2.number,2);
+  const retryRec=f.port.recoveryHistory(task.id).find(r=>r.requestKey==='retry-w1-1');
+  assert.equal(retryRec?.toAttemptId,a2.id);
+  const writeOp={adapterId:'fixture',capability:'fixture.write',target:'fixture://item/1',argumentDigest:'a'.repeat(64),risk:'medium',effect:'write',verified:true,systemBoundary:'permitted'};
+  const auth=f.authority.authorize({taskAuthorizationId:child,attemptId:a2.id,leaseToken:a2.leaseToken,logicalActionKey:'write-1',operation:writeOp,now:f.now++});
+  assert.equal(auth.admitted,true);
+  assert.equal(f.port.settleEffect(auth.actionId,a2.id,{state:'confirmed',evidenceRef:'written-1'},f.now++),true);
+  assert.equal(f.port.observe(a2.id,a2.leaseToken,JSON.stringify({answer:'written'}),f.now++),true);
+  assert.equal(f.port.confirmStopped(a2.id,'stopped-2',f.now++),true);
+  assert.equal(f.port.requestTaskRecovery({taskId:task.id,expectedAttemptId:a2.id,mode:'human_review',requestKey:'hr-w2',issues:[],reason:'review'},f.now++).admitted,true);
+  assert.equal(f.port.taskHasExternalEffects(task.id),true);
+
+  // retry_step MUST refuse once any external effect is recorded
+  assert.deepEqual(f.port.resolveHumanReview(task.id,'retry_step','retry-w1-2',f.now++),{admitted:false,reason:'external_effect_already_recorded'});
+  assert.equal(f.port.listTasks(run.id)[0].blocker,'human_review');
+});

@@ -34,7 +34,7 @@ export class SqliteGoalAttempts{
     const changed=this.transitions.apply(task,{type:'claimed'},now);
     this.db.prepare("INSERT INTO goal_attempts(id,task_id,worker_id,worker_revision,number,lease_token,lease_until,state,started_at) VALUES(?,?,?,?,?,?,?,'running',?)")
       .run(id,taskId,worker.id,worker.revision,changed.attemptCount,token,now+leaseMs,now);
-    if(isRepairMode(task.recoveryMode)&&task.lastRecoveryKey){
+    if(task.lastRecoveryKey){
       this.db.prepare('UPDATE goal_recovery_requests SET to_attempt_id=? WHERE task_id=? AND request_key=? AND to_attempt_id IS NULL')
         .run(id,taskId,task.lastRecoveryKey);
     }

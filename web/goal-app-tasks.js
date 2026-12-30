@@ -14,6 +14,7 @@ const RECOVERY_ACTION_LABELS = {
   reverify: '重新验收',
   collect_evidence: '补充证据',
   revise_output: '修订成果',
+  retry_step: '重新执行此步骤',
   reconcile_effect: '核实执行结果',
   authorize: '补充授权',
   stop: '停止任务',
@@ -201,34 +202,198 @@ function renderEvidenceChecklistMarkup(t, ds, esc) {
   return rows.length ? `<ul class="run-evidence-list" aria-label="证据核验清单">${rows.join('')}</ul>` : '';
 }
 
-function renderTaskActionsMarkup(t, r, esc) {
+export function runHasActiveWork(run) {
+  return (run?.tasks ?? []).some((t) => {
+    const ds = deriveTaskDisplayStatus(t, run);
+    return (ds.code === 'active_running' && t.blocker !== 'dependencies')
+      || ds.code === 'auto_recovering'
+      || ds.code === 'verifying';
+  });
+}
+
+export function extractWorkerSummary(task) {
+  const attempts = Array.isArray(task?.attempts) ? task.attempts : [];
+  const latest = attempts.length ? attempts[attempts.length - 1] : null;
+  const raw = typeof latest?.observation === 'string' ? latest.observation.trim() : '';
+  if (!raw) return '';
+  let text = raw;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.answer === 'string' && parsed.answer.trim()) {
+        text = parsed.answer.trim();
+      }
+    } catch {
+      // Keep plain text fallback
+    }
+  }
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (!singleLine) return '';
+  return singleLine.length > 260 ? `${singleLine.slice(0, 259).trimEnd()}…` : singleLine;
+}
+
+function buildActionButtonsForTask(t, r, esc, opts = {}) {
   if (r?.mode === 'cancelling') {
     if (t?.state === 'waiting' && t?.blocker === 'effect_unverified') {
-      return `<div class="run-step-actions"><button type="button" class="btn btn-sm" data-action="run-cancel" data-id="${esc(r.id)}" data-revision="${esc(r.revision)}">立即取消</button></div>`;
+      return [`<button type="button" class="btn btn-sm" data-action="run-cancel" data-id="${esc(r.id)}" data-revision="${esc(r.revision)}">立即取消</button>`];
     }
-    return '';
+    return [];
   }
-  if (!Array.isArray(t.availableActions)) return '';
+  if (!Array.isArray(t.availableActions)) return [];
   const buttons = [];
   const attemptId = t.latestAttemptId ?? '';
   const isHumanReview = t.state === 'waiting' && t.blocker === 'human_review';
+  let primaryAssigned = false;
+  const primaryClass = (action) => {
+    if (action === 'retry_step') {
+      primaryAssigned = true;
+      return ' btn-primary';
+    }
+    if (opts.highlightPrimary && !primaryAssigned && action !== 'stop') {
+      primaryAssigned = true;
+      return ' btn-primary';
+    }
+    return '';
+  };
   for (const action of t.availableActions) {
     const label = RECOVERY_ACTION_LABELS[action];
     if (!label) continue;
+    const cls = `btn btn-sm${primaryClass(action)}`;
     if (action === 'authorize') {
-      buttons.push(`<button type="button" class="btn btn-sm" data-authorize-goal="${esc(r.goalId)}">${esc(label)}</button>`);
+      buttons.push(`<button type="button" class="${cls}" data-authorize-goal="${esc(r.goalId)}">${esc(label)}</button>`);
     } else if (action === 'stop') {
       if (isHumanReview) {
         buttons.push(`<button type="button" class="btn btn-sm" data-action="recover-task" data-task-id="${esc(t.id)}" data-attempt-id="${esc(attemptId)}" data-mode="cancel" data-human-review="true">${esc(label)}</button>`);
       } else {
         buttons.push(`<button type="button" class="btn btn-sm" data-action="run-cancel" data-id="${esc(r.id)}" data-revision="${esc(r.revision)}">${esc(label)}</button>`);
       }
+    } else if (action === 'retry_step') {
+      buttons.push(`<button type="button" class="${cls}" data-action="recover-task" data-task-id="${esc(t.id)}" data-attempt-id="${esc(attemptId)}" data-mode="retry_step" data-human-review="true">${esc(label)}</button>`);
     } else if (action === 'reverify' || action === 'collect_evidence' || action === 'revise_output' || action === 'reconcile_effect') {
-      buttons.push(`<button type="button" class="btn btn-sm" data-action="recover-task" data-task-id="${esc(t.id)}" data-attempt-id="${esc(attemptId)}" data-mode="${esc(action)}">${esc(label)}</button>`);
+      buttons.push(`<button type="button" class="${cls}" data-action="recover-task" data-task-id="${esc(t.id)}" data-attempt-id="${esc(attemptId)}" data-mode="${esc(action)}">${esc(label)}</button>`);
     }
   }
+  return buttons;
+}
+
+function renderTaskActionsMarkup(t, r, esc) {
+  const buttons = buildActionButtonsForTask(t, r, esc);
   if (!buttons.length) return '';
+  if (r?.mode === 'cancelling') {
+    return `<div class="run-step-actions">${buttons.join('')}</div>`;
+  }
   return `<div class="run-step-actions">${buttons.join('')}</div><p class="meta run-recover-feedback" data-recover-feedback="${esc(t.id)}" hidden></p>`;
+}
+
+/** Build a prominent first-screen action panel whenever an active/verifying Run needs user action. */
+export function buildPendingActionPanelMarkup(snapshot, r, opts = {}) {
+  const esc = opts.esc ?? defaultEsc;
+  const blockerLabels = opts.blockers ?? {};
+  const makeBtn = opts.btn ?? ((label, action, id, rev = '') => `<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}"${rev !== '' ? ` data-revision="${esc(rev)}"` : ''}>${esc(label)}</button>`);
+  const activeRun = r && (r.state === 'active' || r.state === 'verifying');
+  if (!activeRun || r.mode === 'cancelling' || r.mode === 'paused') {
+    return { html: '', coveredTaskIds: new Set(), coversRunBlocked: false };
+  }
+  const tasks = Array.isArray(r.tasks) ? r.tasks : [];
+  const pendingItems = [];
+  const coveredTaskIds = new Set();
+  for (let idx = 0; idx < tasks.length; idx++) {
+    const t = tasks[idx];
+    const ds = deriveTaskDisplayStatus(t, r);
+    const tv = (r.verifications ?? []).find((v) => v && v.subject === 'task' && v.id === t.id);
+    if (ds.code === 'pending_action' || t.blocker === 'human_review' || tv?.state === 'blocked') {
+      coveredTaskIds.add(t.id);
+      pendingItems.push({ t, idx, ds, tv });
+    }
+  }
+  const runBlocked = (r.verifications ?? []).find((v) => v && v.subject === 'run' && v.state === 'blocked');
+  if (!pendingItems.length && !runBlocked) {
+    return { html: '', coveredTaskIds, coversRunBlocked: false };
+  }
+
+  const cards = [];
+  for (const { t, idx, ds, tv } of pendingItems) {
+    const blockerLabel = t.blocker ? (blockerLabels[t.blocker] ?? blockerText(t.blocker)) : ds.label;
+    const reasons = [];
+    if (tv?.state === 'blocked' && tv.reason) reasons.push(goalReasonText(tv.reason));
+    const extraReason = goalReasonText(t.repairFeedback || ds.reason);
+    if (extraReason && !reasons.includes(extraReason)) reasons.push(extraReason);
+    const missingLabels = [];
+    for (const issue of Array.isArray(t.repairIssues) ? t.repairIssues : []) {
+      const missing = Array.isArray(issue?.missingEvidence) ? issue.missingEvidence : [];
+      if (missing.length) {
+        for (const m of missing) {
+          if (m?.label) missingLabels.push(m.label);
+        }
+      } else if (issue?.code) {
+        missingLabels.push(issueCodeText(issue.code));
+      }
+    }
+    const uniqueMissing = [...new Set(missingLabels)];
+    const workerSummary = extractWorkerSummary(t);
+    const safetyHint = t.hasExternalEffects === false
+      ? '本步骤尚未执行外部写入，可安全「重新执行此步骤」或停止任务。'
+      : t.hasExternalEffects === true
+        ? '本步骤已有外部操作记录，系统不会重复执行外部写入。'
+        : '';
+    const actionButtons = buildActionButtonsForTask(t, r, esc, { highlightPrimary: true });
+    if (t.blocker === 'budget' && r.budget) {
+      actionButtons.unshift(`<button type="button" class="btn btn-sm btn-primary" data-action="budget-run" data-id="${esc(r.id)}" data-revision="${esc(r.budget.version ?? '')}">调整本次预算</button>`);
+    }
+    if (t.blocker === 'provider') {
+      actionButtons.unshift('<button type="button" class="btn btn-sm btn-primary" data-action="model-retry" data-id="task">重试模型连接</button>');
+    }
+    const hasTopApproval = (snapshot?.approvals ?? []).some((a) => a.taskId === t.id)
+      || (snapshot?.scopeRequests ?? []).some((q) => q.taskId === t.id);
+    if (hasTopApproval || t.blocker === 'approval') {
+      actionButtons.unshift('<button type="button" class="btn btn-sm btn-primary" data-scroll-approvals>前往顶部审批</button>');
+    }
+    if (tv?.state === 'blocked' && !Array.isArray(t.availableActions)) {
+      actionButtons.unshift(makeBtn('重新验收', 'retry-verification', JSON.stringify({ subject: tv.subject, id: tv.id })));
+    }
+    actionButtons.push(`<button type="button" class="btn btn-sm" data-scroll-step="step-${esc(t.id)}">定位到步骤 ${idx + 1}</button>`);
+
+    cards.push(`<div class="pending-action-item" data-pending-task-id="${esc(t.id)}">
+      <div class="pending-action-head">
+        <span class="pending-action-title">${ICONS.alert}<strong>需要你处理</strong></span>
+        <span class="task-meta-chip">步骤 ${idx + 1} / ${tasks.length}</span>
+        <span class="task-mini-pill" data-tone="warn">${esc(blockerLabel)}</span>
+      </div>
+      <p class="pending-action-step-name">${esc(t.title)}</p>
+      ${reasons.length ? `<div class="pending-action-reasons">${reasons.map((msg) => `<p>${esc(msg)}</p>`).join('')}</div>` : ''}
+      ${uniqueMissing.length ? `<div class="pending-action-missing"><span>缺失项：</span>${uniqueMissing.map((m) => `<span class="task-mini-pill" data-tone="warn">✗ ${esc(m)}</span>`).join('')}</div>` : ''}
+      ${safetyHint ? `<p class="pending-action-safety">${esc(safetyHint)}</p>` : ''}
+      <div class="pending-action-buttons">${actionButtons.join('')}</div>
+      <p class="meta run-recover-feedback" data-recover-feedback="${esc(t.id)}" hidden></p>
+      ${workerSummary ? `<p class="pending-action-worker"><strong>执行说明：</strong>${esc(workerSummary)}</p>` : ''}
+    </div>`);
+  }
+
+  let coversRunBlocked = false;
+  if (runBlocked) {
+    coversRunBlocked = true;
+    const isProvider = runBlocked.reason === 'goal_provider_unavailable';
+    const reasonText = isProvider
+      ? '等待模型环境恢复后继续验收，不会重复执行外部操作。'
+      : goalReasonText(runBlocked.reason || 'acceptance_not_verified');
+    const runActions = isProvider
+      ? ['<button type="button" class="btn btn-sm btn-primary" data-action="model-retry" data-id="task">重试模型连接</button>']
+      : [makeBtn('重新验收整次执行', 'retry-verification', JSON.stringify({ subject: runBlocked.subject, id: runBlocked.id }))];
+    cards.push(`<div class="pending-action-item" data-pending-run-verification="true">
+      <div class="pending-action-head">
+        <span class="pending-action-title">${ICONS.alert}<strong>整体验收待处理</strong></span>
+        <span class="task-mini-pill" data-tone="warn">待人工复核</span>
+      </div>
+      <div class="pending-action-reasons"><p>${esc(reasonText)}</p></div>
+      <div class="pending-action-buttons">${runActions.join('')}</div>
+    </div>`);
+  }
+
+  return {
+    html: `<section class="task-pending-action-card" data-pending-action-panel aria-label="需要你处理的事项">${cards.join('')}</section>`,
+    coveredTaskIds,
+    coversRunBlocked,
+  };
 }
 
 function renderTaskHistoryMarkup(t, r, esc) {
@@ -859,12 +1024,13 @@ export function createTasksController(deps) {
     const activeRun = r.state === 'active' || r.state === 'verifying';
     const isCancelling = activeRun && r.mode === 'cancelling';
     const hasStoppingAttempt = isCancelling && (r.tasks ?? []).some((t) => t.state === 'running' || t.blocker === 'execution_stopping');
+    const showPauseOrResume = r.mode === 'paused' || runHasActiveWork(r);
     const quickBtns = !activeRun
       ? []
       : isCancelling
         ? (hasStoppingAttempt ? ['<button type="button" class="btn btn-sm" disabled>正在停止…</button>'] : [btn('立即取消', 'run-cancel', r.id, r.revision)])
         : [
-            btn(r.mode === 'paused' ? '恢复' : '暂停', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision),
+            ...(showPauseOrResume ? [btn(r.mode === 'paused' ? '恢复' : '暂停', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision)] : []),
             btn('取消', 'run-cancel', r.id, r.revision),
           ];
 
@@ -1042,8 +1208,15 @@ export function createTasksController(deps) {
     const activeRun = r.state === 'active' || r.state === 'verifying';
     const isCancelling = activeRun && r.mode === 'cancelling';
     const hasStoppingAttempt = isCancelling && (r.tasks ?? []).some((t) => t.state === 'running' || t.blocker === 'execution_stopping');
-    const hasProviderBlock = r.verifications?.some((v) => v.reason === 'goal_provider_unavailable');
-    const otherBlocked = [...new Set((r.verifications ?? []).filter((v) => v.state === 'blocked' && v.reason && v.reason !== 'goal_provider_unavailable').map((v) => goalReasonText(v.reason)))];
+    const showPauseOrResume = r.mode === 'paused' || runHasActiveWork(r);
+    const pendingPanel = buildPendingActionPanelMarkup(snapshot, r, { esc, btn, blockers });
+    const hasProviderBlock = !pendingPanel.coversRunBlocked && r.verifications?.some((v) => v.reason === 'goal_provider_unavailable' && !(v.subject === 'task' && pendingPanel.coveredTaskIds.has(v.id)));
+    const otherBlocked = [...new Set((r.verifications ?? []).filter((v) => {
+      if (v.state !== 'blocked' || !v.reason || v.reason === 'goal_provider_unavailable') return false;
+      if (v.subject === 'task' && pendingPanel.coveredTaskIds.has(v.id)) return false;
+      if (v.subject === 'run' && pendingPanel.coversRunBlocked) return false;
+      return true;
+    }).map((v) => goalReasonText(v.reason)))];
     const hasBudgetBlock = r.tasks.some((t) => t.blocker === 'budget') || r.verifications?.some((v) => v.reason === 'goal_budget_exhausted');
     const showBudget = hasBudgetBlock ? btn('调整本次预算', 'budget-run', r.id, r.budget?.version ?? '') : '';
 
@@ -1059,12 +1232,13 @@ export function createTasksController(deps) {
       </header>
 
       ${activeRun || (hasBudgetBlock && r.budget) ? `<div class="task-detail-actions">
-        ${activeRun && !isCancelling ? btn(r.mode === 'paused' ? '恢复执行' : '暂停执行', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision) : ''}
+        ${activeRun && !isCancelling && showPauseOrResume ? btn(r.mode === 'paused' ? '恢复执行' : '暂停执行', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision) : ''}
         ${activeRun && !isCancelling ? btn('取消执行', 'run-cancel', r.id, r.revision) : ''}
         ${isCancelling ? (hasStoppingAttempt ? '<button type="button" class="btn btn-sm" disabled>正在安全停止…</button>' : btn('立即取消（保留待核实记录）', 'run-cancel', r.id, r.revision)) : ''}
         ${r.budget && hasBudgetBlock ? showBudget : ''}
       </div>` : ''}
 
+      ${pendingPanel.html}
       <div class="task-run-summary-card">
         <div class="task-run-summary-head">
           <strong>步骤进度</strong>
@@ -1087,7 +1261,7 @@ export function createTasksController(deps) {
             const autoOpenObs = r.tasks.length <= 2;
             const taskIncidents = runFailureDetails(snapshot, r).filter((i) => i.taskId === t.id);
             const recoveryMarkup = buildTaskRecoveryMarkup(t, r, { esc, taskIndex: idx, taskTotal: r.tasks.length });
-            return `<li class="run-step" data-state="${esc(t.state)}" data-display-status="${esc(ds.code)}">
+            return `<li id="step-${esc(t.id)}" class="run-step" data-state="${esc(t.state)}" data-display-status="${esc(ds.code)}">
               <span class="run-step-dot" aria-hidden="true"></span>
               <div class="run-step-body">
                 <div class="run-step-head">
@@ -1317,7 +1491,20 @@ export function createTasksController(deps) {
       return true;
     }
 
-    if (target.closest('[data-action], [data-run-link], [data-authorize-goal], [data-new-goal], [data-adopt-legacy], [data-edit-goal], a, summary, select, input, textarea')) {
+    const scrollStep = target.closest('[data-scroll-step]');
+    if (scrollStep instanceof HTMLElement) {
+      const stepEl = document.getElementById(scrollStep.dataset.scrollStep || '');
+      if (stepEl) stepEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return true;
+    }
+
+    if (target.closest('[data-scroll-approvals]')) {
+      const approvalsEl = el('approvals');
+      if (approvalsEl) approvalsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return true;
+    }
+
+    if (target.closest('[data-action], [data-run-link], [data-authorize-goal], [data-new-goal], [data-adopt-legacy], [data-edit-goal], [data-scroll-step], [data-scroll-approvals], a, summary, select, input, textarea')) {
       return false;
     }
 

@@ -271,8 +271,9 @@ export class GoalMainChat{
         const verifications=this.d.verifications?.(r.id)??[];
         const tasks=this.d.port.listTasks(r.id);
         const taskVers=new Map(verifications.filter(v=>v.subject==='task').map(v=>[v.id,toDisplayVerification(v)]));
+        const taskEffects=new Map(tasks.map(t=>[t.id,this.d.port.taskHasExternalEffects?.(t.id)]));
         const runVer=toDisplayVerification(verifications.find(v=>v.subject==='run'&&v.id===r.id));
-        const runDisplay=evaluateRunDisplayStatus(r,tasks,taskVers,runVer);
+        const runDisplay=evaluateRunDisplayStatus(r,tasks,taskVers,runVer,taskEffects);
         return {
           id:r.id,
           goalId:r.goalId,
@@ -287,7 +288,7 @@ export class GoalMainChat{
           verifications,
           tasks:tasks.map(t=>{
             const rawVer=verifications.find(v=>v.subject==='task'&&v.id===t.id)??null;
-            const taskDisplay=evaluateTaskDisplayStatus(t,toDisplayVerification(rawVer??undefined));
+            const taskDisplay=evaluateTaskDisplayStatus(t,toDisplayVerification(rawVer??undefined),taskEffects.get(t.id));
             const issues=(rawVer?.decision?.issues??t.repairIssues??[]).map(i=>({code:i.code,description:this.d.sanitize(i.description).slice(0,300),missingEvidence:i.missingEvidence.map(m=>this.d.sanitize(m.label))}));
             return {
               title:this.d.sanitize(t.objective),

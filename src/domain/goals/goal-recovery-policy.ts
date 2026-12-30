@@ -40,6 +40,7 @@ export type RecoveryUiAction=
   |'reverify'
   |'collect_evidence'
   |'revise_output'
+  |'retry_step'
   |'reconcile_effect'
   |'authorize'
   |'stop';
@@ -83,6 +84,13 @@ export interface RunDisplayStatus{
 
 function isReadOnlyCapability(capability:string):boolean{
   return READ_ONLY_CAPABILITY.test(capability);
+}
+
+function isMissingActionReceipt(issues:readonly VerificationIssue[]):boolean{
+  return issues.some(issue=>
+    issue.code==='missing_evidence'
+    &&(issue.criterionId==='action_receipt'||(issue.missingEvidence??[]).some(m=>m.kind==='action_receipt')),
+  );
 }
 
 function readOnlyCapabilities(taskCapabilities:readonly string[],authorizedReadCapabilities?:readonly string[]):readonly string[]{
@@ -276,6 +284,14 @@ export function resolveRecoveryPolicy(input:{
   };
 
   if(hasCode('missing_evidence')||hasCode('stale_evidence')){
+    if(isMissingActionReceipt(issues)&&!input.hasConfirmedEffect){
+      return {
+        action:'recover',
+        mode:'human_review',
+        auto:false,
+        reason:'Missing confirmed external action receipt; human review required before retrying',
+      };
+    }
     if(input.autoCollectEnabled===false){
       return {
         action:'recover',
@@ -340,6 +356,7 @@ export function resolveRecoveryPolicy(input:{
 export function availableRecoveryActions(
   task:GoalTaskSnapshot,
   latestVerification?:DisplayVerificationSummary|null,
+  hasExternalEffects?:boolean,
 ):readonly RecoveryUiAction[]{
   if(task.state==='succeeded'||task.state==='cancelled'||task.state==='failed')return [];
   if(task.state==='running'||task.state==='ready')return ['stop'];
@@ -352,8 +369,17 @@ export function availableRecoveryActions(
   if(task.blocker==='human_review'){
     const actions:RecoveryUiAction[]=[];
     const issues=latestVerification?.issues??task.repairIssues??[];
+    const missingWriteReceipt=isMissingActionReceipt(issues)||(latestVerification?.reason??'').includes('缺少已核实的外部写入回执');
+    const canSafeRetryStep=hasExternalEffects===false&&task.attemptCount<MAX_TASK_ATTEMPTS;
     if(issues.some(issue=>issue.code==='effect_unknown'))actions.push('reconcile_effect');
     if(issues.some(issue=>issue.code==='access_required'))actions.push('authorize');
+    if(task.effectRisk==='possible_write'&&canSafeRetryStep&&missingWriteReceipt){
+      actions.push('retry_step','stop');
+      return actions;
+    }
+    if(task.effectRisk==='possible_write'&&canSafeRetryStep){
+      actions.push('retry_step');
+    }
     actions.push('reverify');
     if(task.attemptCount<MAX_TASK_ATTEMPTS){
       if(readOnlyCapabilities(task.capabilities).length>0)actions.push('collect_evidence');
@@ -368,11 +394,12 @@ export function availableRecoveryActions(
 export function evaluateTaskDisplayStatus(
   task:GoalTaskSnapshot,
   latestVerification?:DisplayVerificationSummary|null,
+  hasExternalEffects?:boolean,
 ):TaskDisplayStatus{
   const recoveryCount=task.recoveryCount??0;
   const maxRecoveryRounds=task.maxRecoveryRounds??MAX_AUTO_RECOVERY_ROUNDS;
   const recoveryMode=task.recoveryMode??null;
-  const actions=availableRecoveryActions(task,latestVerification);
+  const actions=availableRecoveryActions(task,latestVerification,hasExternalEffects);
   const base=(code:DisplayStatusCode,label:string,reason:string,needsUserAction:boolean):TaskDisplayStatus=>({
     code,label,reason,needsUserAction,actions,blocker:task.blocker,recoveryMode,recoveryCount,maxRecoveryRounds,
   });
@@ -446,11 +473,21 @@ function lookupVerification(
   return (map as Readonly<Record<string,DisplayVerificationSummary|null|undefined>>)[taskId]??null;
 }
 
+function lookupExternalEffects(
+  map:Readonly<Record<string,boolean|undefined>>|ReadonlyMap<string,boolean|undefined>|undefined,
+  taskId:string,
+):boolean|undefined{
+  if(!map)return undefined;
+  if(map instanceof Map)return map.get(taskId);
+  return (map as Readonly<Record<string,boolean|undefined>>)[taskId];
+}
+
 export function evaluateRunDisplayStatus(
   run:Pick<GoalRunSnapshot,'state'|'mode'|'acceptedEvidence'>,
   tasks:readonly GoalTaskSnapshot[],
   taskVerifications?:Readonly<Record<string,DisplayVerificationSummary|null|undefined>>|ReadonlyMap<string,DisplayVerificationSummary|null|undefined>,
   runVerification?:DisplayVerificationSummary|null,
+  taskExternalEffects?:Readonly<Record<string,boolean|undefined>>|ReadonlyMap<string,boolean|undefined>,
 ):RunDisplayStatus{
   const counts={
     total:tasks.length,
@@ -462,7 +499,7 @@ export function evaluateRunDisplayStatus(
     failed:0,
     cancelled:0,
   };
-  const statuses=tasks.map(task=>evaluateTaskDisplayStatus(task,lookupVerification(taskVerifications,task.id)));
+  const statuses=tasks.map(task=>evaluateTaskDisplayStatus(task,lookupVerification(taskVerifications,task.id),lookupExternalEffects(taskExternalEffects,task.id)));
   for(const status of statuses){
     if(status.code==='active_running')counts.activeRunning++;
     else if(status.code==='auto_recovering')counts.autoRecovering++;

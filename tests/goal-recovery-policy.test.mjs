@@ -428,3 +428,64 @@ test('verifierDecisionOutput and plannerOutput/validateGoalPlan validate recover
   assert.throws(()=>validateGoalPlan([{...validTask,evidenceRequirements:[{...validTask.evidenceRequirements[0],minItems:0}]}]));
   assert.throws(()=>validateGoalPlan([{...validTask,evidenceRequirements:[validTask.evidenceRequirements[0],validTask.evidenceRequirements[0]]}]));
 });
+
+test('missing action_receipt escalates cleanly to human_review and only offers retry_step when zero external effects occurred',()=>{
+  const missingReceiptIssue=issue('missing_evidence',{
+    criterionId:'action_receipt',
+    description:'Missing confirmed external action receipt',
+    missingEvidence:[{id:'ev_publish',kind:'action_receipt',label:'CSDN 发布回执',required:true,capability:'csdn.publish',freshness:'current_attempt'}],
+  });
+  const writeTask=task({
+    effectRisk:'possible_write',
+    capabilities:['csdn.publish'],
+    state:'waiting',
+    blocker:'human_review',
+    attemptCount:1,
+    maxAttempts:1,
+    failedAttempts:1,
+    repairIssues:[missingReceiptIssue],
+  });
+
+  // Policy escalates missing action_receipt to human_review without misclassifying as missing authorization
+  const policy=resolveRecoveryPolicy({
+    task:{...writeTask,state:'verifying',blocker:null},
+    decision:decision('rejected',[missingReceiptIssue],'缺少已核实的外部写入回执'),
+    hasConfirmedEffect:false,
+    hasUnknownEffect:false,
+    hasAuthorizedReadCapabilities:false,
+    prevProgressFingerprint:null,
+    nextProgressFingerprint:'fp-write-1',
+  });
+  assert.equal(policy.action,'recover');
+  assert.equal(policy.mode,'human_review');
+  assert.equal(policy.auto,false);
+  assert.equal(policy.needsAuthorization,undefined);
+
+  // Zero-write possible_write task missing action_receipt offers retry_step + stop (omits dead-end reverify/revise_output)
+  assert.deepEqual(
+    availableRecoveryActions(writeTask,{state:'blocked',reason:'acceptance_not_verified: 缺少已核实的外部写入回执',issues:[missingReceiptIssue]},false),
+    ['retry_step','stop'],
+  );
+  // Once any external effect is recorded (or unknown), retry_step is strictly forbidden
+  assert.equal(
+    availableRecoveryActions(writeTask,{state:'blocked',reason:'acceptance_not_verified: 缺少已核实的外部写入回执',issues:[missingReceiptIssue]},true).includes('retry_step'),
+    false,
+  );
+  // Fail-closed when hasExternalEffects is omitted
+  assert.equal(availableRecoveryActions(writeTask,{state:'blocked',reason:'x',issues:[missingReceiptIssue]}).includes('retry_step'),false);
+
+  // State machine transitions retry_step cleanly back to ready and allows claiming
+  const retried=reduceGoalTask(writeTask,{type:'human_review_resolved',action:'retry_step',requestKey:'hr-retry-1'});
+  assert.equal(retried.state,'ready');
+  assert.equal(retried.blocker,null);
+  assert.equal(retried.recoveryMode,null);
+  assert.equal(retried.repairCapabilities,null);
+  assert.equal(retried.repairIssues,null);
+  assert.equal(retried.failedAttempts,0);
+  assert.equal(retried.lastRecoveryKey,'hr-retry-1');
+  const claimed=reduceGoalTask(retried,{type:'claimed'});
+  assert.equal(claimed.state,'running');
+  assert.equal(claimed.attemptCount,2);
+  assert.throws(()=>reduceGoalTask({...writeTask,attemptCount:12},{type:'human_review_resolved',action:'retry_step',requestKey:'hr-retry-cap'}));
+  assert.throws(()=>reduceGoalTask(writeTask,{type:'human_review_resolved',action:'retry_step',requestKey:'   '}));
+});

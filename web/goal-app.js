@@ -215,8 +215,9 @@ function render(){
   }
   tasks.render(snapshot,tab);
   for(const [taskId,text] of recoverFeedback){
-    const feedbackEl=document.querySelector(`[data-recover-feedback="${CSS.escape(taskId)}"]`);
-    if(feedbackEl instanceof HTMLElement){feedbackEl.textContent=text;feedbackEl.hidden=!text;}
+    document.querySelectorAll(`[data-recover-feedback="${CSS.escape(taskId)}"]`).forEach(feedbackEl=>{
+      if(feedbackEl instanceof HTMLElement){feedbackEl.textContent=text;feedbackEl.hidden=!text;}
+    });
   }
   $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.native?nativeStatusMarkup(m):'')+(m.policyBlocked?'<p class="meta">请恢复原隔离配置，禁止自动降级。</p>':m.blocked&&(!m.native||m.native.adapter==='configured')&&Number.isFinite(m.retryAt)?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+(snapshot.sandboxCandidates??[]).map(s=>'<p class="meta">'+esc(s.name)+' '+esc(s.version)+' · '+esc(s.status)+'</p>').join('')+'</details>':'';
   renderOffice(snapshot,esc,chip,btn);
@@ -336,10 +337,11 @@ document.addEventListener('click',async e=>{
     if(!taskId||!mode||b.disabled)return;
     const requestKey=crypto.randomUUID();
     b.disabled=true;
-    const feedbackEl=document.querySelector(`[data-recover-feedback="${CSS.escape(taskId)}"]`);
     const showFeedback=text=>{
       recoverFeedback.set(taskId,text);
-      if(feedbackEl instanceof HTMLElement){feedbackEl.textContent=text;feedbackEl.hidden=!text;}
+      document.querySelectorAll(`[data-recover-feedback="${CSS.escape(taskId)}"]`).forEach(feedbackEl=>{
+        if(feedbackEl instanceof HTMLElement){feedbackEl.textContent=text;feedbackEl.hidden=!text;}
+      });
       message(text);
     };
     try{

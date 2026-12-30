@@ -10,6 +10,9 @@ import {
   matchesStateFilter,
   computeTaskMetrics,
   buildTaskRecoveryMarkup,
+  buildPendingActionPanelMarkup,
+  extractWorkerSummary,
+  runHasActiveWork,
   latestRunIssue,
   activeTriggerStatus,
   latestFailedRunIssue,
@@ -861,12 +864,15 @@ test('snapshot exposes policy displayStatus/history/actions and POST /recover-ta
   assert.deepEqual(dupRec, { status: 409, payload: { accepted: false, reason: 'duplicate_request_key' } });
   assert.equal(recoveryCalls.at(-1).source, 'manual');
 
-  // human_review delegates to resolveHumanReview (including cancel)
+  // human_review delegates to resolveHumanReview (including cancel and retry_step)
   const hrOk = await call('POST', '/api/goal-runtime/recover-task', { taskId: 't-review', mode: 'cancel', requestKey: 'hr-1' });
   assert.deepEqual(hrOk, { status: 200, payload: { accepted: true, reason: 'resolved' } });
+  const hrRetry = await call('POST', '/api/goal-runtime/recover-task', { taskId: 't-review', mode: 'retry_step', requestKey: 'hr-retry' });
+  assert.deepEqual(hrRetry, { status: 200, payload: { accepted: true, reason: 'resolved' } });
   const hrDup = await call('POST', '/api/goal-runtime/recover-task', { taskId: 't-review', mode: 'cancel', requestKey: 'hr-1' });
   assert.deepEqual(hrDup, { status: 409, payload: { accepted: false, reason: 'duplicate_request_key' } });
   assert.deepEqual(reviewCalls[0], { taskId: 't-review', action: 'cancel', requestKey: 'hr-1', now: 1700000000000 });
+  assert.deepEqual(reviewCalls[1], { taskId: 't-review', action: 'retry_step', requestKey: 'hr-retry', now: 1700000000000 });
 
   // Legacy retry-verification remains backward compatible
   const legacyRetry = await call('POST', '/api/goal-runtime/retry-verification', { subject: 'task', id: 't-verif' });
@@ -955,4 +961,63 @@ test('cancelling run with effect_unverified is never double-counted as running o
   assert.match(taskHtml, /正在取消（保留待核实记录）/);
   assert.match(taskHtml, /data-action="run-cancel" data-id="r-cancel" data-revision="2">立即取消</);
   assert.doesNotMatch(taskHtml, /核实执行结果/);
+});
+
+test('first-screen pending action panel surfaces step reason, worker explanation, safe retry_step action, and hides pause when run has no active work', () => {
+  const blockedStep = {
+    id: 't-pub',
+    title: '发布已保存的 CSDN 草稿',
+    state: 'waiting',
+    blocker: 'human_review',
+    hasExternalEffects: false,
+    latestAttemptId: 'att-4',
+    availableActions: ['retry_step', 'stop'],
+    repairIssues: [{
+      criterionId: 'action_receipt',
+      code: 'missing_evidence',
+      description: 'Missing confirmed external action receipt',
+      evidenceRefs: [],
+      missingEvidence: [{ id: 'ev_pub', kind: 'action_receipt', label: 'CSDN 文章发布回执', required: true }],
+    }],
+    attempts: [{
+      id: 'att-4',
+      number: 1,
+      observation: JSON.stringify({ answer: '本轮未执行发布（缺少原文依赖），未触发外部写入。' }),
+    }],
+  };
+  const pendingRun = {
+    id: 'r-pending',
+    goalId: 'g-csdn',
+    title: 'CSDN 每日发帖',
+    state: 'active',
+    mode: 'running',
+    revision: 1,
+    accepted: false,
+    verifications: [{ subject: 'task', id: 't-pub', state: 'blocked', reason: 'acceptance_not_verified: 缺少已核实的外部写入回执' }],
+    tasks: [
+      { id: 't-1', title: '核查存量', state: 'succeeded', blocker: null },
+      { id: 't-2', title: '撰写正文', state: 'succeeded', blocker: null },
+      { id: 't-3', title: '保存草稿', state: 'succeeded', blocker: null },
+      blockedStep,
+      { id: 't-5', title: '核验发布', state: 'waiting', blocker: 'dependencies' },
+    ],
+  };
+
+  assert.equal(runHasActiveWork(pendingRun), false);
+  assert.equal(runHasActiveWork({ ...pendingRun, tasks: [...pendingRun.tasks, { id: 't-6', state: 'running', blocker: null }] }), true);
+  assert.equal(extractWorkerSummary(blockedStep), '本轮未执行发布（缺少原文依赖），未触发外部写入。');
+  assert.equal(extractWorkerSummary({ attempts: [{ observation: '普通文本回执' }] }), '普通文本回执');
+
+  const panel = buildPendingActionPanelMarkup({ approvals: [], scopeRequests: [] }, pendingRun);
+  assert.ok(panel.coveredTaskIds.has('t-pub'));
+  assert.match(panel.html, /需要你处理/);
+  assert.match(panel.html, /步骤 4 \/ 5/);
+  assert.match(panel.html, /待人工复核/);
+  assert.match(panel.html, /独立验收未通过：缺少已核实的外部写入回执/);
+  assert.match(panel.html, /✗ CSDN 文章发布回执/);
+  assert.match(panel.html, /执行说明：.*本轮未执行发布/);
+  assert.match(panel.html, /本步骤尚未执行外部写入/);
+  assert.match(panel.html, /data-action="recover-task" data-task-id="t-pub" data-attempt-id="att-4" data-mode="retry_step" data-human-review="true">重新执行此步骤</);
+  assert.match(panel.html, /data-action="recover-task" data-task-id="t-pub" data-attempt-id="att-4" data-mode="cancel" data-human-review="true">停止任务</);
+  assert.match(panel.html, /data-scroll-step="step-t-pub">定位到步骤 4</);
 });

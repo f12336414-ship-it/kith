@@ -50,7 +50,11 @@ const outputReasons={
   human_review_reverify:'人工复核后重新验收',
   human_review_collect_evidence:'人工复核后补充证据',
   human_review_revise_output:'人工复核后修订成果',
+  human_review_retry_step:'人工复核后重新执行此步骤',
   human_review_cancelled:'人工复核后取消任务',
+  external_effect_already_recorded:'该步骤已有外部操作记录，不可直接重新执行；请先核实执行结果或重新验收',
+  'Missing confirmed external action receipt; human review required before retrying':'缺少已核实的外部写入回执，需人工确认后再决定重新执行或取消',
+  'No authorized read-only capabilities available to collect missing evidence':'该步骤没有可用的只读补证能力，需人工确认处理方式',
 };
 const issueCodeLabels={
   missing_evidence:'缺少关键证据',
@@ -67,6 +71,7 @@ const recoveryModeLabels={
   reverify:'重新验收',
   collect_evidence:'补充证据',
   revise_output:'修订成果',
+  retry_step:'重新执行此步骤',
   reconcile_effect:'核实外部结果',
   wait_environment:'等待环境恢复',
   human_review:'待人工复核',

@@ -498,7 +498,7 @@ export function createGoalRuntimeHost(o:Options){
     refresh();
     let closed=false;
     const recoverTask=(req:RecoveryRequest,atMs?:number)=>requestRecovery(req,atMs??now());
-    const resolveHumanReview=(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,atMs?:number)=>port.resolveHumanReview(taskId,action,requestKey,atMs??now());
+    const resolveHumanReview=(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'retry_step'|'cancel',requestKey:string,atMs?:number)=>port.resolveHumanReview(taskId,action,requestKey,atMs??now());
     const verificationHistory=(runId:string):readonly VerificationHistoryEntry[]=>store.verificationHistory(runId);
     const recoveryHistory=(taskId:string):readonly RecoveryRecord[]=>port.recoveryHistory(taskId);
     const taskHasExternalEffects=(taskId:string):boolean=>port.taskHasExternalEffects(taskId);

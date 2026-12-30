@@ -37,7 +37,7 @@ export interface GoalRuntimePort{
   verificationHistory?(runId:string):readonly VerificationHistoryEntry[];
   recoveryHistory?(taskId:string):readonly RecoveryRecord[];
   priorStagedArtifacts?(taskId:string,beforeAttempt:number):readonly {attemptId:string;attemptNumber:number;artifactKey:string;content:string;digest:string}[];
-  resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
+  resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'retry_step'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
   controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number):boolean;
   attempts(taskId:string):readonly GoalAttempt[];pendingStops(limit:number):readonly GoalAttempt[];
   latestEventSeq?():number;

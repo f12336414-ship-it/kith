@@ -76,7 +76,14 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
       if(t.state==='waiting'&&t.blocker==='human_review'){
         if(e.action==='cancel')return next(t,'cancelled',null,clearActiveRepair);
         if(e.action==='reverify')return next(t,'verifying',null,{recoveryMode:null,repairCapabilities:null});
-        if(e.requestKey.trim()&&t.attemptCount<12){
+        if(e.action==='retry_step'&&e.requestKey.trim()&&t.attemptCount<12){
+          return next(t,'ready',null,{
+            ...clearActiveRepair,
+            failedAttempts:Math.min(t.failedAttempts,Math.max(0,t.maxAttempts-1)),
+            lastRecoveryKey:e.requestKey,
+          });
+        }
+        if(e.action!=='retry_step'&&e.requestKey.trim()&&t.attemptCount<12){
           return next(t,'ready',null,{
             recoveryCount:(t.recoveryCount??0)+1,
             recoveryMode:e.action,

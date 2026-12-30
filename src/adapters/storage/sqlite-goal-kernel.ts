@@ -282,7 +282,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       return {admitted:true,reason:'recovery_dispatched',record};
     });
   }
-  resolveHumanReview(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string}{
+  resolveHumanReview(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'retry_step'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string}{
     safeTime(now);
     const key=typeof requestKey==='string'?requestKey.trim():'';
     if(!key||key.length>128)return {admitted:false,reason:'invalid_request'};
@@ -300,6 +300,19 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       if(this.isStopped())return {admitted:false,reason:'runtime_stopped'};
       if(run.mode!=='running'||run.state!=='active'||!latest||!latest.stopEvidence)return {admitted:false,reason:'stale_or_invalid_task_state'};
       const effects=this.taskEffectSummary(task.id);
+      if(action==='retry_step'){
+        if(effects.hasConfirmed||effects.hasUnknown)return {admitted:false,reason:'external_effect_already_recorded'};
+        if(task.attemptCount>=12)return {admitted:false,reason:'attempt_limit_reached'};
+        const limits=workerLimitsForRecovery(null);
+        if(!this.budgets.hasRemainingBudget({goalId:run.goalId,revision:run.goalRevision,key:run.triggerKey,policy:run.definition.budget},limits.steps,limits.steps*limits.outputTokens,now)){
+          return {admitted:false,reason:'budget_exhausted'};
+        }
+        this.transitions.apply(task,{type:'human_review_resolved',action:'retry_step',requestKey:key},now);
+        this.clearActiveVerification(task.id);
+        this.insertRecoveryRequest({taskId:task.id,fromAttemptId:latest.id,mode:'human_review',source:'manual',requestKey:key,issues:task.repairIssues??[],reason:'human_review_retry_step',progressFingerprint:task.progressFingerprint??null,state:'dispatched',createdAt:now});
+        this.transitions.event(now,run.id,task.id,'task.recovery_dispatched',{mode:'retry_step',source:'manual',requestKey:key});
+        return {admitted:true,reason:'recovery_dispatched'};
+      }
       if(effects.hasUnknown&&(action==='collect_evidence'||action==='revise_output'))return {admitted:false,reason:'effect_unknown_requires_reconciliation'};
       if(action==='reverify'){
         this.transitions.apply(task,{type:'human_review_resolved',action:'reverify',requestKey:key},now);

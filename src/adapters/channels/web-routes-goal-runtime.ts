@@ -14,11 +14,11 @@ import type {GoalChatMessage} from '../../contracts/goal-chat-types.js';
 import type {GoalApproval,GoalScopeRequest} from '../../contracts/goal-authority-types.js';
 import {HttpError,type WebRouteModule} from './web-http.js';
 type DisplayStatusCode='active_running'|'auto_recovering'|'verifying'|'pending_action'|'paused'|'accepted'|'failed'|'cancelled';
-type RecoveryUiAction='reverify'|'collect_evidence'|'revise_output'|'reconcile_effect'|'authorize'|'stop';
+type RecoveryUiAction='reverify'|'collect_evidence'|'revise_output'|'retry_step'|'reconcile_effect'|'authorize'|'stop';
 interface DisplayVerificationSummary{state:string;reason:string|null;verdict?:VerificationVerdict;issues?:readonly VerificationIssue[]}
 interface TaskDisplayStatus{code:DisplayStatusCode;label:string;reason:string;needsUserAction:boolean;actions:readonly RecoveryUiAction[];blocker:GoalTaskSnapshot['blocker'];recoveryMode:RecoveryMode|null;recoveryCount:number;maxRecoveryRounds:number}
 interface RunDisplayStatus{code:DisplayStatusCode;label:string;reason:string;needsUserAction:boolean;actions:readonly RecoveryUiAction[];counts:{total:number;activeRunning:number;autoRecovering:number;verifying:number;pendingAction:number;accepted:number;failed:number;cancelled:number}}
-const ALLOWED_RECOVERY_MODES=new Set(['reverify','collect_evidence','revise_output','reconcile_effect','cancel']);
+const ALLOWED_RECOVERY_MODES=new Set(['reverify','collect_evidence','revise_output','retry_step','reconcile_effect','cancel']);
 interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[]};
   createGoal(g:GoalDefinition):void;reviseGoal?(g:GoalDefinition,revision:number):number|null;requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;installRoot(root:GoalAuthorization):boolean;
@@ -44,14 +44,14 @@ interface Options{
   incidents?(taskId:string):readonly GoalIncident[];
   budgetUsage?(scope:GoalBudgetScope):GoalBudgetUsage|null;extendBudget?(scope:GoalBudgetScope,version:number,policy:GoalBudgetPolicy,now:number):boolean;
   recoverTask?(req:{taskId:string;expectedAttemptId:string;mode:RecoveryMode;requestKey:string;source:'manual'}):{admitted:boolean;reason:string;record?:RecoveryRecord};
-  resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
+  resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'retry_step'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
   verificationHistory?(runId:string):readonly VerificationHistoryEntry[];
   recoveryHistory?(taskId:string):readonly RecoveryRecord[];
   taskHasExternalEffects?(taskId:string):boolean;
   kickReconcile?():void;
-  evaluateTaskDisplayStatus?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null):TaskDisplayStatus;
-  evaluateRunDisplayStatus?(run:Pick<GoalRunSnapshot,'state'|'mode'|'acceptedEvidence'>,tasks:readonly GoalTaskSnapshot[],taskVerifications?:Readonly<Record<string,DisplayVerificationSummary|null|undefined>>,runVerification?:DisplayVerificationSummary|null):RunDisplayStatus;
-  availableRecoveryActions?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null):readonly RecoveryUiAction[];
+  evaluateTaskDisplayStatus?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null,hasExternalEffects?:boolean):TaskDisplayStatus;
+  evaluateRunDisplayStatus?(run:Pick<GoalRunSnapshot,'state'|'mode'|'acceptedEvidence'>,tasks:readonly GoalTaskSnapshot[],taskVerifications?:Readonly<Record<string,DisplayVerificationSummary|null|undefined>>,runVerification?:DisplayVerificationSummary|null,taskExternalEffects?:Readonly<Record<string,boolean|undefined>>):RunDisplayStatus;
+  availableRecoveryActions?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null,hasExternalEffects?:boolean):readonly RecoveryUiAction[];
   deriveEvidenceRequirements?(task:Pick<GoalTaskSpec,'capabilities'|'outputs'|'evidenceRequirements'|'effectRisk'>):readonly EvidenceRequirement[];
   sanitize(text:string):string;now?:()=>number;
 }
@@ -106,6 +106,7 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
       }:null;
       const tasks=d.port.listTasks(r.id);
       const taskVerifications:Record<string,DisplayVerificationSummary|null>={};
+      const taskExternalEffects:Record<string,boolean|undefined>={};
       const taskViews=tasks.map(t=>{
         const attempts=d.port.attempts(t.id);
         const tvStatus=verifications?.find(v=>v.subject==='task'&&v.id===t.id);
@@ -116,12 +117,14 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
           ...(tvEntry?{verdict:tvEntry.verdict,issues:tvEntry.decision.issues}:{}),
         }:null;
         taskVerifications[t.id]=tvSummary;
-        const rawDisplay=d.evaluateTaskDisplayStatus?.(t,tvSummary);
+        const hasExternalEffects=readHasExternalEffects(t.id);
+        taskExternalEffects[t.id]=hasExternalEffects;
+        const rawDisplay=d.evaluateTaskDisplayStatus?.(t,tvSummary,hasExternalEffects);
         const displayStatus=rawDisplay?{...rawDisplay,label:d.sanitize(rawDisplay.label),reason:d.sanitize(rawDisplay.reason)}:undefined;
-        const availableActions=d.availableRecoveryActions?d.availableRecoveryActions(t,tvSummary):displayStatus?.actions;
+        const availableActions=d.availableRecoveryActions?d.availableRecoveryActions(t,tvSummary,hasExternalEffects):displayStatus?.actions;
         const evidenceRequirements=d.deriveEvidenceRequirements?sanitizeReqs(d.deriveEvidenceRequirements(t)):(t.evidenceRequirements?sanitizeReqs(t.evidenceRequirements):undefined);
         const recoveryHistory=readRecoveryHistory(t.id).map(sanitizeRecoveryRecord);
-        const hasExternalEffects=readHasExternalEffects(t.id);
+        const effectiveIssues=t.repairIssues?.length?t.repairIssues:(t.state!=='succeeded'?tvSummary?.issues:null);
         return {
           id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,incidents:d.incidents?.(t.id),
           artifacts:d.browserArtifacts?.(t.id).map(a=>({...a,target:d.sanitize(a.target)})),accepted:!!t.acceptedEvidence,
@@ -129,7 +132,7 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
           recoveryCount:t.recoveryCount??0,
           recoveryMode:t.recoveryMode??null,
           repairFeedback:t.repairFeedback?d.sanitize(t.repairFeedback):null,
-          repairIssues:sanitizeIssues(t.repairIssues),
+          repairIssues:sanitizeIssues(effectiveIssues),
           ...(evidenceRequirements!==undefined?{evidenceRequirements}:{}),
           ...(hasExternalEffects!==undefined?{hasExternalEffects}:{}),
           recoveryHistory,
@@ -142,7 +145,7 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
           })),
         };
       });
-      const rawRunDisplay=d.evaluateRunDisplayStatus?.(r,tasks,taskVerifications,runVerification);
+      const rawRunDisplay=d.evaluateRunDisplayStatus?.(r,tasks,taskVerifications,runVerification,taskExternalEffects);
       const displayStatus=rawRunDisplay?{...rawRunDisplay,label:d.sanitize(rawRunDisplay.label),reason:d.sanitize(rawRunDisplay.reason)}:undefined;
       const verificationHistory=rawVerifHistory.map(sanitizeVerificationEntry);
       return {
@@ -403,7 +406,7 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
         if(targetTask.state==='verifying'&&!expectedAttemptId)throw new HttpError(400,'验收中的任务必须提供 expectedAttemptId');
         const resolveReview=d.resolveHumanReview??(d.port.resolveHumanReview?(id,act,key,at)=>d.port.resolveHumanReview!(id,act,key,at):undefined);
         if(targetTask.state==='waiting'&&targetTask.blocker==='human_review'){
-          if(mode==='reverify'||mode==='collect_evidence'||mode==='revise_output'||mode==='cancel'){
+          if(mode==='reverify'||mode==='collect_evidence'||mode==='revise_output'||mode==='retry_step'||mode==='cancel'){
             if(!resolveReview){
               ctx.sendJson(409,{accepted:false,reason:'human_review_handler_unavailable'});
               return true;
