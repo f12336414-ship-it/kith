@@ -33,6 +33,32 @@ export function hasAcceptedGoalBundles(db:DatabaseSync,tasks:readonly GoalTaskSn
     return !!a&&!!committedGoalArtifacts(db,a,t,'accepted');
   });
 }
+/** Exposes stopped prior attempts' staged drafts for repair input without loosening acceptance checks. */
+export function priorStagedArtifacts(
+  db:DatabaseSync,
+  taskId:string,
+  beforeAttempt:number,
+):readonly {attemptId:string;attemptNumber:number;artifactKey:string;content:string;digest:string}[]{
+  if(!Number.isSafeInteger(beforeAttempt)||beforeAttempt<=1)return [];
+  const rows=db.prepare(`SELECT g.attempt_id,a.number AS attempt_number,g.artifact_key,g.content,g.digest
+    FROM goal_artifacts g
+    JOIN goal_attempts a ON a.id=g.attempt_id
+    WHERE g.task_id=? AND a.task_id=? AND a.number<? AND a.stop_evidence IS NOT NULL AND g.state='staged'
+    ORDER BY a.number DESC,g.rowid DESC
+    LIMIT 64`).all(taskId,taskId,beforeAttempt);
+  const seen=new Set<string>();
+  const out:{attemptId:string;attemptNumber:number;artifactKey:string;content:string;digest:string}[]=[];
+  for(const r of rows){
+    const artifactKey=String(r.artifact_key);
+    if(seen.has(artifactKey))continue;
+    seen.add(artifactKey);
+    const content=String(r.content),storedDigest=String(r.digest);
+    if(digest(content)!==storedDigest)continue;
+    out.push({attemptId:String(r.attempt_id),attemptNumber:Number(r.attempt_number),artifactKey,content,digest:storedDigest});
+    if(out.length>=16)break;
+  }
+  return out;
+}
 export class SqliteGoalArtifacts{
   constructor(private readonly db:DatabaseSync){}
   input(id:string,lease:string,taskKey:string,artifactKey:string,now:number){

@@ -4,10 +4,11 @@ import {randomUUID} from 'node:crypto';
 import type {GoalAttempt,GoalClaim,GoalTaskSnapshot} from '../../contracts/goal-runtime-types.js';
 import {getAttempt,getRun,getTask,listAttempts,safeTime} from './sqlite-goal-rows.js';
 import type {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
-import {WORKER_MODEL_LIMITS} from '../../contracts/goal-budget.js';
+import {workerLimitsForRecovery} from '../../contracts/goal-budget.js';
 import type {SqliteGoalBudget} from './sqlite-goal-budget.js';
 import type {SqliteGoalWorkerRegistry} from './sqlite-goal-worker-registry.js';
 const leaseValid=(a:GoalAttempt,token:string,now:number)=>a.state==='running'&&a.leaseToken===token&&a.leaseUntil>now;
+const isRepairMode=(mode:GoalTaskSnapshot['recoveryMode'])=>mode==='collect_evidence'||mode==='revise_output';
 export class SqliteGoalAttempts{
   constructor(private readonly db:DatabaseSync,private readonly transitions:SqliteGoalTransitions,private readonly workers:SqliteGoalWorkerRegistry,private readonly scopeValid:(task:GoalTaskSnapshot,now:number)=>boolean,private readonly budget:SqliteGoalBudget){}
   private live(id:string,token:string,now:number){
@@ -20,7 +21,7 @@ export class SqliteGoalAttempts{
     if(!Number.isSafeInteger(leaseMs)||leaseMs<1||leaseMs>3600000||!Number.isSafeInteger(now+leaseMs))throw Error('Invalid Attempt lease');
     let task=getTask(this.db,taskId);
     const run=task?getRun(this.db,task.runId):null;
-    if(!task||!run||run.state!=='active'||run.mode!=='running'||task.failedAttempts>=task.maxAttempts||task.attemptCount>=12)return null;
+    if(!task||!run||run.state!=='active'||run.mode!=='running'||task.failedAttempts>=task.maxAttempts&&!isRepairMode(task.recoveryMode)||task.attemptCount>=12)return null;
     if(task.state==='waiting'&&task.blocker==='capability')task=this.transitions.apply(task,{type:'capability_restored'},now);
     if(task.state==='waiting'&&task.blocker==='authorization_missing'&&this.scopeValid(task,now))task=this.transitions.apply(task,{type:'authorization_restored'},now);
     if(task.state!=='ready')return null;
@@ -28,11 +29,15 @@ export class SqliteGoalAttempts{
     if(this.db.prepare('SELECT 1 FROM goal_attempts WHERE task_id=? AND stop_evidence IS NULL').get(taskId))return null;
     const worker=this.workers.select(task,now,eligible);
     if(!worker)return null;
-    const id=randomUUID(),token=randomUUID();
-    if(!this.budget.reserveInTransaction({goalId:run.goalId,revision:run.goalRevision,key:run.triggerKey,policy:run.definition.budget},id,'worker',WORKER_MODEL_LIMITS.steps,WORKER_MODEL_LIMITS.steps*WORKER_MODEL_LIMITS.outputTokens,now)){this.transitions.apply(task,{type:'budget_blocked'},now);return null;}
+    const id=randomUUID(),token=randomUUID(),limits=workerLimitsForRecovery(task.recoveryMode);
+    if(!this.budget.reserveInTransaction({goalId:run.goalId,revision:run.goalRevision,key:run.triggerKey,policy:run.definition.budget},id,'worker',limits.steps,limits.steps*limits.outputTokens,now)){this.transitions.apply(task,{type:'budget_blocked'},now);return null;}
     const changed=this.transitions.apply(task,{type:'claimed'},now);
     this.db.prepare("INSERT INTO goal_attempts(id,task_id,worker_id,worker_revision,number,lease_token,lease_until,state,started_at) VALUES(?,?,?,?,?,?,?,'running',?)")
       .run(id,taskId,worker.id,worker.revision,changed.attemptCount,token,now+leaseMs,now);
+    if(isRepairMode(task.recoveryMode)&&task.lastRecoveryKey){
+      this.db.prepare('UPDATE goal_recovery_requests SET to_attempt_id=? WHERE task_id=? AND request_key=? AND to_attempt_id IS NULL')
+        .run(id,taskId,task.lastRecoveryKey);
+    }
     this.transitions.event(now,task.runId,id,'attempt.claimed',{workerId:worker.id,workerRevision:worker.revision});
     return {attempt:getAttempt(this.db,id)!,task:changed,worker};
   }
@@ -105,7 +110,7 @@ export class SqliteGoalAttempts{
       if(this.effect(t.id)==='unknown'||t.effectRisk==='possible_write'&&this.effect(t.id)!=='confirmed')return false;
       if(!committedGoalArtifacts(this.db,a,t,'staged'))return false;
       this.db.prepare("UPDATE goal_artifacts SET state='accepted' WHERE attempt_id=? AND state='staged'").run(a.id);
-    }else this.db.prepare("UPDATE goal_artifacts SET state='discarded' WHERE attempt_id=? AND state='staged'").run(a.id);
+    }else this.db.prepare("UPDATE goal_artifacts SET state='discarded' WHERE task_id=? AND state='staged'").run(t.id);
     this.transitions.apply(t,{type:reject?'rejected':'accepted',evidence},now);
     this.transitions.converge(r.id,now);
     return true;

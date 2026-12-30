@@ -1,3 +1,4 @@
+import type {DatabaseSync} from 'node:sqlite';
 export const GOAL_SCHEMA=`
 CREATE TABLE IF NOT EXISTS goal_runtime_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),mode TEXT NOT NULL CHECK(mode IN ('isolated','rehearsal','active')));
 CREATE TABLE IF NOT EXISTS goal_runtime_switch(singleton INTEGER PRIMARY KEY CHECK(singleton=1),stopped INTEGER NOT NULL CHECK(stopped IN (0,1)));
@@ -12,7 +13,9 @@ CREATE TABLE IF NOT EXISTS goal_runs(id TEXT PRIMARY KEY,goal_id TEXT NOT NULL,g
  accepted_evidence TEXT,created_at INTEGER NOT NULL,UNIQUE(goal_id,trigger_key),FOREIGN KEY(goal_id,goal_revision) REFERENCES goal_revisions(goal_id,revision));
 CREATE TABLE IF NOT EXISTS goal_tasks(id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES goal_runs(id),task_key TEXT NOT NULL,spec_json TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('waiting','ready','running','verifying','succeeded','failed','cancelled')),blocker TEXT,
- accepted_evidence TEXT,attempt_count INTEGER NOT NULL DEFAULT 0,failed_attempts INTEGER NOT NULL DEFAULT 0,UNIQUE(run_id,task_key));
+ accepted_evidence TEXT,attempt_count INTEGER NOT NULL DEFAULT 0,failed_attempts INTEGER NOT NULL DEFAULT 0,
+ recovery_count INTEGER NOT NULL DEFAULT 0,recovery_mode TEXT,repair_feedback TEXT,repair_capabilities_json TEXT,repair_issues_json TEXT,progress_fingerprint TEXT,last_recovery_key TEXT,
+ UNIQUE(run_id,task_key));
 CREATE INDEX IF NOT EXISTS idx_goal_task_ready ON goal_tasks(state,run_id);
 CREATE TABLE IF NOT EXISTS goal_workers(id TEXT PRIMARY KEY,revision TEXT NOT NULL,profile_json TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('eligible','draining','quarantined','reclaimed')),cleanup_evidence TEXT,
@@ -34,4 +37,54 @@ CREATE TABLE IF NOT EXISTS goal_artifacts(id TEXT PRIMARY KEY,task_id TEXT NOT N
 CREATE TABLE IF NOT EXISTS goal_action_intents(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),action_key TEXT NOT NULL,operation_digest TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,operation_json TEXT,UNIQUE(task_id,action_key));
 CREATE TABLE IF NOT EXISTS goal_action_attempts(action_id TEXT NOT NULL REFERENCES goal_action_intents(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,PRIMARY KEY(action_id,attempt_id));
+CREATE TABLE IF NOT EXISTS goal_recovery_requests(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),from_attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),to_attempt_id TEXT,
+ mode TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('auto','manual')),request_key TEXT NOT NULL,issues_json TEXT NOT NULL,reason TEXT NOT NULL,
+ progress_fingerprint TEXT,state TEXT NOT NULL CHECK(state IN ('pending','dispatched','stopped_no_progress','rejected')),created_at INTEGER NOT NULL,UNIQUE(task_id,request_key));
 `;
+export function tableExists(db:DatabaseSync,name:string):boolean{
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+}
+export function ensureColumn(db:DatabaseSync,table:string,column:string,definition:string):void{
+  const cols=db.prepare('PRAGMA table_info('+table+')').all();
+  if(!cols.some(r=>r.name===column))db.exec('ALTER TABLE '+table+' ADD COLUMN '+column+' '+definition);
+}
+export function ensureGoalTaskColumns(db:DatabaseSync):void{
+  const taskColumns:[string,string][]=[
+    ['recovery_count','INTEGER NOT NULL DEFAULT 0'],
+    ['recovery_mode','TEXT'],
+    ['repair_feedback','TEXT'],
+    ['repair_capabilities_json','TEXT'],
+    ['repair_issues_json','TEXT'],
+    ['progress_fingerprint','TEXT'],
+    ['last_recovery_key','TEXT'],
+  ];
+  for(const [name,def] of taskColumns)ensureColumn(db,'goal_tasks',name,def);
+  ensureColumn(db,'goal_action_intents','operation_json','TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS goal_recovery_requests(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),from_attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),to_attempt_id TEXT,
+    mode TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('auto','manual')),request_key TEXT NOT NULL,issues_json TEXT NOT NULL,reason TEXT NOT NULL,
+    progress_fingerprint TEXT,state TEXT NOT NULL CHECK(state IN ('pending','dispatched','stopped_no_progress','rejected')),created_at INTEGER NOT NULL,UNIQUE(task_id,request_key));`);
+}
+export function ensureGoalVerificationSchema(db:DatabaseSync):void{
+  db.exec(`CREATE TABLE IF NOT EXISTS goal_verifications(subject TEXT NOT NULL CHECK(subject IN ('task','run')),subject_id TEXT NOT NULL,run_id TEXT NOT NULL,attempt_id TEXT,
+    state TEXT NOT NULL CHECK(state IN ('checking','blocked','verified','retry_wait')),token TEXT,lease_until INTEGER,next_at INTEGER,reason TEXT,
+    verdict TEXT,decision_json TEXT,updated_at INTEGER,PRIMARY KEY(subject,subject_id));
+    CREATE TABLE IF NOT EXISTS goal_verification_history(id TEXT PRIMARY KEY,subject TEXT NOT NULL CHECK(subject IN ('task','run')),subject_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,attempt_id TEXT,verdict TEXT NOT NULL,decision_json TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_goal_verification_history_run ON goal_verification_history(run_id,at);
+    CREATE INDEX IF NOT EXISTS idx_goal_verification_history_subject ON goal_verification_history(subject,subject_id,at);`);
+  for(const [name,def] of [['verdict','TEXT'],['decision_json','TEXT'],['updated_at','INTEGER']] as const){
+    ensureColumn(db,'goal_verifications',name,def);
+  }
+}
+export function ensureGoalReadReceiptColumns(db:DatabaseSync):void{
+  const cols:[string,string][]=[
+    ['argument_digest','TEXT'],
+    ['risk','TEXT'],
+    ['observed_at','INTEGER'],
+    ['browser_status','TEXT'],
+    ['content_digest','TEXT'],
+    ['truncated','INTEGER'],
+    ['requirement_ids_json','TEXT'],
+  ];
+  for(const [name,def] of cols)ensureColumn(db,'goal_read_receipts',name,def);
+}
