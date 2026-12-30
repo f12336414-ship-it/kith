@@ -543,11 +543,12 @@ test('GoalMainChat reuses evaluateRunDisplayStatus and evaluateTaskDisplayStatus
   port.observe(claim.attempt.id,claim.attempt.leaseToken,'obs',3);
   port.confirmStopped(claim.attempt.id,'stopped',4);
 
+  const mockedVer={subject:'task',id:task.id,state:'blocked',reason:'missing shot',decision:{verdict:'rejected',summary:'missing shot',issues:[{criterionId:'0',code:'missing_evidence',description:'shot absent',evidenceRefs:[],missingEvidence:[{id:'req:s',kind:'screenshot',label:'Page screenshot',required:true}]}]}};
   let toolResult=null,summaryGoals=null;
   const chat=new GoalMainChat({
     chat:chatStore,port,now:()=>5,sanitize:s=>s,knownCapabilities:()=>['goal.compute'],
     createGoal:g=>kernel.createGoal(g),
-    verifications:()=>[{subject:'task',id:task.id,state:'blocked',reason:'missing shot',decision:{verdict:'rejected',summary:'missing shot',issues:[{criterionId:'0',code:'missing_evidence',description:'shot absent',evidenceRefs:[],missingEvidence:[{id:'req:s',kind:'screenshot',label:'Page screenshot',required:true}]}]}}],
+    verifications:()=>[mockedVer],
     model:()=>({
       pin:testPin,stop:async()=>({confirmed:true,evidence:'ok'}),
       prompt:async(prompt,tools)=>{
@@ -559,8 +560,11 @@ test('GoalMainChat reuses evaluateRunDisplayStatus and evaluateTaskDisplayStatus
     }),
   });
   await chat.ask('req-status','status?',5000);
-  const expectedRun=evaluateRunDisplayStatus(run,port.listTasks(run.id));
-  const expectedTask=evaluateTaskDisplayStatus(port.listTasks(run.id)[0]);
+  const displayVer={state:mockedVer.state,reason:mockedVer.reason,verdict:mockedVer.decision.verdict,issues:mockedVer.decision.issues};
+  const expectedRun=evaluateRunDisplayStatus(run,port.listTasks(run.id),new Map([[task.id,displayVer]]));
+  const expectedTask=evaluateTaskDisplayStatus(port.listTasks(run.id)[0],displayVer);
+  assert.equal(expectedTask.code,'pending_action');
+  assert.equal(expectedRun.code,'pending_action');
   assert.equal(summaryGoals[0].latestRun.displayStatus,expectedRun.code);
   assert.equal(summaryGoals[0].latestRun.displayLabel,expectedRun.label);
   assert.equal(toolResult.displayStatus,expectedRun.code);
