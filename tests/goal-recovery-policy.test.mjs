@@ -223,8 +223,8 @@ test('deriveEvidenceRequirements and formatBusinessDate are generic and determin
   assert.equal(derived.some(r=>r.capability==='goal.compute'),false);
   assert.equal(derived.some(r=>r.capability==='service.write'),false);
   assert.deepEqual(deriveEvidenceRequirements({outputs:['one','two']}),[
-    {id:'req:out:one',kind:'structured_data',label:'Output artifact one',required:true},
-    {id:'req:out:two',kind:'structured_data',label:'Output artifact two',required:true},
+    {id:'req:out:one',kind:'structured_data',label:'交付成果（one）',required:true},
+    {id:'req:out:two',kind:'structured_data',label:'交付成果（two）',required:true},
   ]);
 
   const utcInstant=Date.parse('2026-12-30T16:30:00Z');
@@ -379,6 +379,24 @@ test('verifierDecisionOutput and plannerOutput/validateGoalPlan validate recover
     issues:[issue('missing_evidence',{missingEvidence:[{id:'shot1',kind:'screenshot',label:'Proof shot',required:true,capability:'browser.screenshot',freshness:'current_attempt'}]})],
   };
   assert.deepEqual(readGoalModelOutput(JSON.stringify(structured),verifierDecisionOutput),structured);
+
+  const normalized=readGoalModelOutput(JSON.stringify({
+    verdict:'rejected',
+    summary:'missing proof',
+    issues:[{criterionId:0,code:'missing_evidence',description:'no link'}],
+  }),verifierDecisionOutput);
+  assert.equal(normalized.issues[0].criterionId,'0');
+  assert.deepEqual(normalized.issues[0].evidenceRefs,[]);
+  assert.deepEqual(normalized.issues[0].missingEvidence,[]);
+
+  assert.throws(
+    ()=>readGoalModelOutput(JSON.stringify({
+      verdict:'rejected',
+      summary:'bad missingEvidence',
+      issues:[{criterionId:'0',code:'missing_evidence',description:'no link',evidenceRefs:[],missingEvidence:['plain string']}],
+    }),verifierDecisionOutput),
+    /issues\.0\.missingEvidence\.0/,
+  );
 
   const legacy=JSON.stringify({criteria:[
     {index:0,passed:true,refs:['r1'],reason:'ok'},

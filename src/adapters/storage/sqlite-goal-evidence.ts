@@ -13,20 +13,20 @@ function deriveRequirements(task:Pick<GoalTaskSpec,'capabilities'|'outputs'|'evi
   if(task.evidenceRequirements?.length)return task.evidenceRequirements;
   const reqs:EvidenceRequirement[]=[];
   if(task.effectRisk==='possible_write'){
-    reqs.push({id:'req:action_receipt',kind:'action_receipt',label:'External action receipt',required:true});
+    reqs.push({id:'req:action_receipt',kind:'action_receipt',label:'外部操作回执',required:true});
   }
   for(const capability of task.capabilities){
     if(capability==='goal.compute')continue;
     if(capability.includes('screenshot')){
-      reqs.push({id:`req:cap:${capability}`,kind:'screenshot',label:`Screenshot evidence for ${capability}`,required:true,capability,freshness:'current_attempt'});
+      reqs.push({id:`req:cap:${capability}`,kind:'screenshot',label:`截图回执（${capability}）`,required:true,capability,freshness:'current_attempt'});
       continue;
     }
     if(READ_ONLY_CAPABILITY.test(capability)){
-      reqs.push({id:`req:cap:${capability}`,kind:'read_receipt',label:`Read receipt for ${capability}`,required:true,capability,freshness:'any'});
+      reqs.push({id:`req:cap:${capability}`,kind:'read_receipt',label:`读取回执（${capability}）`,required:true,capability,freshness:'any'});
     }
   }
   for(const outputKey of task.outputs??[]){
-    reqs.push({id:`req:out:${outputKey}`,kind:'structured_data',label:`Output artifact ${outputKey}`,required:true});
+    reqs.push({id:`req:out:${outputKey}`,kind:'structured_data',label:`交付成果（${outputKey}）`,required:true});
   }
   return reqs;
 }

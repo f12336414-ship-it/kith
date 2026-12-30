@@ -34,7 +34,7 @@ function requirementsForCapability(evidence:GoalEvidence,capability:string):Evid
   return [{
     id:`req:cap:${capability}`,
     kind:capability.includes('screenshot')?'screenshot':'read_receipt',
-    label:`Evidence receipt for ${capability}`,
+    label:capability.includes('screenshot')?`截图回执（${capability}）`:`读取回执（${capability}）`,
     required:true,
     capability,
     freshness:capability.includes('screenshot')?'current_attempt':'any',
@@ -43,7 +43,7 @@ function requirementsForCapability(evidence:GoalEvidence,capability:string):Evid
 function actionRequirements(evidence:GoalEvidence):EvidenceRequirement[]{
   const declared=(evidence.evidenceRequirements??[]).filter(r=>r.required&&r.kind==='action_receipt');
   if(declared.length)return declared;
-  return [{id:'req:action_receipt',kind:'action_receipt',label:'External action receipt',required:true}];
+  return [{id:'req:action_receipt',kind:'action_receipt',label:'外部操作回执',required:true}];
 }
 /** Fixed admission window: prioritized real receipts and all accepted task summaries before detail. */
 export function selectGoalVerificationFacts(evidence:GoalEvidence):readonly GoalEvidenceFact[]{
@@ -247,8 +247,8 @@ export class GoalModelCoordinator{
       'Host execution_attestation facts are persisted runtime records (isolated container execution, exact host read/write tool counts, stop proof) and may be cited to verify isolation or non-access constraints.',
       'Check evidenceRequirements and businessDate+timeZone when freshness is "same_business_day".',
       'If a fact carries truncated:true, treat omitted tail text as truncated rather than claiming source data is missing; report incomplete_output or missing_evidence only when proof is genuinely absent from the visible excerpt.',
-      'Return strict JSON {"verdict":"accepted"|"rejected"|"inconclusive","summary":"...","issues":[{"criterionId":"0","code":"missing_evidence|stale_evidence|incomplete_output|quality_insufficient|effect_unknown|access_required|provider_unavailable|goal_conflict|budget_exhausted","description":"...","evidenceRefs":["actual ref"],"missingEvidence":[]}],"criteria":[{"index":0,"passed":true,"refs":["actual ref"],"reason":"..."}]}.',
-      'If insufficient, set verdict:"rejected" with structured issues and passed:false on failed criteria.',
+      'Return ONLY one strict JSON object matching this exact schema (no extra keys, keep summary/description/reason concise <= 300 chars each): {"verdict":"accepted"|"rejected"|"inconclusive","summary":"...","issues":[{"criterionId":"0","code":"missing_evidence|stale_evidence|incomplete_output|quality_insufficient|effect_unknown|access_required|provider_unavailable|goal_conflict|budget_exhausted","description":"...","evidenceRefs":["actual ref"],"missingEvidence":[{"id":"short_id","kind":"structured_data|screenshot|link_list|text_report|action_receipt|read_receipt|custom","label":"missing item","required":true,"capability":"optional exact capability"}]}],"criteria":[{"index":0,"passed":true,"refs":["actual ref"],"reason":"..."}]}.',
+      'Use string criterionId (e.g. "0"), put [] when evidenceRefs or missingEvidence is empty (never put plain strings inside missingEvidence), and set verdict:"rejected" with passed:false on failed criteria when insufficient.',
     ].join(' ');
     const output=await this.call(
       'verifier',

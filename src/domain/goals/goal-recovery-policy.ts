@@ -111,7 +111,7 @@ export function deriveEvidenceRequirements(
     reqs.push({
       id:'req:action_receipt',
       kind:'action_receipt',
-      label:'External action receipt',
+      label:'外部操作回执',
       required:true,
     });
   }
@@ -121,7 +121,7 @@ export function deriveEvidenceRequirements(
       reqs.push({
         id:`req:cap:${capability}`,
         kind:'screenshot',
-        label:`Screenshot evidence for ${capability}`,
+        label:`截图回执（${capability}）`,
         required:true,
         capability,
         freshness:'current_attempt',
@@ -132,7 +132,7 @@ export function deriveEvidenceRequirements(
       reqs.push({
         id:`req:cap:${capability}`,
         kind:'read_receipt',
-        label:`Read receipt for ${capability}`,
+        label:`读取回执（${capability}）`,
         required:true,
         capability,
         freshness:'any',
@@ -143,7 +143,7 @@ export function deriveEvidenceRequirements(
     reqs.push({
       id:`req:out:${outputKey}`,
       kind:'structured_data',
-      label:`Output artifact ${outputKey}`,
+      label:`交付成果（${outputKey}）`,
       required:true,
     });
   }

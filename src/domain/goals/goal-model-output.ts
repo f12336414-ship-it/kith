@@ -51,10 +51,17 @@ export const plannerOutput=z.strictObject({tasks:z.array(z.strictObject({key,obj
 const verifierCriterion=z.strictObject({index:z.int().nonnegative(),passed:z.boolean(),
   refs:z.array(nonempty(2048)).max(128),reason:nonempty(6000)});
 export const verifierOutput=z.strictObject({criteria:z.array(verifierCriterion).min(1).max(16)});
+const verifierIssueInputSchema=z.strictObject({
+  criterionId:z.union([nonempty(128),z.int().nonnegative().transform(String)]),
+  code:verificationIssueCodeSchema,
+  description:nonempty(2000),
+  evidenceRefs:z.array(nonempty(2048)).max(128).default([]),
+  missingEvidence:z.array(evidenceRequirementSchema).max(16).default([]),
+});
 const structuredDecisionOutput=z.strictObject({
   verdict:z.enum(['accepted','rejected','inconclusive']),
   summary:nonempty(6000),
-  issues:z.array(verificationIssueSchema).max(32),
+  issues:z.array(verifierIssueInputSchema).max(32),
   criteria:z.array(verifierCriterion).min(1).max(16).optional(),
 });
 export const verifierDecisionOutput:z.ZodType<VerificationDecision>=z.union([
@@ -78,8 +85,28 @@ export const verifierDecisionOutput:z.ZodType<VerificationDecision>=z.union([
 export const legacyReviewOutput=z.strictObject({acceptance:criteria,capabilities,authorizationTargets:z.array(authority).max(32).optional(),
   triggerScopes:z.array(z.strictObject({triggerId:key,objective:nonempty(6000),acceptance:criteria,requiredCapabilities:capabilities,
     authorizationTargets:z.array(target).max(32).optional()})).max(16).optional()});
+function formatZodIssuePaths(error:z.ZodError):string{
+  const items:string[]=[];
+  const walk=(issues:readonly z.core.$ZodIssue[])=>{
+    for(const issue of issues){
+      if(items.length>=6)return;
+      if(issue.code==='invalid_union'&&Array.isArray((issue as {errors?:unknown[]}).errors)){
+        const branches=(issue as {errors:readonly (readonly z.core.$ZodIssue[])[]}).errors;
+        if(branches[0])walk(branches[0]);
+        continue;
+      }
+      const path=issue.path.length?issue.path.join('.'):'<root>';
+      items.push(`${path}(${issue.code})`);
+    }
+  };
+  walk(error.issues);
+  return items.join(', ');
+}
 export function readGoalModelOutput<T>(text:string,schema:z.ZodType<T>):T{
   const parsed=schema.safeParse(decodeGoalObject(text));
-  if(!parsed.success)throw new GoalModelOutputError('Invalid Goal model output shape');
+  if(!parsed.success){
+    const detail=formatZodIssuePaths(parsed.error);
+    throw new GoalModelOutputError(detail?`Invalid Goal model output shape: ${detail}`:'Invalid Goal model output shape');
+  }
   return parsed.data;
 }
