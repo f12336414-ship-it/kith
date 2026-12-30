@@ -10,6 +10,7 @@ const SCHEMA_KEYS: Partial<Record<string, readonly string[]>> = {
   kith_sandbox_exec: ['workDir', 'command', 'timeoutMs', 'allowNetwork', 'runtime'],
   kith_sandbox_provision: ['profile', 'setAsDefault'],
   kith_send_email: ['account', 'accountId', 'to', 'cc', 'bcc', 'subject', 'text', 'html', 'replyTo', 'attachments'],
+  kith_csdn_publish: ['account', 'operation', 'title', 'markdownContent', 'tags', 'categories', 'description', 'publishIntentId', 'articleId'],
   kith_register_l2_tool: ['toolName', 'scriptFilename', 'scriptContent', 'testCommand'],
 };
 

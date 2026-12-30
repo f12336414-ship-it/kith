@@ -18,6 +18,8 @@ import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
 import { SqliteMailMandates } from './sqlite-mail-mandates.js';
 import type { MailMandateStore } from '../../contracts/mail-mandates.js';
+import { SqliteCsdnMandates } from './sqlite-csdn-mandates.js';
+import type { CsdnMandateStore } from '../../contracts/csdn-mandates.js';
 import { SqliteMemoryOutbox } from './sqlite-memory-outbox.js';
 import { SqliteLocalConstraints } from './sqlite-local-constraints.js';
 import { SqliteMonitorStore } from './sqlite-monitor-store.js';
@@ -47,6 +49,7 @@ export interface SqliteStorageBundle {
   journal: SqlitePermissionJournal;
   actions: ExternalActionRepo;
   mailMandates: MailMandateStore;
+  csdnMandates: CsdnMandateStore;
   verifications: TaskVerificationRepo;
   locks: ResourceLockRepo;
   proactive: ProactiveRepo;
@@ -145,7 +148,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     localConstraints: new SqliteLocalConstraints(db),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore, journal,
-    actions: new SqliteActionStore(db), mailMandates: new SqliteMailMandates(db, undefined, suppliedSanitize),
+    actions: new SqliteActionStore(db), mailMandates: new SqliteMailMandates(db, undefined, suppliedSanitize), csdnMandates: new SqliteCsdnMandates(db, undefined, suppliedSanitize),
     verifications: new SqliteVerificationStore(db),
     locks: runtimeStore,
     proactive: new SqliteProactiveStore(db),

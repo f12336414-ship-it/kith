@@ -24,6 +24,7 @@ export function operationTarget(scopeId: string, tool: InternalToolName | undefi
   const target: RuleTarget = { scopeId };
   const raw = (req.rawInput ?? {}) as Record<string, unknown>;
   if (tool === 'kith_send_email') return { scopeId, platform: 'email', account: id(raw.account) };
+  if (tool === 'kith_csdn_publish') return { scopeId, platform: 'csdn', account: id(raw.account) };
   if (tool === 'kith_hf_files') return { scopeId, platform: 'huggingface' };
   if (tool === 'kith_read_public_page') {
     try {

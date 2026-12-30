@@ -143,7 +143,7 @@ async function bootstrap(): Promise<void> {
       journal: storage.journal, lookup: id => storage.actions.getById(id),
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
-      senderIdentity: selector => emailService.senderIdentity(selector), mailMandates: storage.mailMandates, recordChatNotice, resolveWorkId,
+      senderIdentity: selector => emailService.senderIdentity(selector), mailMandates: storage.mailMandates, csdnMandates: storage.csdnMandates, recordChatNotice, resolveWorkId,
       checkMemoryConstraint: i => localPolicy.checkAction(i),
       isTaskPlanActive: (task): boolean => task.kind === 'workstream-step'
         ? isLiveWorkstreamSlice(task, workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId) ?? '')) && scheduledTaskState(task,{events:storage.events,monitors:storage.monitors})==='active'
@@ -151,7 +151,7 @@ async function bootstrap(): Promise<void> {
     taskLifecycle,
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
-  const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });
+  const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, csdnMandates: storage.csdnMandates, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const missions: MissionOrchestrator = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), listTaskActions: id => storage.actions.listByTask!(id), verifyArtifact: (p, owner) => storage.artifacts.verifyOwnedArtifact?.(p, owner) === true, ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
   const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workers: storage.workers, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });

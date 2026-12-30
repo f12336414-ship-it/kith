@@ -1,18 +1,15 @@
 import { requiresPlanBinding } from './worker-authority.js';
 import { type Grant, type InternalToolName } from '../../contracts/permissions.js';
 import { ApprovalQueue, decisionEntry } from './approval-queue.js';
-import {
-  findDurableUnconsumedApproval,
-  runApprovalPrompt,
-  type ActiveTaskContext,
-  type ApprovalAdmissionHooks,
-} from './approval-prompt.js';
+import { findDurableUnconsumedApproval, normalizeGuardedRequest, runApprovalPrompt, type ActiveTaskContext, type ApprovalAdmissionHooks } from './approval-prompt.js';
 export type { ActiveTaskContext, ApprovalAdmissionHooks };
 import { PermissionSession, type PermissionServices } from './permission-session.js';
 import { approvalToolName } from './approval-title.js';
 import { targetKey } from './permission-match.js';
-import { canonicalMailRequest, prepareMailPermit } from './mail-approval.js';
+import { prepareMailPermit } from './mail-approval.js';
+import { prepareCsdnPermit } from './csdn-approval.js';
 import type { MailSendPermit } from '../../contracts/mail-mandates.js';
+import type { CsdnDispatchPermit } from '../../contracts/csdn-mandates.js';
 import { redactJson } from '../../kernel/dlp.js';
 import { ApprovalTickets, canonicalApprovalDigest } from './approval-tickets.js';
 import type { EventBusPort } from '../../contracts/events.js';
@@ -116,7 +113,7 @@ export class TaskApprovalGate {
 
   async authorizeToolCall(
     taskId: string | undefined, toolName: string, input: Record<string, unknown>, attemptId?: string
-  ): Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }> {
+  ): Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit; csdnPermit?: CsdnDispatchPermit }> {
     const active = taskId ? this.activeTaskLookup?.(taskId) : undefined;
     const tool = internalToolName(toolName);
     if (!active || active.task.id !== taskId || !tool) return { approved: false, reason: 'Tool requires an active task.' };
@@ -128,11 +125,13 @@ export class TaskApprovalGate {
       if (!this.isAvailable(ctxActive)) return { approved: false, reason: 'Requires an active task.' };
       const req: PermissionRequest = { sessionId: active.task.id, toolName: tool, title: tool, kind: 'other', rawInput: input, options: ALLOW_OPTIONS };
       let receipt: string | undefined;
-      const bind = tool === 'kith_send_email' && prepareMailPermit(taskId!, req, this.services, (r, skip) => this.isAvailable(ctxActive) ? this.evaluate(ctxActive, r, skip) : null);
+      const recheck = (r: PermissionRequest, skip?: string) => this.isAvailable(ctxActive) ? this.evaluate(ctxActive, r, skip) : null;
+      const bindMail = tool === 'kith_send_email' && prepareMailPermit(taskId!, req, this.services, recheck);
+      const bindCsdn = tool === 'kith_csdn_publish' && prepareCsdnPermit(taskId!, req, this.services, recheck);
       let rejection = 'Tool approval denied or cancelled.';
       if (!await this.admit(ctxActive, req, 'execute', undefined, id => { receipt = id; }, reason => { rejection = reason; })) return { approved: false, reason: rejection };
       authorized = true;
-      return { approved: true, release, ...(bind ? { mailPermit: bind(receipt) } : {}), completed: () => { active.traceEvents.push({ step: 'tool_executed', toolName: tool }); } };
+      return { approved: true, release, ...(bindMail ? { mailPermit: bindMail(receipt) } : {}), ...(bindCsdn ? { csdnPermit: bindCsdn(receipt) } : {}), completed: () => { active.traceEvents.push({ step: 'tool_executed', toolName: tool }); } };
     } finally { if (!authorized) release(); }
   }
 
@@ -212,15 +211,13 @@ export class TaskApprovalGate {
   private async admit(active: ActiveTaskContext, req: PermissionRequest,
     phase: 'provider' | 'execute' | 'budget', details?: string, approvedOnce?: (id: string) => void, denied?: (reason: string) => void): Promise<boolean> {
     const { task, traceEvents } = active;
-    if (internalToolName(req.toolName) === 'kith_send_email') {
-      if (!this.services.senderIdentity || !this.services.mailMandates || !this.services.checkMemoryConstraint) {
-        denied?.('DENY_SYSTEM: 邮件委托、发件身份或本地执行策略服务不可用');
-        traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, decision: 'deny', source: 'DENY_SYSTEM' });
-        return false;
-      }
-      const input = req.rawInput as Record<string, unknown>;
-      req = canonicalMailRequest(req, this.services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined));
+    const normalized = normalizeGuardedRequest(req, this.services);
+    if (!normalized.ok) {
+      denied?.(normalized.reason);
+      traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, decision: 'deny', source: 'DENY_SYSTEM', reason: normalized.reason });
+      return false;
     }
+    req = normalized.req;
     const verdict = this.evaluate(active, req);
     const { decision, rule, reason, effect, tool, source } = verdict;
     if (rule !== 'read' && rule !== 'action' && decision !== 'ask' && !(decision === 'allow' && phase === 'provider' && tool)) {

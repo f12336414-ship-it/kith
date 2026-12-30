@@ -9,7 +9,35 @@ import { TaskLifecycleService } from '../tasks/task-lifecycle-service.js';
 import type { TaskPlatforms } from '../tasks/task-platforms.js';
 import { ApprovalQueue, type ApprovalOutcome } from './approval-queue.js';
 import { approvalToolName } from './approval-title.js';
-import type { PermissionVerdict } from './permission-policy.js';
+import { canonicalCsdnRequest } from './csdn-approval.js';
+import { canonicalMailRequest } from './mail-approval.js';
+import { internalToolName, type PermissionVerdict } from './permission-policy.js';
+import type { PermissionServices } from './permission-session.js';
+
+export function normalizeGuardedRequest(
+  req: PermissionRequest,
+  services: PermissionServices,
+): { ok: true; req: PermissionRequest } | { ok: false; reason: string } {
+  const tool = internalToolName(req.toolName);
+  if (tool === 'kith_send_email') {
+    if (!services.senderIdentity || !services.mailMandates || !services.checkMemoryConstraint) {
+      return { ok: false, reason: 'DENY_SYSTEM: 邮件委托、发件身份或本地执行策略服务不可用' };
+    }
+    const input = req.rawInput as Record<string, unknown>;
+    return { ok: true, req: canonicalMailRequest(req, services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined)) };
+  }
+  if (tool === 'kith_csdn_publish') {
+    if (!services.csdnMandates || !services.checkMemoryConstraint) {
+      return { ok: false, reason: 'DENY_SYSTEM: CSDN 业务委托或本地执行策略服务不可用' };
+    }
+    try {
+      return { ok: true, req: canonicalCsdnRequest(req) };
+    } catch (err) {
+      return { ok: false, reason: 'DENY_SYSTEM: ' + (err instanceof Error ? err.message : '无法验证 CSDN 操作参数') };
+    }
+  }
+  return { ok: true, req };
+}
 
 export interface ActiveTaskContext {
   platforms?: TaskPlatforms;

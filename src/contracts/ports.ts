@@ -21,6 +21,8 @@ export * from './mission-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 export * from './task-lifecycle.js';
+export * from './action-intent.js';
+export * from './csdn-mandates.js';
 
 export interface AgentSessionOptions {
   scopeId?: string;
@@ -206,6 +208,7 @@ export interface InternalToolHandlers extends MemoryProxyToolHandlers {
     message: EmailMessageDetail;
   }>;
   emailSend?: (input: EmailSendInput, context?: ToolExecutionContext) => Promise<EmailSendResult>;
+  csdnPublish?: (input: import('./csdn-mandates.js').CsdnActionInput, context?: ToolExecutionContext) => Promise<import('./csdn-mandates.js').CsdnPublishResult>;
   contextSearch?: (input: ContextSearchInput, context?: ToolExecutionContext) => Promise<{
     scopeId: string;
     scannedBounded: boolean;

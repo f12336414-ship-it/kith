@@ -13,7 +13,9 @@ import type {
 } from '../../contracts/ports.js';
 import { isTrustedEvidenceSource, isTrustedVerificationEvidence } from '../../contracts/external-action-types.js';
 import { mailAddress, mailAddressList, type MailMandateStore, type MailSendPermit } from '../../contracts/mail-mandates.js';
+import type { CsdnActionInput, CsdnDispatchPermit, CsdnMandateStore, CsdnPublishResult } from '../../contracts/csdn-mandates.js';
 import { buildMailAction } from '../permissions/mail-intent.js';
+import { guardCsdnPublish } from './csdn-action-guard.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 
 function isValidPublicHttpUrl(raw?: string): boolean {
@@ -54,6 +56,7 @@ export function computeExternalActionHash(input: ExternalActionReserveInput): st
 export interface ExternalActionGuardDeps {
   repo: ExternalActionRepo;
   mailMandates?: MailMandateStore;
+  csdnMandates?: CsdnMandateStore;
   eventBus: EventBusPort;
   notifier?: NotifierPort;
 }
@@ -257,5 +260,16 @@ export class ExternalActionGuard {
     const result = this.finish({ actionId: resv.actionId, status, externalId: sent.messageId, note: 'SMTP ' + status }, owner, 'reserved', 'adapter');
     if (!result.updated || status === 'uncertain') throw new Error('发送结果待核实，请勿重发');
     return sent;
+  }
+
+  guardCsdnAction(
+    input: CsdnActionInput,
+    taskId: string,
+    scopeId: string,
+    publishFn: (input: CsdnActionInput) => Promise<CsdnPublishResult>,
+    permit?: CsdnDispatchPermit,
+    attemptId?: string,
+  ): Promise<CsdnPublishResult> {
+    return guardCsdnPublish(this, this.deps.csdnMandates, input, taskId, scopeId, publishFn, permit, attemptId);
   }
 }

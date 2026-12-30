@@ -113,5 +113,37 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
     );
   }
 
+  if (handlers.csdnPublish) {
+    const fn = handlers.csdnPublish;
+    specs.push(
+      defineTool(
+        'kith_csdn_publish',
+        'Save a CSDN draft or publish a CSDN article through the controlled host adapter (Task Lane; matched csdn.draft/csdn.publish mandate or exact one-time confirmation; automatic dedup and verified receipt).',
+        {
+          account: { type: 'string', min: 1, max: 64, description: 'CSDN account ID/handle' },
+          operation: { type: 'enum', values: ['csdn.draft', 'csdn.publish'], description: 'Controlled operation: csdn.draft or csdn.publish' },
+          title: { type: 'string', min: 1, max: 200, description: 'Article title' },
+          markdownContent: { type: 'string', min: 1, description: 'Full markdown body' },
+          tags: { type: 'string_array', min: 1, optional: true, description: 'Optional article tags' },
+          categories: { type: 'string_array', min: 1, optional: true, description: 'Optional article categories' },
+          description: { type: 'string', optional: true, description: 'Optional short summary' },
+          publishIntentId: { type: 'string', optional: true, description: 'Stable idempotency key across retries' },
+          articleId: { type: 'string', optional: true, description: 'Optional existing CSDN draft/article ID to update' },
+        },
+        (p, ctx) => fn({
+          account: String(p.account),
+          operation: p.operation === 'csdn.draft' ? 'csdn.draft' : 'csdn.publish',
+          title: String(p.title),
+          markdownContent: String(p.markdownContent),
+          tags: optStrArray(p.tags),
+          categories: optStrArray(p.categories),
+          description: optStr(p.description),
+          publishIntentId: optStr(p.publishIntentId),
+          articleId: optStr(p.articleId),
+        }, ctx),
+      ),
+    );
+  }
+
   return specs;
 }

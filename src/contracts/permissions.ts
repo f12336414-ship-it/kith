@@ -58,6 +58,7 @@ export const INTERNAL_TOOLS = {
   kith_sandbox_exec: { lane: 'task', access: 'guarded', category: 'sandbox', reason: '沙箱命令执行' },
   kith_sandbox_provision: { lane: 'task', access: 'guarded', category: 'install', reason: '按白名单配方构建并校验隔离沙箱运行时' },
   kith_send_email: { lane: 'task', access: 'guarded', category: 'mail', reason: '向外部发送邮件' },
+  kith_csdn_publish: { lane: 'task', access: 'guarded', category: 'publish', reason: '通过受控 CSDN 适配器保存草稿或发布文章' },
   kith_register_l2_tool: { lane: 'task', access: 'guarded', category: 'install', reason: '沙箱验证并安装工具' },
 } as const;
 export type InternalToolName = keyof typeof INTERNAL_TOOLS;
@@ -131,6 +132,7 @@ export interface RuleMatch {
 }
 export interface ApprovalExplanation extends RuleMatch, RuleTarget {
   mailReview?: import('./mail-mandates.js').MailDecision['review'];
+  csdnReview?: import('./csdn-mandates.js').CsdnDecision['review'];
   label: string;
   impact: string;
   reason: string;

@@ -1,3 +1,5 @@
+import type { ActionIntent } from '../../contracts/action-intent.js';
+import { resolveActionIntent } from './action-intent-resolver.js';
 import { workerAuthorityDenial } from './worker-authority.js';
 import { isSandboxRuntimeProfile } from '../../contracts/sandbox-settings.js';
 import { targetsLocalControl } from '../../kernel/local-control.js';
@@ -17,7 +19,6 @@ import {
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane !== 'task').map(([name]) => name)
 );
-const NON_EFFECT_RULES = new Set<Rule>(['read', 'shellRead', 'publicRead', 'budget']);
 const NATIVE_FILE_EDIT_TOOL_RE = /^(?:write|edit|multiedit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch_file|apply_patch|move_file|delete_file|remove_file)$/i;
 const NATIVE_FILE_READ_TOOL_RE = /^(?:read|grep|read_file|view_file|read_files|list_dir|list_directory|search_files|grep_search|find_by_name|glob|file_search|search_code|view_file_outline)$/i;
 const HIGH_RISK_TOOL_RE = /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i;
@@ -135,8 +136,10 @@ export interface PermissionVerdict extends RuleMatch {
   reason: string | null;
   detail: string;
   effect: boolean;
+  intent: ActionIntent;
   facts: PermissionFacts;
   mailReview?: import('../../contracts/mail-mandates.js').MailDecision['review'];
+  csdnReview?: import('../../contracts/csdn-mandates.js').CsdnDecision['review'];
   tool?: InternalToolName;
 }
 
@@ -146,16 +149,17 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && ctx.monitorPlatform && !target.platform) {
     target.platform = platformId(ctx.monitorPlatform);
   }
-  function evaluate(items: { rule: Rule; reason: string }[], name?: InternalToolName): PermissionVerdict {
-    const facts = { ...target, rules: [...new Set(items.map(row => row.rule))],
-      full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly, denyPlatformWrites: ctx.denyPlatformWrites, ephemeralWorker: ctx.ephemeralWorker };
+  function evaluate(items: { rule: Rule; reason: string }[], name?: InternalToolName, flags?: { trustedReadBrowser?: boolean; trustedMemoryMcp?: boolean }): PermissionVerdict {
+    const rules = [...new Set(items.map(row => row.rule))];
+    const facts = { ...target, rules, full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly, denyPlatformWrites: ctx.denyPlatformWrites, ephemeralWorker: ctx.ephemeralWorker };
     const match = matchPermissions(facts, ctx.notices);
     const detail = items.find(item => item.rule === match.rule)!.reason;
-    const effect = name ? INTERNAL_TOOLS[name].access !== 'read' : items.some((item) => !NON_EFFECT_RULES.has(item.rule));
-    return { ...match, facts, effect, detail, reason: match.decision === 'allow' ? null : detail, tool: name };
+    const intent = resolveActionIntent({ req, tool: name, rules, scopeId: target.scopeId, platform: target.platform, account: target.account, ...flags });
+    const effect = intent.sideEffect !== 'none';
+    return { ...match, facts, intent, effect, detail, reason: match.decision === 'allow' ? null : detail, tool: name };
   }
-  function decide(rule: Rule, reason: string, name?: InternalToolName) {
-    return evaluate([{ rule, reason }], name);
+  function decide(rule: Rule, reason: string, name?: InternalToolName, flags?: { trustedReadBrowser?: boolean; trustedMemoryMcp?: boolean }) {
+    return evaluate([{ rule, reason }], name, flags);
   }
   if (tool) {
     const entry = INTERNAL_TOOLS[tool];
@@ -166,6 +170,9 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (tool === 'kith_action_reserve') {
       category = reserveRule(raw?.actionType);
       if (target.platform === 'email') return decide('protected', '邮件占位由受控发信适配器管理', tool);
+    }
+    if (tool === 'kith_csdn_publish') {
+      category = raw?.operation === 'csdn.draft' ? 'draft' : 'publish';
     }
     if (tool === 'kith_action_reconcile') {
       if (ctx.lookup && !target.platform) return decide('protected', '回执不存在或不属于当前工位');
@@ -231,11 +238,11 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
     if (parsed?.server && isTrustedMcpTool(req, ctx.trustedMemoryTools ?? new Set())) {
       if (ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.previewOnly) return decide('protected', '受限任务禁止访问长期记忆代理');
-      return decide(parsed.tool === 'memory_record_event' ? 'memory' : 'read', '已签发的记忆访问租约');
+      return decide(parsed.tool === 'memory_record_event' ? 'memory' : 'read', '已签发的记忆访问租约', undefined, { trustedMemoryMcp: true });
     }
     const trustedRead = browser && !!parsed?.server && ctx.trustedBrowserServers?.has(parsed.server)
       && isDiscoveryReadOnlyBrowser(parsed.tool, command, req.rawInput);
-    if (trustedRead) return decide('publicRead', '受控浏览器读取');
+    if (trustedRead) return decide('publicRead', '受控浏览器读取', undefined, { trustedReadBrowser: true });
     if (ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites || ctx.ephemeralWorker) {
       return decide('protected', '仅预览或只读/外包任务禁止执行未经验证的外部动作');
     }

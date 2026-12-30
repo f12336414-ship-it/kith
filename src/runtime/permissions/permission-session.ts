@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { isPlanWorker } from './worker-authority.js';
 import { applyMailMandate, type MailGateServices } from './mail-approval.js';
+import { applyCsdnMandate, type CsdnGateServices } from './csdn-approval.js';
 import type { ApprovalNotice, PermissionJournal, RuleMatch } from '../../contracts/permissions.js';
 import type { MemoryConstraintCheckInput, MemoryConstraintCheckResult } from '../../contracts/memory-constraints.js';
 import type { PermissionRequest, TaskRecord } from '../../contracts/types.js';
@@ -9,7 +10,7 @@ import { decideTaskPermission, type PermissionContext, type PermissionVerdict } 
 import type { ActionLookup } from './permission-target.js';
 import { restrictAutonomy } from '../workstreams/workstream-context.js';
 
-export interface PermissionServices extends MailGateServices {
+export interface PermissionServices extends MailGateServices, CsdnGateServices {
   getNotices?: () => readonly ApprovalNotice[] | undefined;
   journal?: PermissionJournal;
   lookup?: ActionLookup;
@@ -50,13 +51,19 @@ export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['auto
   };
 }
 
-const routingNotification = ({notification,notificationSource}: RuleMatch) => ({notification,notificationSource});
+const routingNotification = ({ notification, notificationSource }: RuleMatch) => ({ notification, notificationSource });
 
-// The session re-reads live policy for every component; no task or scope wildcard grants.
+/**
+ * Unified 4-stage permission pipeline:
+ * 1. Host constructs ActionIntent + enforces system hard floor (`decideTaskPermission`)
+ * 2. User explicit restrictions (`checkMemoryConstraint`) — always outrank business mandates
+ * 3. Controlled business mandate match (`mail.send`, `csdn.draft`, `csdn.publish`) — ONLY when `intent.verifiable && intent.grantable`
+ * 4. Orthogonal notification routing (`notify_after` / `ApprovalNotice`)
+ */
 export class PermissionSession {
   constructor(private readonly services: PermissionServices) {}
 
-  evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext, excludeMailReservation?: string): PermissionVerdict {
+  evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext, excludeReservation?: string): PermissionVerdict {
     const notices = this.services.getNotices?.() ?? [];
     const limits = taskLimits(task, this.services.autonomy, this.services.workstreamStatus);
     let allowedReadRoots = ctx.allowedReadRoots;
@@ -67,25 +74,42 @@ export class PermissionSession {
       }
       allowedReadRoots = baseRoots;
     }
+
+    // Stage 1: Host ActionIntent + system hard floor.
     let v = decideTaskPermission(req, { ...ctx, ...limits, planWorker: isPlanWorker(task), allowedReadRoots, lookup: this.services.lookup, notices });
-    const needsPolicy = v.facts.rules.some(rule => rule !== 'read' && rule !== 'action');
+    const needsPolicy = v.facts.rules.some((rule) => rule !== 'read' && rule !== 'action');
     if (v.decision !== 'deny' && needsPolicy && !this.services.checkMemoryConstraint) {
       return { ...v, decision: 'deny' as const, source: 'DENY_SYSTEM', detail: '本地执行策略服务不可用', reason: '本地执行策略服务不可用' };
     }
     if (v.decision === 'deny') return v;
-    v = applyMailMandate(v, task.id, req, this.services.mailMandates, excludeMailReservation);
+
+    // Stage 2: Controlled business mandate match (strictly gated on host-verified grantable ActionIntent).
+    if (v.intent.verifiable && v.intent.grantable) {
+      if (v.intent.operation === 'mail.send') {
+        v = applyMailMandate(v, task.id, req, this.services.mailMandates, excludeReservation);
+      } else if (v.intent.operation === 'csdn.draft' || v.intent.operation === 'csdn.publish') {
+        v = applyCsdnMandate(v, task.id, req, this.services.csdnMandates, excludeReservation);
+      }
+    }
     if (v.decision === 'deny' || !this.services.checkMemoryConstraint) return v;
+
+    // Stage 3: User explicit restrictions (localConstraints) always dominate or tighten mandates.
     let ask: PermissionVerdict | undefined;
     const slug = limits.scopeId.startsWith('ws:') ? limits.scopeId.slice(3) : undefined;
-    // A composite request must satisfy all of its component operations.
     for (const rule of v.facts.rules) {
       try {
         const hit = this.services.checkMemoryConstraint({
-          scopeId: limits.scopeId, workId: slug ? this.services.resolveWorkId?.(slug) : undefined,
-          rule, toolName: req.toolName, platform: v.facts.platform,
+          scopeId: limits.scopeId,
+          workId: slug ? this.services.resolveWorkId?.(slug) : undefined,
+          rule,
+          toolName: req.toolName,
+          platform: v.facts.platform,
           account: rule === 'mail' ? (req.rawInput as { account?: string })?.account?.toLowerCase() : v.facts.account,
-          unverifiedExternal: rule === 'externalTool' || (rule === 'restricted' && !v.tool)
-            || (rule === 'sandbox' && (req.rawInput as { allowNetwork?: boolean })?.allowNetwork === true),
+          unverifiedExternal: !v.intent.verifiable && (
+            rule === 'externalTool'
+            || (rule === 'restricted' && !v.tool)
+            || (rule === 'sandbox' && (req.rawInput as { allowNetwork?: boolean })?.allowNetwork === true)
+          ),
           rawInput: req.rawInput,
         });
         if (hit?.decision === 'deny') {
@@ -93,9 +117,13 @@ export class PermissionSession {
         }
         if (hit?.decision === 'ask' && (v.decision === 'allow' || v.decision === 'ask')) {
           const routing = matchRule(rule, v.facts, notices);
-          if (ask) ask = { ...ask, ...privateNotice(ask,routing) };
-          else ask = { ...v, rule, decision: 'ask', source: '本地执行策略', reason: hit.reason, detail: hit.reason,
-            ...(v.decision === 'ask' ? privateNotice(v,routing) : routingNotification(routing)) };
+          if (ask) ask = { ...ask, ...privateNotice(ask, routing) };
+          else {
+            ask = {
+              ...v, rule, decision: 'ask', source: '本地执行策略', reason: hit.reason, detail: hit.reason,
+              ...(v.decision === 'ask' ? privateNotice(v, routing) : routingNotification(routing)),
+            };
+          }
         }
       } catch {
         return { ...v, rule, decision: 'deny', source: 'DENY_SYSTEM', reason: '本地执行策略无法验证', detail: '本地执行策略无法验证' };

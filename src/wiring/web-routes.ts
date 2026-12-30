@@ -15,6 +15,7 @@ import { createBrowserRoutes } from '../adapters/channels/web-routes-browser.js'
 import { createChatTaskRoutes } from '../adapters/channels/web-routes-chat-tasks.js';
 import { createDiscoveryRoutes } from '../adapters/channels/web-routes-discovery.js';
 import { createMailMandateRoutes } from '../adapters/channels/web-routes-mail-mandates.js';
+import { createCsdnMandateRoutes } from '../adapters/channels/web-routes-csdn-mandates.js';
 import { createEmailRoutes } from '../adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from '../adapters/channels/web-routes-knowledge.js';
 import { createLocalConstraintRoutes } from '../adapters/channels/web-routes-local-constraints.js';
@@ -245,6 +246,11 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
     createMailMandateRoutes({
       store: d.storage.mailMandates, actions: d.storage.actions, localConstraints: d.storage.localConstraints,
       clearPermissionGrants: () => d.approvalGate.clearGrants(), senderIdentity: (id) => d.emailService.senderIdentity(id),
+      scopeAvailable: scope => scope === 'main' || (scope.startsWith('ws:') && scope !== 'ws:discovery'
+        && d.workstreams.listWorkstreams().some(w => 'ws:' + w.slug === scope && w.status === 'active')),
+    }),
+    createCsdnMandateRoutes({
+      store: d.storage.csdnMandates, actions: d.storage.actions,
       scopeAvailable: scope => scope === 'main' || (scope.startsWith('ws:') && scope !== 'ws:discovery'
         && d.workstreams.listWorkstreams().some(w => 'ws:' + w.slug === scope && w.status === 'active')),
     }),

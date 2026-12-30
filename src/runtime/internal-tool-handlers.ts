@@ -17,38 +17,28 @@ import { createCoordinatorMonitoringHandlers } from './coordinator-monitoring-ha
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 import { createMemoryToolHandlers, executeUnifiedMemorySearch, resolveMemoryDelegationCallbacks, type MemoryDelegationToolCallbacks } from './memory/memory-tool-handlers.js';
 import type { MailSendPermit } from '../contracts/mail-mandates.js';
+import type { CsdnDispatchPermit, CsdnPublisherPort } from '../contracts/csdn-mandates.js';
 import type { MemoryDelegationLineage } from '../contracts/memory-service-ports.js';
 export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   reportPlatform?: (taskId: string, step: PlatformStep, attemptId?: string) => void;
-  workspaceDir: string;
-  canonicalizePath?: (target: string) => string;
+  workspaceDir: string; canonicalizePath?: (target: string) => string;
   workstreams: Pick<WorkstreamService, 'createWorkstream' | 'updateWorkstream'>;
-  memory: MemoryToolPort;
-  tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
+  memory: MemoryToolPort; tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
   cancelTask: (id: string, caller?: string) => Promise<TaskCancellation>;
-  sandbox: SandboxPort;
-  skillLoader: SkillLoaderPort;
-  evolution: EvolutionToolPort;
+  sandbox: SandboxPort; skillLoader: SkillLoaderPort; evolution: EvolutionToolPort;
   proactive: Pick<ProactivePort, 'scheduleWakeup'> & Partial<Pick<ProactivePort, 'recordDirectNotice'>>;
-  loginPrompts: LoginPromptPort;
-  siteCredentialProbe?: SiteCredentialCheckPort;
-  email?: EmailPort;
-  contextLookup?: ContextLookupPort;
-  actionGuard?: ExternalActionGuard;
-  monitorRepo?: MonitorPlanRepo; onPlanChanged?: (slug:string)=>void;
-  subscriptionRepo?: EventSubscriptionRepo;
-  discoveryRepo?: DiscoveryRepo;
+  loginPrompts: LoginPromptPort; siteCredentialProbe?: SiteCredentialCheckPort;
+  email?: EmailPort; csdnPublisher?: CsdnPublisherPort; contextLookup?: ContextLookupPort;
+  actionGuard?: ExternalActionGuard; monitorRepo?: MonitorPlanRepo; onPlanChanged?: (slug:string)=>void;
+  subscriptionRepo?: EventSubscriptionRepo; discoveryRepo?: DiscoveryRepo;
   discoveryFeedback?: InternalToolHandlers['discoveryFeedback'];
   missionHandlers?: Partial<Pick<InternalToolHandlers, 'missionCreate' | 'missionStatus' | 'missionCancel' | 'summonTempWorker' | 'promoteTempRole'>>;
   recordChatNotice?: (scopeId: string, text: string) => void;
-  getActiveWorkstreamSlug?: () => string | undefined;
-  memoryServiceClient?: MemoryServiceClientPort;
-  resolveWorkId?: (slug: string) => string | undefined;
-  getActiveTurnMessageId?: () => string | undefined;
-  getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined;
-  isMemoryServiceEnabled?: () => boolean;
+  getActiveWorkstreamSlug?: () => string | undefined; memoryServiceClient?: MemoryServiceClientPort;
+  resolveWorkId?: (slug: string) => string | undefined; getActiveTurnMessageId?: () => string | undefined;
+  getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined; isMemoryServiceEnabled?: () => boolean;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>, attemptId?: string) =>
-    Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }>;
+    Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit; csdnPermit?: CsdnDispatchPermit }>;
   getTaskSignal?: (id?: string, attemptId?: string) => AbortSignal | undefined;
   checkCoordinatorPolicy?: CoordinatorPolicyCheck;
   isVerifiedCoordinatorTurn?: () => boolean;
@@ -64,7 +54,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     return workstreamScopeId(deps.getActiveWorkstreamSlug?.() ?? '');
   }
   async function authorized<T>(ctx: ToolExecutionContext | undefined, name: string, input: object,
-    execute: (signal?: AbortSignal, mailPermit?: MailSendPermit) => Promise<T>): Promise<T> {
+    execute: (signal?: AbortSignal, mailPermit?: MailSendPermit, csdnPermit?: CsdnDispatchPermit) => Promise<T>): Promise<T> {
     if (!deps.authorizeToolCall || !ctx?.taskId) throw new Error('Task approval required');
     const active = deps.tasks.inspectTask(ctx.taskId);
     if (!active) throw new Error('Unknown task');
@@ -77,7 +67,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       if (deps.getTaskSignal && !signal) throw new Error('Task or plan no longer active');
       ctx.signal?.throwIfAborted();
       signal?.throwIfAborted();
-      const result = await execute(signal ?? ctx.signal, decision.mailPermit);
+      const result = await execute(signal ?? ctx.signal, decision.mailPermit, decision.csdnPermit);
       decision.completed?.();
       return result;
     } finally { decision.release?.(); }
@@ -254,6 +244,12 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           return deps.actionGuard.guardEmailSend(input, ctx!.taskId!, scope(ctx), payload => deps.email!.sendEmail(payload), sender, permit, ctx?.attemptId);
         });
       },
+    } : {}),
+    ...(deps.csdnPublisher ? {
+      csdnPublish: async (input, ctx) => authorized(ctx, 'kith_csdn_publish', structuredClone(input), (signal, _mail, permit) => {
+        if (!deps.actionGuard) throw new Error('CSDN 外发台账不可用');
+        return deps.actionGuard.guardCsdnAction(input, ctx!.taskId!, scope(ctx), (payload) => deps.csdnPublisher!.publishArticle(payload, signal), permit, ctx?.attemptId);
+      }),
     } : {}),
     ...(deps.contextLookup ? {
       contextSearch: (input, ctx) => {

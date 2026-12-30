@@ -67,6 +67,7 @@ export class ApprovalQueue {
     const explanation: ApprovalExplanation = {
       scopeId, platform, account, label, impact, rule,
       ...(v.mailReview ? { mailReview: v.mailReview } : {}),
+      ...(v.csdnReview ? { csdnReview: v.csdnReview } : {}),
       reason: redactSecrets(reason), decision, source, notification, notificationSource,
     };
     const target = [scopeId, platform, account].filter(Boolean).join(' / ');
