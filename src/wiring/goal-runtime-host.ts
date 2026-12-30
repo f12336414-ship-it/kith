@@ -51,7 +51,7 @@ import {createGoalWorkerCatalog,fingerprint,sameSandboxProfile,skillProfileKey,t
 import {GoalKernel} from '../runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../runtime/goal-authority-service.js';
 import {GoalRuntimeScheduler} from '../runtime/goal-runtime-scheduler.js';
-import {buildRepairContextText,visibleTaskReceipts,type PriorStagedArtifactSummary,type VisibleTaskReceiptInput} from '../runtime/goal-task-resume-context.js';
+import {buildRepairContextText,visibleTaskReceipts,type VisibleTaskReceiptInput} from '../runtime/goal-task-resume-context.js';
 import {GoalExecutionSupervisor} from '../runtime/goal-execution-supervisor.js';
 import {GoalModelCoordinator} from '../runtime/goal-model-coordinator.js';
 import {bindGoalTool,createToolProgressTracker,filterToolsForRecovery} from '../runtime/goal-tool-boundary.js';
@@ -87,19 +87,9 @@ export function createGoalRuntimeHost(o:Options){
   try{
     db=openGoalDatabase(path.join(o.workspace,'kith.db'));
     const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port),store=new SqliteGoalScheduling(db),resources=new SqliteGoalResources(db),evidence=new SqliteGoalEvidence(db,redactSecrets,o.now??Date.now);
-    const recoveryStore=store as SqliteGoalScheduling&{verificationHistory?(runId:string):readonly VerificationHistoryEntry[]};
     const READ_CAP_RE=/(^|\.)(read|get|list|search|fetch|screenshot|inspect|view|query|check|compute)$/;
-    const recoveryPort=port as SqliteGoalKernel&{
-      requestTaskRecovery?(req:RecoveryRequest&{progressFingerprint?:string},now:number):{admitted:boolean;reason:string;record?:RecoveryRecord};
-      taskHasExternalEffects?(taskId:string):boolean;
-      taskEffectSummary?(taskId:string):{hasConfirmed:boolean;hasUnknown:boolean};
-      verificationHistory?(runId:string):readonly VerificationHistoryEntry[];
-      recoveryHistory?(taskId:string):readonly RecoveryRecord[];
-      priorStagedArtifacts?(taskId:string,beforeAttempt:number):readonly PriorStagedArtifactSummary[];
-      resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
-    };
     const sha256=(text:string)=>createHash('sha256').update(text).digest('hex');
-    const taskEffectSummary=(taskId:string)=>recoveryPort.taskEffectSummary?.(taskId)??{hasConfirmed:recoveryPort.taskHasExternalEffects?.(taskId)===true,hasUnknown:false};
+    const taskEffectSummary=(taskId:string)=>port.taskEffectSummary(taskId);
     const taskEvidenceSnapshot=(taskId:string,attemptId:string)=>{
       const ev=evidence.task(taskId,attemptId);
       if(!ev)return {receiptDigests:[],browserStatuses:[],artifactDigests:[]};
@@ -217,7 +207,7 @@ export function createGoalRuntimeHost(o:Options){
       const b=catalog.resolveWorker(worker);
       if(!b||!task.capabilities.every(c=>scoped(run.definition,run.goalRevision,b).includes(c)))throw Error('Verified binding changed');
       const isCollectRepair=task.recoveryMode==='collect_evidence',isReviseRepair=task.recoveryMode==='revise_output';
-      const hasEffects=recoveryPort.taskHasExternalEffects?.(task.id)===true;
+      const hasEffects=port.taskHasExternalEffects(task.id);
       const root=run.definition.authorizationRef?port.root(run.definition.authorizationRef):null;
       const toolCapabilities=(t:typeof b.tools[number])=>b.catalog.mcp.find(m=>m.id===t.binding.id&&m.version===t.binding.version)?.tools.find(mt=>mt.name===t.name)?.provides??[];
       const selectedAdapterTools=filterToolsForRecovery(b.tools,{recoveryMode:task.recoveryMode,hasExternalEffects:hasEffects,repairCapabilities:task.repairCapabilities,capabilitiesOf:toolCapabilities});
@@ -304,7 +294,7 @@ export function createGoalRuntimeHost(o:Options){
         if(!raw||!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>12000)return {status:'denied'};
         return {id:raw.id,digest:raw.digest,offset,total:raw.content.length,content:raw.content.slice(offset,offset+limit)};
       }});
-      const priorArtifacts=(isCollectRepair||isReviseRepair||attempt.number>1)?(recoveryPort.priorStagedArtifacts?.(task.id,attempt.number)??[]):[];
+      const priorArtifacts=(isCollectRepair||isReviseRepair||attempt.number>1)?port.priorStagedArtifacts(task.id,attempt.number):[];
       if(priorArtifacts.length)tools.push({name:'read_prior_artifact',description:'Read a staged draft artifact saved by an earlier attempt of this same task (read-only).',inputSchema:{type:'object',properties:{artifactKey:{type:'string'},offset:{type:'integer',minimum:0},maxChars:{type:'integer',minimum:1,maximum:12000}},required:['artifactKey'],additionalProperties:false},invoke:async(args,s)=>{
         s.throwIfAborted();
         if(typeof args.artifactKey!=='string')return {status:'denied'};
@@ -386,11 +376,10 @@ export function createGoalRuntimeHost(o:Options){
       return !!r&&r.goalRevision===revision&&r.revokedAt===null&&r.validFrom<=now()&&r.validUntil>now();
     }
     const requestRecovery=(req:RecoveryRequest,atMs:number)=>{
-      if(!recoveryPort.requestTaskRecovery)return {admitted:false,reason:'recovery_unavailable'};
       const snap=taskEvidenceSnapshot(req.taskId,req.expectedAttemptId);
       const missingIds=[...new Set(req.issues.flatMap(i=>i.missingEvidence.map(m=>m.id)))].sort();
       const progressFingerprint=computeEvidenceProgressFingerprint({...snap,issueCodes:req.issues.map(i=>i.code),missingIds});
-      return recoveryPort.requestTaskRecovery({...req,progressFingerprint},atMs);
+      return port.requestTaskRecovery({...req,progressFingerprint} as RecoveryRequest,atMs);
     };
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,shouldYield:sharedChatWaiting,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verifyDetailed(i),
       requestRecovery,taskEffectSummary,taskEvidenceSnapshot,authorizedReadCapabilities,kickReconcile:()=>reconcile.kick(),autoCollectEnabled:true,
@@ -463,10 +452,10 @@ export function createGoalRuntimeHost(o:Options){
     refresh();
     let closed=false;
     const recoverTask=(req:RecoveryRequest,atMs?:number)=>requestRecovery(req,atMs??now());
-    const resolveHumanReview=(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,atMs?:number)=>recoveryPort.resolveHumanReview?.(taskId,action,requestKey,atMs??now())??{admitted:false,reason:'recovery_unavailable'};
-    const verificationHistory=(runId:string):readonly VerificationHistoryEntry[]=>recoveryStore.verificationHistory?.(runId)??recoveryPort.verificationHistory?.(runId)??[];
-    const recoveryHistory=(taskId:string):readonly RecoveryRecord[]=>recoveryPort.recoveryHistory?.(taskId)??[];
-    const taskHasExternalEffects=(taskId:string):boolean=>recoveryPort.taskHasExternalEffects?.(taskId)??false;
+    const resolveHumanReview=(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,atMs?:number)=>port.resolveHumanReview(taskId,action,requestKey,atMs??now());
+    const verificationHistory=(runId:string):readonly VerificationHistoryEntry[]=>store.verificationHistory(runId);
+    const recoveryHistory=(taskId:string):readonly RecoveryRecord[]=>port.recoveryHistory(taskId);
+    const taskHasExternalEffects=(taskId:string):boolean=>port.taskHasExternalEffects(taskId);
     return {db,port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,recoverTask,resolveHumanReview,verificationHistory,recoveryHistory,taskHasExternalEffects,start(){if(closed)throw Error('Runtime closed');scheduler.start();
       chat.start();memory.start();
       events.start();},async close(){if(closed)return;closed=true;

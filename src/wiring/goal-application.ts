@@ -198,18 +198,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
   const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,csdnWriteProfiles:configuredCsdnWriteProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
   const controlPlaneRead=createGoalControlPlaneReader(host.db,workspace);
-  type GoalRouteOptions=Parameters<typeof createGoalRuntimeRoutes>[0]&{
-    recoverTask:typeof host.recoverTask;
-    resolveHumanReview:typeof host.resolveHumanReview;
-    verificationHistory:typeof host.verificationHistory;
-    recoveryHistory:typeof host.recoveryHistory;
-    taskHasExternalEffects:typeof host.taskHasExternalEffects;
-    evaluateTaskDisplayStatus:typeof evaluateTaskDisplayStatus;
-    evaluateRunDisplayStatus:typeof evaluateRunDisplayStatus;
-    availableRecoveryActions:typeof availableRecoveryActions;
-    deriveEvidenceRequirements:typeof deriveEvidenceRequirements;
-  };
-  const goalRouteOptions:GoalRouteOptions={
+  const goalRouteOptions:Parameters<typeof createGoalRuntimeRoutes>[0]={
     port:host.port,
     store:host.store,
     chat:host.chat,
@@ -228,7 +217,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
     pendingApprovals:()=>host.port.pendingApprovals(),
     resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),
-    recoverTask:host.recoverTask,
+    recoverTask:req=>host.recoverTask({...req,issues:[],reason:'manual_recovery_request'}),
     resolveHumanReview:host.resolveHumanReview,
     verificationHistory:host.verificationHistory,
     recoveryHistory:host.recoveryHistory,
