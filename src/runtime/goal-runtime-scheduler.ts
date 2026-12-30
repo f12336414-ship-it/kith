@@ -40,6 +40,7 @@ interface Options{
   taskEvidenceSnapshot?(taskId:string,attemptId:string):{receiptDigests:readonly string[];browserStatuses:readonly string[];artifactDigests:readonly string[]};
   authorizedReadCapabilities?(runId:string,taskId:string):readonly string[];
   kickReconcile?():void;
+  onQuotaExhausted?(lane:'task',err:GoalUpstreamProviderError):boolean;
   autoCollectEnabled?:boolean;
   stopped?():boolean;fenceDeadOwners?():void;onError?(code:string):void;now?:()=>number;intervalMs?:number;maxConcurrent?:number;
 }
@@ -52,6 +53,8 @@ export class GoalRuntimeScheduler{
   private readonly backoff=new Map<string,number>();
   private readonly planRetries=new Map<string,{count:number;nextAt:number}>();
   private readonly verifyRetries=new Map<string,{count:number}>();
+  private readonly planFailovers=new Map<string,number>();
+  private readonly verifyFailovers=new Map<string,number>();
   private readonly reconcileNotified=new Set<string>();
   private verifyingTask?:Promise<void>;
   private verifyingRun?:Promise<void>;
@@ -190,14 +193,26 @@ export class GoalRuntimeScheduler{
       }
       if(this.controller.signal.aborted)return;
       if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())){
-        if(tasks){this.planRetries.delete(retryKey);port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());}
+        if(tasks){
+          this.planRetries.delete(retryKey);
+          this.planFailovers.delete(retryKey);
+          port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
+        }
         else this.d.onError?.('goal_plan_requires_input:'+c.occurrence.goalId);
       }
     }catch(e){
       const timedOut=!this.controller.signal.aborted&&(planTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
       const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalUpstreamProviderError?'goal_provider_quota_or_transient':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':timedOut?'goal_plan_timeout':'goal_plan_failed';
+      const switched=e instanceof GoalUpstreamProviderError&&e.kind==='quota'&&this.d.onQuotaExhausted?.('task',e)===true;
       store.settlePlan(c,null,reason,this.now());
-      if(reason==='goal_plan_timeout'){
+      if(switched){
+        const count=(this.planFailovers.get(retryKey)??0)+1;
+        if(count<=5){
+          this.planFailovers.set(retryKey,count);
+          if(this.planFailovers.size>256)this.planFailovers.delete(this.planFailovers.keys().next().value!);
+          store.wakePlan(c.occurrence.goalId,c.occurrence.key);
+        }
+      }else if(reason==='goal_plan_timeout'){
         const count=(this.planRetries.get(retryKey)?.count??0)+1;
         if(count<=2){
           this.planRetries.set(retryKey,{count,nextAt:this.now()+count*10000});
@@ -348,6 +363,7 @@ export class GoalRuntimeScheduler{
       if(c.subject==='task')this.d.verified?.(input,accepted);
       if(accepted){
         this.verifyRetries.delete(verifyKey);
+        this.verifyFailovers.delete(verifyKey);
         if(c.subject==='run'){
           try{this.d.runAccepted?.(run,evidence!);}
           catch(e){this.reportError('goal_run_event_dispatch',e);}
@@ -367,8 +383,16 @@ export class GoalRuntimeScheduler{
     }catch(e){
       const timedOut=!this.controller.signal.aborted&&(verifyTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
       const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalUpstreamProviderError?'goal_provider_quota_or_transient':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':timedOut?'verifier_timeout':'verifier_unavailable';
+      const switched=e instanceof GoalUpstreamProviderError&&e.kind==='quota'&&this.d.onQuotaExhausted?.('task',e)===true;
       const settled=this.d.store.settleVerification(c,false,reason,this.now());
-      if(settled&&reason==='verifier_timeout'){
+      if(settled&&switched){
+        const count=(this.verifyFailovers.get(verifyKey)??0)+1;
+        if(count<=5){
+          this.verifyFailovers.set(verifyKey,count);
+          if(this.verifyFailovers.size>256)this.verifyFailovers.delete(this.verifyFailovers.keys().next().value!);
+          this.d.store.wakeVerification(c.subject,c.id,this.now());
+        }
+      }else if(settled&&reason==='verifier_timeout'){
         const count=(this.verifyRetries.get(verifyKey)?.count??0)+1;
         if(count<=2){
           this.verifyRetries.set(verifyKey,{count});

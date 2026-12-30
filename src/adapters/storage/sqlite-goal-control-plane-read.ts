@@ -9,6 +9,8 @@ export interface GoalControlPlaneReader{
   stats():{dbSizeBytes:number;messageCount:number;taskCount:number;lessonCount:null};
   memoryEndpointBound():boolean;
   nativeExecutionVerified(imageId:string,volumeProfile:string,connectionId?:string):boolean;
+  activeQuotaCooldowns?(now?:number):Array<{connectionId:string;model:string;detail:string;untilAt:number;updatedAt:number}>;
+  clearQuotaCooldown?(connectionId:string,model?:string):void;
 }
 
 export function ensureAcpPromptSucceededColumns(db:DatabaseSync):void{
@@ -75,6 +77,19 @@ function readNativeExecutionVerified(db:DatabaseSync,imageId:string,volumeProfil
     !!db.prepare("SELECT 1 FROM goal_acp_resources WHERE image_id=? AND json_extract(auth_volume_json,'$.profile')=? AND start_admitted=1 AND cleaned=1 AND prompt_succeeded=1 LIMIT 1").get(imageId,volumeProfile);
 }
 
+function readActiveQuotaCooldowns(db:DatabaseSync,now=Date.now()){
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_model_quota_cooldowns'").get())return [];
+  return db.prepare('SELECT * FROM goal_model_quota_cooldowns WHERE until_at>? ORDER BY until_at DESC').all(now).map(r=>({
+    connectionId:String(r.connection_id),model:String(r.model),detail:String(r.detail),untilAt:Number(r.until_at),updatedAt:Number(r.updated_at),
+  }));
+}
+
+function deleteQuotaCooldown(db:DatabaseSync,connectionId:string,model?:string):void{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_model_quota_cooldowns'").get())return;
+  if(model!==undefined)db.prepare('DELETE FROM goal_model_quota_cooldowns WHERE connection_id=? AND model=?').run(connectionId,model);
+  else db.prepare('DELETE FROM goal_model_quota_cooldowns WHERE connection_id=?').run(connectionId);
+}
+
 /** Reuse the live open Goal SQLite handle instead of reopening read-only connections per request. */
 export function createGoalControlPlaneReader(db:DatabaseSync,workspace:string):GoalControlPlaneReader{
   return {
@@ -84,6 +99,14 @@ export function createGoalControlPlaneReader(db:DatabaseSync,workspace:string):G
     nativeExecutionVerified:(imageId,volumeProfile,connectionId)=>{
       try{return readNativeExecutionVerified(db,imageId,volumeProfile,connectionId);}
       catch{return false;}
+    },
+    activeQuotaCooldowns:(now=Date.now())=>{
+      try{return readActiveQuotaCooldowns(db,now);}
+      catch{return [];}
+    },
+    clearQuotaCooldown:(connectionId,model)=>{
+      try{deleteQuotaCooldown(db,connectionId,model);}
+      catch{}
     },
   };
 }

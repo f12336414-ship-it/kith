@@ -6,6 +6,10 @@ const lanes = { chat: '对话', task: '后台执行' };
 const defaults = { slug: '', title: '全局默认' };
 const effective = (draft, slug, lane) => draft.workstreams[slug]?.[lane] || draft.defaults[lane];
 const equal = (a, b) => a?.connectionId === b?.connectionId && a?.model === b?.model;
+const equalList = (a, b) => {
+  const la = a || [], lb = b || [];
+  return la.length === lb.length && la.every((item, idx) => equal(item, lb[idx]));
+};
 const inactive = ws => ['archived', 'done'].includes(ws.status);
 const needsBrowser = (ws, lane) => lane === 'task' && ws.requiresBrowser && !inactive(ws);
 
@@ -17,11 +21,18 @@ export async function renderModelSettings(root, ctx, focus) {
   const describe = v => find(v) ? find(v).name + ' · ' + (v.model || '自动') : '未分配';
   const isDirty = () => rows.some(({ slug }) => Object.keys(lanes).some(lane => slug
     ? !equal(data.workstreams[slug]?.[lane], draft.workstreams[slug]?.[lane])
-    : !equal(data.defaults[lane], draft.defaults[lane])));
-  const uses = id => rows.flatMap(ws => Object.entries(lanes).flatMap(([lane, label]) => {
-    if (effective(data, ws.slug, lane)?.connectionId !== id) return [];
-    return [ws.title + ' · ' + label + (ws.slug && !data.workstreams[ws.slug]?.[lane] ? '（继承）' : '')];
-  }));
+    : !equal(data.defaults[lane], draft.defaults[lane])))
+    || Boolean(data.defaults.autoFallbackOnQuota) !== Boolean(draft.defaults.autoFallbackOnQuota)
+    || !equalList(data.defaults.chatFallbacks, draft.defaults.chatFallbacks)
+    || !equalList(data.defaults.taskFallbacks, draft.defaults.taskFallbacks);
+  const uses = id => [
+    ...rows.flatMap(ws => Object.entries(lanes).flatMap(([lane, label]) => {
+      if (effective(data, ws.slug, lane)?.connectionId !== id) return [];
+      return [ws.title + ' · ' + label + (ws.slug && !data.workstreams[ws.slug]?.[lane] ? '（继承）' : '')];
+    })),
+    ...(['chat', 'task']).flatMap(lane => (data.defaults[lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks'] || [])
+      .map((fb, i) => fb.connectionId === id ? `全局默认 · ${lanes[lane]}备用 #${i + 1}` : null).filter(Boolean)),
+  ];
   const reset = () => {
     draft = structuredClone({ revision: data.revision, defaults: data.defaults, workstreams: data.workstreams });
     for (const slug of Object.keys(draft.workstreams)) {
@@ -110,6 +121,49 @@ export async function renderModelSettings(root, ctx, focus) {
       </button>`;
     }
     const hidden = rows.filter(inactive).length;
+    const autoBefore = Boolean(data.defaults.autoFallbackOnQuota), autoDraft = Boolean(draft.defaults.autoFallbackOnQuota);
+    if (autoBefore !== autoDraft) changes.push('配额耗尽自动切备用账号　' + (autoBefore ? '开启' : '关闭') + ' → ' + (autoDraft ? '开启' : '关闭'));
+    for (const lane of ['chat', 'task']) {
+      const fbKey = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+      if (!equalList(data.defaults[fbKey], draft.defaults[fbKey])) {
+        const beforeNames = (data.defaults[fbKey] || []).map(describe).join(' → ') || '无';
+        const afterNames = (draft.defaults[fbKey] || []).map(describe).join(' → ') || '无';
+        changes.push(`全局默认 · ${lanes[lane]}备用　${beforeNames} → ${afterNames}`);
+      }
+    }
+    const eligibleForFallback = lane => data.connections.filter(c => {
+      if (c.goalSupported === false) return false;
+      if (c.requiredTransport === 'acp-api' && lane === 'chat') return false;
+      if (isGoalNative(c, features)) return c.native?.adapter === 'configured' && Array.isArray(c.models) && c.models.length > 0;
+      return Array.isArray(c.models) && c.models.length > 0;
+    });
+    const renderFallbackLane = lane => {
+      const fbKey = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+      const list = draft.defaults[fbKey] || [];
+      const eligible = eligibleForFallback(lane);
+      return `<div class="model-fb-lane" data-fb-lane="${lane}">
+        <div class="model-fb-head"><strong>${lanes[lane]}备用顺位</strong><span class="model-caption">${list.length ? `共 ${list.length} 个备用` : '暂未配置备用账号'}</span></div>
+        ${list.length ? `<div class="model-fb-list">${list.map((fb, idx) => {
+          const target = find(fb);
+          const cd = target?.cooldownUntil && Date.parse(target.cooldownUntil) > Date.now()
+            ? ` · 冷却至 ${new Date(target.cooldownUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+          return `<div class="model-fb-item">
+            <span class="model-fb-rank">#${idx + 1}</span>
+            <span class="model-fb-label"><b>${esc(target?.name || '原连接记录')}</b> <span class="model-caption">${esc((fb.model || '自动') + cd)}</span></span>
+            <span class="model-fb-ops">
+              <button type="button" class="btn btn-sm" data-fb-up="${lane}:${idx}" ${idx === 0 ? 'disabled' : ''} title="上移">↑</button>
+              <button type="button" class="btn btn-sm" data-fb-down="${lane}:${idx}" ${idx === list.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+              <button type="button" class="btn btn-sm" data-fb-del="${lane}:${idx}">移除</button>
+            </span>
+          </div>`;
+        }).join('')}</div>` : ''}
+        ${eligible.length && list.length < 5 ? `<div class="model-fb-add">
+          <select data-fb-conn="${lane}">${eligible.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
+          <select data-fb-model="${lane}"></select>
+          <button type="button" class="btn btn-sm" data-fb-add="${lane}">＋ 添加备用</button>
+        </div>` : `<div class="model-caption">${list.length >= 5 ? '最多支持 5 个备用账号' : '先在「＋ 添加连接」新增可用账号后即可加入备用列表'}</div>`}
+      </div>`;
+    };
     content.innerHTML = `<div class="model-grid">
       <div class="model-columns"><span>适用范围</span><span>对话</span><span>后台执行</span></div>
       ${rows.filter(ws => !inactive(ws) || showAll || draft.workstreams[ws.slug]).map(ws => `
@@ -120,6 +174,15 @@ export async function renderModelSettings(root, ctx, focus) {
           ${cell(ws, 'chat')}${cell(ws, 'task')}
         </div>`).join('')}
     </div>
+    <section class="model-panel model-failover-panel">
+      <label class="model-switch">
+        <input type="checkbox" data-auto-fallback ${autoDraft ? 'checked' : ''}>
+        <span><strong>配额耗尽时自动切换备用账号</strong>
+          <span class="model-caption">开启后，主账号触发配额/限流上限时自动按顺位切至可用备用账号（保持同等级隔离要求，不降低安全边界）；关闭时保持手动切换。</span>
+        </span>
+      </label>
+      <div class="model-fb-grid">${renderFallbackLane('chat')}${renderFallbackLane('task')}</div>
+    </section>
     ${hidden ? `<label class="model-caption"><input type="checkbox" data-archived ${showAll ? 'checked' : ''}> 显示全部归档与已完成工位（${hidden}）</label>` : ''}
     ${changes.length ? `<details class="model-notice" open><summary>将影响 ${changes.length} 项分配</summary>${changes.map(t => `<div>${esc(t)}</div>`).join('')}</details>` : ''}
     ${invalid.length ? `<div role="alert" class="model-alert">${esc(invalid.join('，'))}</div>` : ''}
@@ -130,6 +193,57 @@ export async function renderModelSettings(root, ctx, focus) {
     </div>`;
     content.querySelectorAll('[data-lane]').forEach(btn => btn.onclick = () => {
       picker = { slug: btn.dataset.slug, lane: btn.dataset.lane };
+      paint();
+    });
+    content.querySelector('[data-auto-fallback]')?.addEventListener('change', e => {
+      draft.defaults.autoFallbackOnQuota = e.target.checked;
+      paint();
+    });
+    for (const lane of ['chat', 'task']) {
+      const fbKey = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+      const connSel = content.querySelector(`[data-fb-conn="${lane}"]`);
+      const modelSel = content.querySelector(`[data-fb-model="${lane}"]`);
+      const addBtn = content.querySelector(`[data-fb-add="${lane}"]`);
+      const syncFbModels = () => {
+        if (!connSel || !modelSel) return;
+        const item = find({ connectionId: connSel.value });
+        const ids = item?.models || [];
+        modelSel.innerHTML = ids.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+        if (addBtn) addBtn.disabled = !ids.length;
+      };
+      if (connSel) {
+        const primaryId = draft.defaults[lane]?.connectionId;
+        const alt = Array.from(connSel.options).find(o => o.value !== primaryId);
+        if (alt) connSel.value = alt.value;
+        connSel.onchange = syncFbModels;
+        syncFbModels();
+      }
+      addBtn?.addEventListener('click', () => {
+        if (!connSel?.value || !modelSel?.value) return;
+        const entry = { connectionId: connSel.value, model: modelSel.value };
+        if (equal(entry, draft.defaults[lane])) return showToast('该账号与模型已是当前主分配');
+        const list = [...(draft.defaults[fbKey] || [])];
+        if (list.some(x => equal(x, entry))) return showToast('已在备用列表中');
+        list.push(entry);
+        draft.defaults[fbKey] = list;
+        paint();
+      });
+    }
+    content.querySelectorAll('[data-fb-up]').forEach(btn => btn.onclick = () => {
+      const [lane, idxStr] = btn.dataset.fbUp.split(':'), idx = Number(idxStr), fbKey = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+      const list = [...(draft.defaults[fbKey] || [])];
+      if (idx > 0) { [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]]; draft.defaults[fbKey] = list; paint(); }
+    });
+    content.querySelectorAll('[data-fb-down]').forEach(btn => btn.onclick = () => {
+      const [lane, idxStr] = btn.dataset.fbDown.split(':'), idx = Number(idxStr), fbKey = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+      const list = [...(draft.defaults[fbKey] || [])];
+      if (idx < list.length - 1) { [list[idx], list[idx + 1]] = [list[idx + 1], list[idx]]; draft.defaults[fbKey] = list; paint(); }
+    });
+    content.querySelectorAll('[data-fb-del]').forEach(btn => btn.onclick = () => {
+      const [lane, idxStr] = btn.dataset.fbDel.split(':'), idx = Number(idxStr), fbKey = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+      const list = [...(draft.defaults[fbKey] || [])];
+      list.splice(idx, 1);
+      if (list.length) draft.defaults[fbKey] = list; else delete draft.defaults[fbKey];
       paint();
     });
     content.querySelector('[data-archived]')?.addEventListener('change', e => { showAll = e.target.checked; paint(); });

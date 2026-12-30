@@ -51,11 +51,12 @@ function doctor(o:Options){
 /** One owner-only configuration plane for the Goal application; never instantiate a retired lane/scheduler. */
 export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
   const {settings,secrets}=o,mcps=createGoalMcpSettings(o.workspace,secrets,o.mcp,o.refresh);
-  const agyLogin=new GoalAgyWebLoginManager(o.workspace,settings);
+  const agyLogin=new GoalAgyWebLoginManager(o.workspace,settings,{agyImageId:o.nativeProviders.imageId('agy')});
   o.onClose?.(()=>agyLogin.close());
   const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders,acpApiBridgeConfigured:o.acpApiBridgeConfigured,
     controlPlaneRead:o.controlPlaneRead,
-    isolatedLoginReady:(c,rev,proxy)=>c.acp.preset==='agy'&&agyLogin.isReady(c.id,rev,c.acp.profileId,proxy)});
+    isolatedLoginReady:(c,rev,proxy)=>c.acp.preset==='agy'&&agyLogin.isReady(c.id,rev,c.acp.profileId,proxy),
+    isolatedLoginPreparable:(c,proxy)=>c.acp.preset==='agy'&&agyLogin.canPrepare(c.id,proxy)});
   const skills=goalSkillDocuments(o.workspace,o.skillVersions);
   const emails=new EmailAccounts(settings,secrets,{cleanupOrphans:false,reserveIdentity:a=>o.emailIdentities.reserve(a),retireIdentity:id=>o.emailIdentities.retire(id)});
   const emailBindings={views:()=>emails.views().map(a=>({...a,maskedPassword:a.hasPassword?'******':undefined})),
@@ -120,6 +121,14 @@ export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
     if(p==='/api/auth/profiles'&&method==='GET'){
       const preset=ctx.url.searchParams.get('preset') as AcpPreset;
       send(200,{profiles:models.profiles(preset),verified:false,status:'旧档案配置保留；未检查本机登录凭据'});return true;
+    }
+    if(p==='/api/auth/oauth/prepare'&&method==='POST'){
+      const body=await ctx.readJson(8192);
+      const connectionId=typeof body.connectionId==='string'?body.connectionId:'';
+      if(!connectionId)throw new HttpError(400,'缺少连接标识');
+      const prepared=await agyLogin.prepare(connectionId);
+      o.refresh();
+      send(200,prepared);return true;
     }
     if(p==='/api/auth/oauth/start'&&method==='POST'){
       const body=await ctx.readJson(8192);

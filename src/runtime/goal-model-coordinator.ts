@@ -17,16 +17,59 @@ interface Options{
   sanitize?(text:string):string;
 }
 export class GoalUpstreamProviderError extends Error{
-  constructor(readonly preview:string){
+  constructor(
+    readonly preview:string,
+    readonly kind:'quota'|'transient'='transient',
+    readonly cooldownMs:number=15*60_000,
+    readonly pin?:{connectionId:string;model:string},
+  ){
     super(`Upstream provider error (no token usage): ${preview}`);
     this.name='GoalUpstreamProviderError';
   }
 }
-const UPSTREAM_PROVIDER_TEXT_RE=/(?:quota|rate\s*limit|too many requests|\b429\b|capacity|exhausted|overloaded|temporarily unavailable|service unavailable|econnrefused|etimedout|timed?\s*out|network error|socket hang up|unauthorized|authentication|please log ?in|forbidden|\b502\b|\b503\b|\b504\b|配额|限流|额度|不可用|网络异常)/i;
-export function classifyZeroUsageOutputError(result:{text:string;inputTokens?:number|null;outputTokens?:number|null},parseError:unknown,sanitize?:(text:string)=>string):never{
+const QUOTA_TEXT_RE=/(?:quota|rate\s*limit|too many requests|\b429\b|capacity|exhausted|配额|限流|额度)/i;
+const TRANSIENT_PROVIDER_TEXT_RE=/(?:overloaded|temporarily unavailable|service unavailable|econnrefused|etimedout|timed?\s*out|network error|socket hang up|unauthorized|authentication|please log ?in|forbidden|\b502\b|\b503\b|\b504\b|不可用|网络异常)/i;
+export function parseQuotaCooldownMs(text:string,defaultMs=15*60_000,maxMs=6*3600_000):number{
+  const reset=/resets?\s+in\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?/i.exec(text);
+  if(reset&&(reset[1]||reset[2]||reset[3]||reset[4])){
+    const ms=((Number(reset[1]||0)*86400)+(Number(reset[2]||0)*3600)+(Number(reset[3]||0)*60)+Number(reset[4]||0))*1000;
+    if(ms>0)return Math.min(maxMs,Math.max(30_000,ms));
+  }
+  const zh=/(?:(\d+)\s*小时)?\s*(?:(\d+)\s*分(?:钟)?)?后?(?:重置|恢复|刷新)/.exec(text);
+  if(zh&&(zh[1]||zh[2])){
+    const ms=(Number(zh[1]||0)*3600+Number(zh[2]||0)*60)*1000;
+    if(ms>0)return Math.min(maxMs,Math.max(30_000,ms));
+  }
+  const retry=/retry[- ]after[:\s]+(\d+)\s*(s|sec|seconds|m|min|minutes)?/i.exec(text);
+  if(retry){
+    const unit=(retry[2]??'s').toLowerCase().startsWith('m')?60_000:1000;
+    const ms=Number(retry[1])*unit;
+    if(ms>0)return Math.min(maxMs,Math.max(30_000,ms));
+  }
+  return defaultMs;
+}
+export function detectZeroUsageUpstreamError(
+  result:{text:string;inputTokens?:number|null;outputTokens?:number|null},
+  sanitize?:(text:string)=>string,
+  pin?:{connectionId:string;model:string},
+):GoalUpstreamProviderError|null{
+  if(result.inputTokens!==null||result.outputTokens!==null)return null;
+  const clean=(sanitize?sanitize(result.text):result.text).replace(/\s+/g,' ').trim().slice(0,180);
+  if(!clean)return null;
+  if(QUOTA_TEXT_RE.test(clean))return new GoalUpstreamProviderError(clean,'quota',parseQuotaCooldownMs(clean),pin);
+  if(TRANSIENT_PROVIDER_TEXT_RE.test(clean))return new GoalUpstreamProviderError(clean,'transient',2*60_000,pin);
+  return null;
+}
+export function classifyZeroUsageOutputError(
+  result:{text:string;inputTokens?:number|null;outputTokens?:number|null},
+  parseError:unknown,
+  sanitize?:(text:string)=>string,
+  pin?:{connectionId:string;model:string},
+):never{
+  const upstream=detectZeroUsageUpstreamError(result,sanitize,pin);
+  if(upstream)throw upstream;
   if(result.inputTokens===null&&result.outputTokens===null){
     const clean=(sanitize?sanitize(result.text):result.text).replace(/\s+/g,' ').trim().slice(0,180);
-    if(clean&&UPSTREAM_PROVIDER_TEXT_RE.test(clean))throw new GoalUpstreamProviderError(clean);
     if(clean&&parseError instanceof Error){
       parseError.message=`${parseError.message}; no_usage_preview=${clean}`;
     }
@@ -97,7 +140,7 @@ export class GoalModelCoordinator{
       try{
         return readGoalModelOutput(result.text,schema);
       }catch(parseError){
-        classifyZeroUsageOutputError(result,parseError,this.d.sanitize);
+        classifyZeroUsageOutputError(result,parseError,this.d.sanitize,model.pin);
       }
     }catch(e){failure=e;throw e;}
     finally{

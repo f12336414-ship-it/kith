@@ -30,12 +30,19 @@ export const probeRequest = z.union([
   }),
 ]);
 export const saveRequest = z.strictObject({ token: z.uuid() });
-export const editRequest = z.strictObject({ revision, id, name, maxTasks });
+export const nativeConnectionRequest = z.strictObject({
+  revision,
+  preset: z.literal('agy'),
+  name,
+  maxTasks,
+  models: z.array(clean(160)).min(1).max(32),
+});
+export const editRequest = z.strictObject({ revision, id, name, maxTasks, models: z.array(clean(160)).min(1).max(32).optional() });
 export const deleteRequest = z.strictObject({ revision, id });
 const fallbacks = z.array(choice).max(5).optional();
 export const routeRequest = z.strictObject({
   revision,
-  defaults: z.strictObject({ chat: choice, task: choice, chatFallbacks: fallbacks, taskFallbacks: fallbacks }),
+  defaults: z.strictObject({ chat: choice, task: choice, chatFallbacks: fallbacks, taskFallbacks: fallbacks, autoFallbackOnQuota: z.boolean().optional() }),
   workstreams: z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
     z.strictObject({ chat: choice.optional(), task: choice.optional(), chatFallbacks: fallbacks, taskFallbacks: fallbacks })),
 });
@@ -44,7 +51,7 @@ export const routeRequest = z.strictObject({
 // Only a newly changed choice enters the strict shared choice schema; an omitted lane is untouched.
 export const goalRouteRequest=z.strictObject({
   revision:routeRequest.shape.revision,
-  defaults:z.strictObject({chat:z.unknown().optional(),task:z.unknown().optional(),chatFallbacks:z.unknown().optional(),taskFallbacks:z.unknown().optional()}),
+  defaults:z.strictObject({chat:z.unknown().optional(),task:z.unknown().optional(),chatFallbacks:z.unknown().optional(),taskFallbacks:z.unknown().optional(),autoFallbackOnQuota:z.boolean().optional()}),
   workstreams:z.record(z.string(),z.unknown()),
 });
 

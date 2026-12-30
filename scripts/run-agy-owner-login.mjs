@@ -18,6 +18,7 @@ const WORKSPACE_DIR = join(REPO_ROOT, 'workspace');
 const SETTINGS_PATH = join(WORKSPACE_DIR, 'config', 'settings.json');
 const QUALIFICATION_DB_PATH = join(WORKSPACE_DIR, 'agy-qualification.db');
 const REVIEW_JSON_PATH = join(WORKSPACE_DIR, 'agy-qualification-review.json');
+const REVIEWS_DIR = join(WORKSPACE_DIR, 'agy-qualification-reviews');
 
 const IMAGE_ID = 'c3e05d08c2c25310c7c59910e555ecdd679c2ec57ae32de08ed376a9fe0a6026';
 const BASE_IMAGE_ID = '57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202';
@@ -36,13 +37,21 @@ const DIST_MODULES = [
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const canonicalDigest = (value) => sha256(JSON.stringify(value));
 
-function readCurrentAgyConnection() {
+function readCurrentAgyConnection(targetId) {
   const settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
   const connections = settings?.models?.connections;
   if (!Array.isArray(connections)) return null;
   const matches = connections.filter((c) => c?.kind === 'acp' && c?.acp?.preset === 'agy');
-  if (matches.length !== 1) return null;
-  const conn = matches[0];
+  if (!matches.length) return null;
+  let conn;
+  if (targetId) {
+    conn = matches.find((c) => c.id === targetId);
+    if (!conn) throw Error('AGY connection not found: ' + targetId);
+  } else if (matches.length === 1) {
+    conn = matches[0];
+  } else {
+    throw Error('Multiple AGY connections found; pass --connection-id <id> (' + matches.map((c) => `${c.name}=${c.id}`).join(', ') + ')');
+  }
   const revision = settings?.models?.revision;
   if (typeof conn?.id !== 'string' || !conn.id || revision === undefined || revision === null) return null;
   const proxyUrl = typeof settings?.network?.proxyUrl === 'string' ? settings.network.proxyUrl : '';
@@ -52,6 +61,7 @@ function readCurrentAgyConnection() {
     revision: String(revision),
     ...(profileId !== undefined ? { profileId } : {}),
     proxyUrl,
+    totalAgyCount: matches.length,
   };
 }
 
@@ -100,7 +110,7 @@ async function createAndBootstrapVolume(cli, volume, imageId) {
   return created;
 }
 
-async function runPrepare() {
+async function runPrepare(targetId) {
   const cli = new GoalAcpDockerCli();
   const daemonId = await cli.daemon();
   await cli.checkImage(IMAGE_ID);
@@ -109,8 +119,8 @@ async function runPrepare() {
   const expectedArtifact = agyArtifact(PLATFORM).sha256;
   if (expectedArtifact !== ARTIFACT_SHA256) throw Error('Pinned AGY artifact SHA256 mismatch');
 
-  const current = readCurrentAgyConnection();
-  if (!current) throw Error('Expected a unique AGY ACP connection in workspace/config/settings.json');
+  const current = readCurrentAgyConnection(targetId);
+  if (!current) throw Error('Expected an AGY ACP connection in workspace/config/settings.json');
 
   const distFilesSha256 = {};
   for (const name of DIST_MODULES) {
@@ -232,8 +242,14 @@ async function runPrepare() {
     const scopeDigest = agyOwnerLoginScope(review, current.proxyUrl);
     if (!scopeDigest) throw Error('agyOwnerLoginScope rejected the prepared review');
 
-    fs.writeFileSync(REVIEW_JSON_PATH, JSON.stringify(review, null, 2) + '\n', { mode: 0o600 });
-    fs.chmodSync(REVIEW_JSON_PATH, 0o600);
+    fs.mkdirSync(REVIEWS_DIR, { recursive: true, mode: 0o700 });
+    const scopedPath = join(REVIEWS_DIR, `${current.id}.json`);
+    fs.writeFileSync(scopedPath, JSON.stringify(review, null, 2) + '\n', { mode: 0o600 });
+    fs.chmodSync(scopedPath, 0o600);
+    if (current.totalAgyCount === 1) {
+      fs.writeFileSync(REVIEW_JSON_PATH, JSON.stringify(review, null, 2) + '\n', { mode: 0o600 });
+      fs.chmodSync(REVIEW_JSON_PATH, 0o600);
+    }
 
     console.log(JSON.stringify({
       daemonId,
@@ -249,13 +265,15 @@ async function runPrepare() {
   }
 }
 
-async function runOwnerLogin() {
+async function runOwnerLogin(targetId) {
   // Fail closed before touching DB or Docker if not running in a private local Mac TTY.
   new GoalAgyPrivateTerminal();
 
-  const review = JSON.parse(fs.readFileSync(REVIEW_JSON_PATH, 'utf8'));
-  const current = readCurrentAgyConnection();
-  if (!current) throw Error('Expected a unique AGY ACP connection in workspace/config/settings.json');
+  const current = readCurrentAgyConnection(targetId);
+  if (!current) throw Error('Expected an AGY ACP connection in workspace/config/settings.json');
+  const scopedPath = join(REVIEWS_DIR, `${current.id}.json`);
+  const reviewPath = fs.existsSync(scopedPath) ? scopedPath : REVIEW_JSON_PATH;
+  const review = JSON.parse(fs.readFileSync(reviewPath, 'utf8'));
 
   const scope = agyOwnerLoginScope(review, current.proxyUrl);
   if (!scope) throw Error('Reviewed owner login scope invalid or out of date');
@@ -276,7 +294,7 @@ async function runOwnerLogin() {
       resources,
       cli,
       proxyUrl: current.proxyUrl,
-      currentConnection: async () => readCurrentAgyConnection(),
+      currentConnection: async () => readCurrentAgyConnection(current.id),
     });
 
     console.log(JSON.stringify(result, null, 2));
@@ -287,15 +305,18 @@ async function runOwnerLogin() {
 }
 
 async function main(args) {
-  if (args.length === 1 && args[0] === '--prepare') {
-    await runPrepare();
+  let prepare = false;
+  let connectionId;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--prepare') prepare = true;
+    else if (args[i] === '--connection-id' && args[i + 1]) { connectionId = args[++i]; }
+    else throw Error('Usage: run-agy-owner-login.mjs [--prepare] [--connection-id <id>]');
+  }
+  if (prepare) {
+    await runPrepare(connectionId);
     return;
   }
-  if (args.length === 0) {
-    await runOwnerLogin();
-    return;
-  }
-  throw Error('Usage: run-agy-owner-login.mjs [--prepare]');
+  await runOwnerLogin(connectionId);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {

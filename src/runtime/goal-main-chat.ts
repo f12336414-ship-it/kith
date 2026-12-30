@@ -1,4 +1,5 @@
 import {GoalModelOutputError,intakeOutput,readGoalModelOutput} from '../domain/goals/goal-model-output.js';
+import {classifyZeroUsageOutputError,GoalUpstreamProviderError} from './goal-model-coordinator.js';
 import type {GoalChatClaim,GoalChatPort,GoalChatProposal} from '../contracts/goal-chat-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {GOAL_AUTHORIZATION_UNTIL_REVOKED,type GoalAuthorization,type GoalAuthorizationRule} from '../contracts/goal-authority-types.js';
@@ -26,6 +27,7 @@ interface Options{
   authorization?(id:string):GoalAuthorization|null;
   nextDue?(goalId:string,revision:number,triggerId:string):number|null;
   onError?(code:string):void;
+  onQuotaExhausted?(err:GoalUpstreamProviderError):boolean;
   canModel?():boolean;recentContextTokens?():number;persona?():PersonaSettings|undefined;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
 const MAX_POST_PROPOSAL_RETRIES=3;
@@ -306,7 +308,8 @@ export class GoalMainChat{
       }};
       const result=await model.prompt(prompt,[recall,resultTool],{steps:3,outputTokens:2048,toolCalls:2,outputFormat:'json-object'},signal);
       if(!['stop','end_turn'].includes(result.stopReason)||result.toolCalls>2)throw Error('Intake response incomplete');
-      v=readGoalModelOutput(result.text,intakeOutput);
+      try{v=readGoalModelOutput(result.text,intakeOutput);}
+      catch(parseError){classifyZeroUsageOutputError(result,parseError,this.d.sanitize,model.pin);}
     }finally{const proof=await model.stop();if(!proof.confirmed)throw Error('Main model stop unverified');}
     if(v.kind==='reply')return {kind:'reply',text:this.d.sanitize(v.text)};
     if(v.kind==='run_goal'){
@@ -441,7 +444,16 @@ export class GoalMainChat{
     let goalCommitted=false;
     let committedGoalId:string|null=null;
     try{
-      const proposal=c.proposal??await this.propose(c,turnSignal);
+      let proposal=c.proposal;
+      if(!proposal){
+        for(let failover=0;;failover++){
+          try{proposal=await this.propose(c,turnSignal);break;}
+          catch(err){
+            if(failover<5&&err instanceof GoalUpstreamProviderError&&err.kind==='quota'&&!turnSignal.aborted&&!this.stopController.signal.aborted&&this.d.onQuotaExhausted?.(err)===true)continue;
+            throw err;
+          }
+        }
+      }
       if(this.stopController.signal.aborted)return;
       if(turnSignal.aborted){
         this.d.chat.finish(c,'已停止当前对话处理，未登记或执行目标。',null,this.now());
@@ -554,7 +566,7 @@ export class GoalMainChat{
       }
       const detail=this.d.sanitize(error instanceof Error?`${error.name}: ${error.message}`:String(error)).replace(/\s+/g,' ').slice(0,240);
       this.d.onError?.(`main_chat_failed:${detail}`);
-      const note=error instanceof GoalModelOutputError?'模型已回复，但结果格式无效；本次没有登记或执行目标。':'这次意图或模型连接暂未核实，未声称完成目标。请稍后重试。';
+      const note=error instanceof GoalUpstreamProviderError?'当前模型账号配额已耗尽或限流，请等待配额重置、切换连接，或在「模型与设置 → 工位分配」中开启配额自动切换并配置备用账号。':error instanceof GoalModelOutputError?'模型已回复，但结果格式无效；本次没有登记或执行目标。':'这次意图或模型连接暂未核实，未声称完成目标。请稍后重试。';
       this.d.chat.finish(c,note,null,this.now());
     }
   }

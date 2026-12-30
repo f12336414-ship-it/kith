@@ -1,4 +1,4 @@
-import {lstatSync,readFileSync} from 'node:fs';
+import {chmodSync,lstatSync,mkdirSync,readdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {HttpError} from '../adapters/channels/web-http.js';
@@ -163,21 +163,58 @@ interface ActiveWebLogin{
   status:'starting'|'awaiting_code'|'submitting';
 }
 
+const SAFE_CONN_ID=/^[A-Za-z0-9_-]{1,128}$/;
+function hasValidImageAudit(review:AgyReviewedOwnerLogin,expectedImageId:string):boolean{
+  if(!review||review.imageId!==expectedImageId)return false;
+  if(![review.imageId,review.baseImageId,review.buildManifestDigest,review.reviewDigest].every(v=>hex.test(v)))return false;
+  try{if(agyArtifact(review.platform).sha256!==review.artifactSha256)return false;}catch{return false;}
+  if(!review.daemonId||review.daemonId.length>128||!Array.isArray(review.metadata)||review.metadata.length!==2)return false;
+  const [a,b]=review.metadata,probes=[review.protocol,a,b];
+  if(!review.protocol||!a||!b||review.protocol.observation!=='protocol_preflight_passed_auth_required'||
+    a.observation!=='authorization_metadata_observed'||b.observation!=='authorization_metadata_observed'||
+    !hex.test(a.authorizationMetadataDigest??'')||a.authorizationMetadataDigest!==b.authorizationMetadataDigest)return false;
+  return !probes.some(p=>p.imageId!==review.imageId||p.daemonId!==review.daemonId||p.stopped!=='confirmed'||!hex.test(p.probeVolumeProfile))&&
+    new Set(probes.map(p=>p.probeVolumeProfile)).size===3;
+}
+
 /** Paired-owner Web UI facade over the audited Docker-isolated AGY login controller. */
 export class GoalAgyWebLoginManager{
   private active:ActiveWebLogin|null=null;
   constructor(
     private readonly workspace:string,
     private readonly settings:SettingsStore,
-    private readonly deps?:{cli?:GoalAcpDockerCli;now?:()=>number;urlTimeoutMs?:number},
+    private readonly deps?:{cli?:GoalAcpDockerCli;now?:()=>number;urlTimeoutMs?:number;agyImageId?:string},
   ){}
-  private loadReview():AgyReviewedOwnerLogin|null{
+  private readReviewFile(file:string):AgyReviewedOwnerLogin|null{
     try{
-      const file=join(this.workspace,'agy-qualification-review.json');
       const stat=lstatSync(file);
       if(!stat.isFile()||stat.isSymbolicLink()||stat.size>=65536)return null;
       return JSON.parse(readFileSync(file,'utf8')) as AgyReviewedOwnerLogin;
     }catch{return null;}
+  }
+  private loadReview(connectionId?:string):AgyReviewedOwnerLogin|null{
+    if(connectionId&&SAFE_CONN_ID.test(connectionId)){
+      const scoped=this.readReviewFile(join(this.workspace,'agy-qualification-reviews',`${connectionId}.json`));
+      if(scoped&&scoped.connectionId===connectionId)return scoped;
+    }
+    const legacy=this.readReviewFile(join(this.workspace,'agy-qualification-review.json'));
+    if(!connectionId||legacy?.connectionId===connectionId)return legacy;
+    return null;
+  }
+  private loadBaseImageReview():AgyReviewedOwnerLogin|null{
+    const expectedImageId=this.deps?.agyImageId;
+    if(!expectedImageId||!hex.test(expectedImageId))return null;
+    const legacy=this.readReviewFile(join(this.workspace,'agy-qualification-review.json'));
+    if(legacy&&hasValidImageAudit(legacy,expectedImageId))return legacy;
+    try{
+      const dir=join(this.workspace,'agy-qualification-reviews');
+      for(const name of readdirSync(dir)){
+        if(!name.endsWith('.json'))continue;
+        const candidate=this.readReviewFile(join(dir,name));
+        if(candidate&&hasValidImageAudit(candidate,expectedImageId))return candidate;
+      }
+    }catch{}
+    return null;
   }
   private currentConnection(connectionId:string){
     const cfg=this.settings.get(),models=cfg.models;
@@ -190,14 +227,59 @@ export class GoalAgyWebLoginManager{
     return openGoalAgyQualificationStore(join(this.workspace,'agy-qualification.db'));
   }
   isReady(connectionId:string,revision:number,profileId?:string,proxyUrl?:string):boolean{
-    const review=this.loadReview();
+    const review=this.loadReview(connectionId);
     if(!review||review.connectionId!==connectionId||review.connectionRevision!==String(revision))return false;
     if(review.profileId!==(profileId||undefined))return false;
     return agyOwnerLoginScope(review,typeof proxyUrl==='string'?proxyUrl:'')!==null;
   }
+  canPrepare(connectionId:string,proxyUrl?:string):boolean{
+    if(!SAFE_CONN_ID.test(connectionId)||!this.currentConnection(connectionId))return false;
+    try{routeValue(typeof proxyUrl==='string'?proxyUrl:'');}catch{return false;}
+    return this.loadBaseImageReview()!==null;
+  }
+  async prepare(connectionId:string):Promise<{ready:true;connectionId:string;volumeName:string;volumeProfile:string}>{
+    if(this.active)throw new HttpError(409,'已有进行中的隔离登录会话，请先完成或取消');
+    if(!SAFE_CONN_ID.test(connectionId))throw new HttpError(400,'连接标识无效');
+    const cur=this.currentConnection(connectionId);
+    if(!cur)throw new HttpError(404,'未找到对应的 AGY 隔离连接');
+    const base=this.loadBaseImageReview();
+    if(!base)throw new HttpError(400,'本机尚未完成 AGY 隔离镜像基础审查，请先运行 node scripts/run-agy-owner-login.mjs --prepare');
+    try{routeValue(cur.proxyUrl);}catch{throw new HttpError(400,'当前网络代理配置无效，请先修正代理地址');}
+    const cli=this.deps?.cli??new GoalAcpDockerCli();
+    const daemonId=await cli.daemon().catch(()=>{throw new HttpError(503,'Docker 隔离守护进程不可用，请确认容器运行环境已启动');});
+    if(daemonId!==base.daemonId)throw new HttpError(409,'Docker 守护进程身份已变化，请重新运行 node scripts/run-agy-owner-login.mjs --prepare');
+    await cli.checkImage(base.imageId).catch(()=>{throw new HttpError(409,'已审核 AGY 隔离镜像不可用，请检查镜像配置');});
+    const volume=reviewedNativeAuthVolume('agy',cur.id,cur.profileId);
+    const probeProfiles=[base.protocol.probeVolumeProfile,base.metadata[0].probeVolumeProfile,base.metadata[1].probeVolumeProfile];
+    if(probeProfiles.includes(volume.profile))throw new HttpError(409,'隔离凭据卷标识与历史探针冲突');
+    const existing=await cli.command(['volume','ls','--filter','name=^'+volume.name+'$','--format','{{.Name}}']);
+    if(!existing){
+      await cli.command(['volume','create','--driver','local','--label','kith.native.profile='+volume.profile,'--label','kith.native.provider='+volume.providerId,volume.name]);
+      await cli.command(['run','--rm','--network=none','--read-only','--cap-drop=ALL','--cap-add=CHOWN','--security-opt=no-new-privileges=true','--user=0:0','--mount','type=volume,src='+volume.name+',dst=/home/kith/native-auth,volume-nocopy','--entrypoint=/usr/bin/chown','sha256:'+base.imageId,'65532:65532','/home/kith/native-auth']);
+    }
+    await cli.checkAuthVolume(volume);
+    const attached=await cli.command(['container','ls','--all','--filter','volume='+volume.name,'--format','{{.ID}}']);
+    if(attached)throw new HttpError(409,'该账号隔离卷正被容器占用，请待其完全停止后重试');
+    const review:AgyReviewedOwnerLogin={
+      platform:base.platform,imageId:base.imageId,baseImageId:base.baseImageId,artifactSha256:base.artifactSha256,
+      buildManifestDigest:base.buildManifestDigest,daemonId:base.daemonId,reviewDigest:base.reviewDigest,
+      protocol:base.protocol,metadata:base.metadata,connectionId:cur.id,connectionRevision:cur.revision,
+      ...(cur.profileId!==undefined?{profileId:cur.profileId}:{}),freshVolumeProfile:volume.profile,
+    };
+    if(!agyOwnerLoginScope(review,cur.proxyUrl))throw new HttpError(500,'隔离登录审查作用域校验失败');
+    const dir=join(this.workspace,'agy-qualification-reviews');
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    const target=join(dir,`${cur.id}.json`),tmp=`${target}.${randomUUID()}.tmp`;
+    try{
+      writeFileSync(tmp,JSON.stringify(review,null,2)+'\n',{flag:'wx',mode:0o600,flush:true});
+      renameSync(tmp,target);
+      chmodSync(target,0o600);
+    }finally{rmSync(tmp,{force:true});}
+    return {ready:true,connectionId:cur.id,volumeName:volume.name,volumeProfile:volume.profile};
+  }
   async start(connectionId:string):Promise<AgyWebLoginFlow>{
     if(this.active)throw new HttpError(409,'已有进行中的隔离登录会话，请先完成或取消');
-    const review=this.loadReview(),cur=this.currentConnection(connectionId);
+    const review=this.loadReview(connectionId),cur=this.currentConnection(connectionId);
     const scope=review&&cur?agyOwnerLoginScope(review,cur.proxyUrl):null;
     if(!review||!cur||!scope||review.connectionId!==cur.id||review.connectionRevision!==cur.revision||review.profileId!==cur.profileId)
       throw new HttpError(400,'当前连接尚未完成隔离登录前置审查，请先执行准备校验');

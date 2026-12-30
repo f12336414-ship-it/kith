@@ -48,6 +48,9 @@ export class GoalNativeProviderRegistry {
       if(image)this.images.set(d.preset,image);
     }
   }
+  imageId(preset:AcpPreset):string|undefined{
+    return this.images.get(preset);
+  }
   adapter(preset:string):GoalNativeAdapterStatus{
     const d=descriptors.find(d=>d.preset===preset);
     if(!d)return result('unsupported','该原生 ACP 尚无已审核隔离适配器；历史连接保留。');

@@ -52,7 +52,7 @@ for(const scenario of cases)test('actual paired Goal route preserves '+scenario.
   const expectLane=(lane,pin)=>{const m=context.models[lane];assert.equal(m.configured,false);assert.equal(m.blocked,true);assert.equal(m.native.adapter,'image_required');assert.equal(m.modelPin,pin);};
   expectLane('task','fixed');if(scenario.pin)expectLane('chat',scenario.pin);
   assert.equal(ss.authStatus.authorized,false);
-  for(const defaults of [{...saved.defaults,chat:{connectionId:agy.id,model:agy.models[1]}},{...saved.defaults,task:{...newChoice,model:'not-in-saved-list'}},{...saved.defaults,task:null},{...saved.defaults,task:newChoice,chatFallbacks:[newChoice]}]){
+  for(const defaults of [{...saved.defaults,chat:{connectionId:agy.id,model:agy.models[1]}},{...saved.defaults,task:{...newChoice,model:'not-in-saved-list'}},{...saved.defaults,task:null},{...saved.defaults,task:newChoice,chatFallbacks:[{connectionId:agy.id,model:agy.models[1]}]}]){
     assert.equal((await put(route(defaults))).status,400);assert.deepEqual(current(),saved);
   }
   assert.equal((await put(route({...saved.defaults,task:newChoice},{old:{task:newChoice}}))).status,400);

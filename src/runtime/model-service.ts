@@ -122,10 +122,17 @@ export class ModelService {
   }
 
   edit(body: unknown) {
-    const { revision, id, name, maxTasks } = parse(editRequest, body);
+    const { revision, id, name, maxTasks, models: nextModels } = parse(editRequest, body);
     const models = this.load(revision);
     const item = models.connections.find(c => c.id === id);
     if (!item) throw new Error('连接不存在');
+    if (nextModels !== undefined) {
+      const unique = [...new Set(nextModels)];
+      if (findConnectionReferences(models, id).some(r => r.model && !unique.includes(r.model))) {
+        throw new Error('请先改派当前使用的模型（含备用分配）');
+      }
+      item.models = unique;
+    }
     Object.assign(item, { name, maxTasks });
     assertUnique(models, item);
     const result = this.commit(models);

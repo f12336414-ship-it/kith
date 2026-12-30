@@ -41,8 +41,8 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const executionImageId=process.env.KITH_GOAL_ACP_IMAGE_ID?.replace(/^sha256:/,'');
   if(executionImageId&&!/^[a-f0-9]{64}$/.test(executionImageId))throw Error('Invalid reviewed ACP image identity');
   const nativeProviders=new GoalNativeProviderRegistry(process.env);
-  const selectModel=(lane:'chat'|'task')=>{
-    const config=settings.get(),pin=resolveModel(config.models,lane),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
+  const resolveChoiceConfig=(config:ReturnType<typeof settings.get>,lane:'chat'|'task',choice?:{connectionId:string;model:string})=>{
+    const pin=resolveModel(config.models,lane,undefined,choice),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
     if(!target)throw Error('Pinned model connection unavailable');
     if(target.kind==='acp'){
       const native=nativeProviders.profile(target,config.network.proxyUrl);
@@ -54,6 +54,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     if(target.requiredTransport==='acp-api'&&!compatible)throw Error('Required isolated ACP API transport unavailable');
     return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks),executionImageId:compatible?executionImageId:undefined,executionKind:compatible?'acp-api' as const:'api' as const,...(compatible&&executionImageId?{sandboxProfile:dockerSandboxProfileRef({kind:'acp-api',imageId:executionImageId}),sandboxRequirement:'isolated_environment' as const}:{})};
   };
+  const selectModel=(lane:'chat'|'task')=>resolveChoiceConfig(settings.get(),lane);
   const dockerProfiles=():DockerSandboxProfile[]=>{
     const profiles:DockerSandboxProfile[]=executionImageId?[{kind:'acp-api',imageId:executionImageId}]:[];
     const config=settings.get();
@@ -63,6 +64,22 @@ export async function startGoalApplication(workspace:string,webDir:string){
     const models=settings.get().models,task=models.connections.find(c=>c.id===models.defaults.task?.connectionId);
     return selectModel(models.defaults.chat||task?.kind==='api'&&task.requiredTransport==='acp-api'?'chat':'task');
   };
+  const modelCandidates=(lane:'chat'|'task')=>{
+    const config=settings.get(),models=config.models;
+    const effectiveLane=lane==='chat'&&!models.defaults.chat&&models.connections.find(c=>c.id===models.defaults.task?.connectionId)?.kind!=='api'?'task':lane;
+    const primary=lane==='chat'?mainModel():model();
+    const out=[primary];
+    if(models.defaults.autoFallbackOnQuota!==true)return out;
+    const rawFallbacks=(lane==='chat'?(models.defaults.chatFallbacks??(effectiveLane==='task'?models.defaults.taskFallbacks:undefined)):models.defaults.taskFallbacks)??[];
+    const seen=new Set([`${primary.pin.connectionId}:${primary.pin.model}`]);
+    for(const fb of rawFallbacks){
+      const k=`${fb.connectionId}:${fb.model}`;
+      if(seen.has(k))continue;
+      try{out.push(resolveChoiceConfig(config,lane,fb));seen.add(k);}catch{}
+    }
+    return out;
+  };
+  const autoFallbackOnQuota=()=>settings.get().models.defaults.autoFallbackOnQuota===true;
   const modelCapacity=()=>{
     const config=settings.get();
     return {revision:config.models.revision,connections:config.models.connections.filter(c=>c.kind==='api'?safeGoalApiEndpoint(c)&&(c.requiredTransport!=='acp-api'||!!executionImageId&&isGoalAcpApiProvider(c.provider)):c.models.length>0&&!!nativeProviders.profile(c,config.network.proxyUrl)).map(c=>({connectionId:c.id,connectionVersion:c.version,capacity:c.kind==='acp'?1:Math.min(7,c.maxTasks)}))};
@@ -76,9 +93,11 @@ export async function startGoalApplication(workspace:string,webDir:string){
   };
   const modelStatus=(lane:'chat'|'task')=>{
     try{
-      const m=lane==='chat'?mainModel():model(),config=settings.get();
+      const sel=host.activeLaneSelection(lane);
+      const m=sel?.active??(lane==='chat'?mainModel():model()),config=settings.get();
       const target=config.models.connections.find(c=>c.id===m.pin.connectionId&&c.version===m.pin.version);
       if(!target)return {configured:false,label:'',status:'模型连接已失效'};
+      const failoverNote=sel?.failoverActive?`（已自动切换至备用账号：${target.name}${sel.primaryCooldown?`，主账号冷却至 ${new Date(sel.primaryCooldown.untilAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}`:''}）`:'';
       const native=target.kind==='acp'?nativeProviders.connectionStatus(target,config.network.proxyUrl):undefined;
       const nativeFields=native?{native,modelPin:'fixed' as const}:{};
       const blocked=host.policyBlocked(lane);
@@ -87,13 +106,13 @@ export async function startGoalApplication(workspace:string,webDir:string){
         const health=host.providerStatus(lane);
         const prof=!health&&native?.adapter==='configured'?nativeProviders.profile(target,config.network.proxyUrl):null;
         const verified=!!prof&&controlPlaneRead.nativeExecutionVerified(prof.config.imageId,prof.config.volume.profile,target.id);
-        const detail=verified?'已核实原生 '+target.acp.preset.toUpperCase()+' 隔离执行与登录。':native!.detail;
+        const detail=(verified?'已核实原生 '+target.acp.preset.toUpperCase()+' 隔离执行与登录。':native!.detail)+failoverNote;
         const projected=verified?{...native!,login:'verified' as const,model:'verified' as const,detail}:native!;
         return {configured:true,label:target.name,status:health?health.retryAt>Date.now()?'原生隔离或登录待恢复：'+health.reason:'原生连接等待重新核实':detail,blocked:!!health,retryAt:health?.retryAt,native:projected,modelPin:'fixed' as const};
       }
       if(!target.secretName&&!(target.provider==='openai-compatible'&&isLocalModelUrl(target.baseUrl))||target.secretName&&!secrets.modelKeys.get(target.secretName))return {configured:false,label:target.name,status:'模型凭据缺失'};
       const health=host.providerStatus(lane);
-      return {configured:true,label:target.name,status:health?'执行环境待恢复：'+health.reason:m.sandboxProfile?'已配置 '+m.sandboxProfile.backendId+' 隔离后端，运行时核实':'已配置，运行时核实连接',blocked:!!health,retryAt:health?.retryAt};
+      return {configured:true,label:target.name,status:(health?'执行环境待恢复：'+health.reason:m.sandboxProfile?'已配置 '+m.sandboxProfile.backendId+' 隔离后端，运行时核实':'已配置，运行时核实连接')+failoverNote,blocked:!!health,retryAt:health?.retryAt};
     }catch{
       const config=settings.get(),models=config.models;
       const choice=lane==='chat'?models.defaults.chat??models.defaults.task:models.defaults.task,target=models.connections.find(c=>c.id===choice?.connectionId);
@@ -196,7 +215,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   let emailIdentities:SqliteGoalEmailIdentities|undefined;
   const emailPool=new GoalEmailPool(()=>(settings.get().emails??[]).filter(a=>emailIdentities?.matches(a)),key=>secrets.get(key),emailService);
   const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
-  const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,csdnWriteProfiles:configuredCsdnWriteProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
+  const host=createGoalRuntimeHost({workspace,model,mainModel,modelCandidates,autoFallbackOnQuota,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,csdnWriteProfiles:configuredCsdnWriteProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
   const controlPlaneRead=createGoalControlPlaneReader(host.db,workspace);
   const goalRouteOptions:Parameters<typeof createGoalRuntimeRoutes>[0]={
     port:host.port,

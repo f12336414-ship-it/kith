@@ -1,5 +1,5 @@
 import {GoalModelOutputError,readArtifactOutput} from '../domain/goals/goal-model-output.js';
-import {classifyZeroUsageOutputError,GoalUpstreamProviderError} from './goal-model-coordinator.js';
+import {classifyZeroUsageOutputError,detectZeroUsageUpstreamError,GoalUpstreamProviderError} from './goal-model-coordinator.js';
 import {deriveEvidenceRequirements,formatBusinessDate} from '../domain/goals/goal-recovery-policy.js';
 import {isNativeExecutionKind} from '../contracts/goal-native-provider.js';
 import {goalProviderBlocker,type GoalProviderBlocker} from '../contracts/goal-provider-health.js';
@@ -23,6 +23,7 @@ interface Options{
   prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void,onScope:(id:string)=>void,onCollaboration:(r:GoalCollaborationRequest)=>void):Promise<GoalPreparedExecution>;
   incident?(e:GoalFaultEvidence):void;
   providerUnavailable?(claim:GoalClaim,reason:GoalProviderBlocker):void;
+  quotaExhausted?(claim:GoalClaim,err:GoalUpstreamProviderError):boolean;
   sanitize?(text:string):string;
   now?:()=>number;
 }
@@ -59,16 +60,18 @@ export class GoalExecutionSupervisor{
     const {port}=this.d,{attempt:a,task:t}=claim,now=this.d.now??Date.now;
     const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal]);
     let providerBlocked=false;
+    let quotaFailover=false;
     let phase:'prepare'|'prompt'|'validate'|'stop'='prepare';
     const incident=(code:string,error:unknown)=>{try{
       const reason=isNativeExecutionKind(claim.worker.executionKind)||claim.worker.executionKind==='acp-api'?goalProviderBlocker(error):null;
       if(reason){providerBlocked=true;this.d.providerUnavailable?.(claim,reason);}
       const isUpstream=error instanceof GoalUpstreamProviderError;
+      if(isUpstream&&error.kind==='quota'&&this.d.quotaExhausted?.(claim,error)===true)quotaFailover=true;
       this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'||isUpstream?'environment':phase==='prompt'||error instanceof GoalModelOutputError?'model':'unknown',code:reason??(isUpstream?'goal_provider_quota_or_transient':error instanceof GoalModelOutputError?'goal_worker_output_invalid':code),detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
     }catch{}};
     let prep:GoalPreparedExecution|undefined,pending:{id:string;scope:boolean}|{collaboration:GoalCollaborationRequest}|undefined,observed=false,stopped=false,interrupted=false,authorizationStopped=false;
     const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000)){authorizationStopped=port.executionScopeValid?.(t.id,now())===false;controller.abort();}},5000).unref();
-    const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted||authorizationStopped||providerBlocked);}};
+    const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted||authorizationStopped||providerBlocked||quotaFailover);}};
     try{
       prep=await this.d.prepare(claim,bounded,id=>{pending??={id,scope:false};queueMicrotask(()=>controller.abort());},id=>{pending??={id,scope:true};queueMicrotask(()=>controller.abort());},r=>{pending??={collaboration:r};queueMicrotask(()=>controller.abort());});
       bounded.throwIfAborted();
@@ -94,9 +97,13 @@ export class GoalExecutionSupervisor{
       }
       phase='validate';
       if(!result||bounded.aborted||!['stop','end_turn'].includes(result.stopReason)||!result.text.trim())throw Error('Incomplete Worker result');
+      if(result.toolCalls===0){
+        const upstream=detectZeroUsageUpstreamError(result,this.d.sanitize,prep.provider.pin);
+        if(upstream)throw upstream;
+      }
       if(t.outputs?.length){
         try{readArtifactOutput(result.text,t.outputs);}
-        catch(parseError){classifyZeroUsageOutputError(result,parseError,this.d.sanitize);}
+        catch(parseError){classifyZeroUsageOutputError(result,parseError,this.d.sanitize,prep.provider.pin);}
       }
       // One host transaction commits the entire declared output set with its observation and lease fence.
       observed=port.observe(a.id,a.leaseToken,result.text,now());

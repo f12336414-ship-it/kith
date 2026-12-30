@@ -53,7 +53,7 @@ import {GoalAuthorityService} from '../runtime/goal-authority-service.js';
 import {GoalRuntimeScheduler} from '../runtime/goal-runtime-scheduler.js';
 import {buildRepairContextText,visibleTaskReceipts,type VisibleTaskReceiptInput} from '../runtime/goal-task-resume-context.js';
 import {GoalExecutionSupervisor} from '../runtime/goal-execution-supervisor.js';
-import {GoalModelCoordinator} from '../runtime/goal-model-coordinator.js';
+import {GoalModelCoordinator,type GoalUpstreamProviderError} from '../runtime/goal-model-coordinator.js';
 import {bindGoalTool,createToolProgressTracker,filterToolsForRecovery} from '../runtime/goal-tool-boundary.js';
 import {redactSecrets} from '../kernel/dlp.js';
 import {GoalBudgetExceededError,COORDINATOR_MODEL_LIMITS,workerLimitsForRecovery,type GoalBudgetScope} from '../contracts/goal-budget.js';
@@ -67,6 +67,8 @@ export type {ReviewedGoalBlueprint} from './goal-worker-catalog.js';
 interface Options{
   workspace:string;model():GoalConfiguredModel;
   mainModel?():ReturnType<Options['model']>;
+  modelCandidates?(lane:'chat'|'task'):readonly GoalConfiguredModel[];
+  autoFallbackOnQuota?():boolean;
   modelCapacity?():{revision:number;connections:readonly {connectionId:string;connectionVersion:number;capacity:number}[]};
   sandboxBackends?(d:{db:ReturnType<typeof openGoalDatabase>;scopeActive(a:GoalAttempt,time:number):boolean;now:()=>number}):ReturnType<typeof createGoalSandboxBackends>;
   openModel(pin:ModelPin):GoalProviderSession;
@@ -127,7 +129,15 @@ export function createGoalRuntimeHost(o:Options){
       return true;
     };
     ensureAcpPromptSucceededColumns(db);
-    const {modelConfig,auxiliaryConfig,policyBlocked}=createGoalSandboxModelSelection(o,new SqliteGoalSandboxPolicy(db,now));
+    const {modelConfig,auxiliaryConfig,laneCandidates,policyBlocked}=createGoalSandboxModelSelection(o,new SqliteGoalSandboxPolicy(db,now));
+    const selectLaneModel=(lane:'chat'|'task',requireSlot=false):GoalConfiguredModel=>{
+      const list=laneCandidates(lane);
+      if(!o.autoFallbackOnQuota?.()||list.length<=1)return list[0];
+      const tNow=now();
+      const healthy=(c:GoalConfiguredModel)=>providerHealth.available(c,tNow)&&!providerHealth.quotaCooldown(c.pin,tNow);
+      return (requireSlot?list.find(c=>healthy(c)&&slots.available(c.pin)):undefined)??list.find(healthy)??list[0];
+    };
+    const activeTaskModel=()=>selectLaneModel('task');
     const auxActive=(id:string)=>sandbox.ownerActive({scope:'auxiliary',id});
     slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));
     const browserJournal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),browserReader=new GoalBrowserReader(browserJournal,now),csdnWriter=new GoalCsdnWriter(browserJournal,now);
@@ -143,18 +153,30 @@ export function createGoalRuntimeHost(o:Options){
       cleanup=Promise.allSettled([sandbox.sweep(),...browserJournal.cleanupCandidates().map(r=>browserReader.stop(r.id)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));}).finally(()=>{cleanup=undefined;});
     }
     const pendingProviderStops=new Map<string,()=>Promise<{confirmed:boolean;evidence:string}>>();
-    const catalog=createGoalWorkerCatalog({...o,model:modelConfig},{port,kernel,skills,pool,browserReader,csdnWriter,now,harnessVersion}),{refresh,scoped,ensureWorker}=catalog;
+    const catalog=createGoalWorkerCatalog({...o,model:activeTaskModel},{port,kernel,skills,pool,browserReader,csdnWriter,now,harnessVersion}),{refresh,scoped,ensureWorker}=catalog;
     const reconcile=new GoalActionReconciler(new SqliteGoalActionReconciliation(db,(a,p,n)=>port.settleReconciliation(a,p,n)),a=>{
       if(!port.unknownActionScope(a,now()))return null;
       const worker=port.workerVersion(a.workerId,a.workerRevision);
       return catalog.current().flatMap(b=>b.tools).find(t=>t.binding.id===a.operation.adapterId&&worker?.capabilities.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)&&!!t.reconcileEffect&&t.matchesEffect?.(a.operation)===true)??null;
     },now);
     const auxiliaryStops=new Map<string,GoalProviderSession>();
-    function modelAvailable(){try{const c=auxiliaryConfig();return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
-    function canExecute(){try{return providerHealth.available(modelConfig(),now());}catch{return false;}}
-    function mainAvailable(){try{const c=auxiliaryConfig(true);return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
+    function modelAvailable(){try{const c=selectLaneModel('task',true);return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
+    function canExecute(){try{return providerHealth.available(selectLaneModel('task'),now());}catch{return false;}}
+    function mainAvailable(){try{const c=selectLaneModel('chat',true);return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
+    function handleQuotaExhausted(lane:'chat'|'task',err:GoalUpstreamProviderError):boolean{
+      const tNow=now();
+      let failedPin=err.pin;
+      if(!failedPin){try{failedPin=selectLaneModel(lane).pin;}catch{return false;}}
+      providerHealth.markQuotaExhausted(failedPin,err.preview,tNow+err.cooldownMs,tNow);
+      refresh();
+      if(!o.autoFallbackOnQuota?.())return false;
+      try{
+        const next=selectLaneModel(lane);
+        return (next.pin.connectionId!==failedPin.connectionId||next.pin.model!==failedPin.model)&&!providerHealth.quotaCooldown(next.pin,tNow)&&providerHealth.available(next,tNow);
+      }catch{return false;}
+    }
     function openAux(kind:'main'|'planner'|'verifier'|'evaluator',scope?:GoalBudgetScope):GoalProviderSession{
-      const config=auxiliaryConfig(kind==='main'),pin=config.pin,id=providerHealth.available(config,now())?slots.reserve(pin,kind,now()):null;
+      const config=selectLaneModel(kind==='main'?'chat':'task',true),pin=config.pin,id=providerHealth.available(config,now())?slots.reserve(pin,kind,now()):null;
       if(!id)throw Error('Shared model capacity exhausted');
       if(kind!=='main'&&kind!=='evaluator'&&(!scope||!port.budgets.reserve(scope,id,kind,COORDINATOR_MODEL_LIMITS.steps,COORDINATOR_MODEL_LIMITS.outputTokens,now()))){slots.release(id);throw new GoalBudgetExceededError();}
       let provider:GoalProviderSession;
@@ -207,7 +229,7 @@ export function createGoalRuntimeHost(o:Options){
       hasUnknownEffect:i=>i.task?taskEffectSummary(i.task.id).hasUnknown:false,
       sanitize:redactSecrets,
       evidence:i=>i.claim.subject==='task'&&i.task&&i.attempt?evidence.task(i.task.id,i.attempt.id):i.claim.subject==='run'?evidence.run(i.run.id):null});
-    const execution=new GoalExecutionSupervisor({port,now,sanitize:redactSecrets,providerUnavailable:(claim,reason)=>{if(claim.worker.modelPin)providerHealth.block({pin:claim.worker.modelPin,executionKind:claim.worker.executionKind,executionImageId:claim.worker.executionImageId,sandboxProfile:claim.worker.sandboxProfile},reason,now());port.budgets.releaseUnstarted(claim.attempt.id);},incident:e=>{incidents.report(e);},async prepare(claim,signal,pending,scopePending,collaborationPending){
+    const execution=new GoalExecutionSupervisor({port,now,sanitize:redactSecrets,quotaExhausted:(_claim,err)=>handleQuotaExhausted('task',err),providerUnavailable:(claim,reason)=>{if(claim.worker.modelPin)providerHealth.block({pin:claim.worker.modelPin,executionKind:claim.worker.executionKind,executionImageId:claim.worker.executionImageId,sandboxProfile:claim.worker.sandboxProfile},reason,now());port.budgets.releaseUnstarted(claim.attempt.id);},incident:e=>{incidents.report(e);},async prepare(claim,signal,pending,scopePending,collaborationPending){
       const {attempt,task,worker}=claim,run=port.getRun(task.runId);
       if(!run||!worker.modelPin||signal.aborted)throw Error('Pinned Worker unavailable');
       const b=catalog.resolveWorker(worker);
@@ -228,7 +250,7 @@ export function createGoalRuntimeHost(o:Options){
       if(!resource)throw Error('Attempt resource admission denied');
       let provider:GoalProviderSession;
       try{
-        const c=modelConfig();
+        const c=activeTaskModel();
         if(!sameSandboxProfile(c.sandboxProfile,worker.sandboxProfile)||c.sandboxRequirement!==worker.sandboxRequirement||c.executionKind!==worker.executionKind)throw Error('Pinned Worker sandbox changed');
         const selected={...c,pin:worker.modelPin};
         provider=selected.executionKind&&selected.executionKind!=='api'?openGoalSandboxSession(sandbox,selected,{scope:'attempt',...attempt},()=>scopeActive(attempt,now()),o.acpConnection):o.openModel(worker.modelPin);
@@ -344,7 +366,7 @@ export function createGoalRuntimeHost(o:Options){
     function sharedChatWaiting(){
       if(!chatStore.hasPending(now()))return false;
       try{
-        const chatCfg=auxiliaryConfig(true),taskCfg=modelConfig();
+        const chatCfg=selectLaneModel('chat'),taskCfg=selectLaneModel('task');
         return chatCfg.pin.connectionId===taskCfg.pin.connectionId&&providerHealth.available(chatCfg,now());
       }catch{return false;}
     }
@@ -370,7 +392,7 @@ export function createGoalRuntimeHost(o:Options){
     ];
     const knownCapabilities=()=>[...new Set(catalog.current().flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))];
     const legacyHistory=new SqliteGoalLegacyHistory(db,redactSecrets),legacyReview=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:id=>legacyHistory.goal(id),open:()=>openAux('main'),capabilities:knownCapabilities,resources:knownResources,revise:(g,r)=>kernel.reviseGoal(g,r),sanitize:redactSecrets,now});
-    const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),verifications:runId=>store.verificationStatus(runId),authorization:id=>port.root(id),nextDue:(g,r,t)=>store.cursor(g,r,t),onError:o.onError,port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),reviseGoal:(g,r)=>kernel.reviseGoal(g,r),requestSchedule:(g,r,n)=>kernel.requestSchedule(g,r,n),
+    const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),verifications:runId=>store.verificationStatus(runId),authorization:id=>port.root(id),nextDue:(g,r,t)=>store.cursor(g,r,t),onError:o.onError,onQuotaExhausted:err=>handleQuotaExhausted('chat',err),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),reviseGoal:(g,r)=>kernel.reviseGoal(g,r),requestSchedule:(g,r,n)=>kernel.requestSchedule(g,r,n),
       knownCapabilities,persona:o.persona,sanitize:redactSecrets,now});
     let kickEvents=()=>{};
     function goalEventScoped(goalId:string,revision:number,triggerId:string){
@@ -388,7 +410,7 @@ export function createGoalRuntimeHost(o:Options){
       return port.requestTaskRecovery({...req,progressFingerprint} as RecoveryRequest,atMs);
     };
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,shouldYield:sharedChatWaiting,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verifyDetailed(i),
-      requestRecovery,taskEffectSummary,taskEvidenceSnapshot,authorizedReadCapabilities,kickReconcile:()=>reconcile.kick(),autoCollectEnabled:true,
+      requestRecovery,taskEffectSummary,taskEvidenceSnapshot,authorizedReadCapabilities,kickReconcile:()=>reconcile.kick(),onQuotaExhausted:(_lane,err)=>handleQuotaExhausted('task',err),autoCollectEnabled:true,
       recoverStopped:async a=>{
         const local=pendingProviderStops.get(a.id);
         if(local&&!(await local()).confirmed)return null;
@@ -453,8 +475,25 @@ export function createGoalRuntimeHost(o:Options){
         return {...s,currentProfile:p&&profile?{decision:p.decision,reason:p.reason,at:p.at,usable:catalog.current().some(b=>b.bindings.skills.some(x=>x.id===s.manifest.id&&x.version===s.manifest.version))}:null};
       });
     }
-    const providerStatus=(lane:'chat'|'task')=>{try{return providerHealth.status(lane==='chat'?auxiliaryConfig(true):modelConfig());}catch{return null;}};
-    const retryProvider=(lane:'chat'|'task')=>{try{providerHealth.clear(lane==='chat'?auxiliaryConfig(true):modelConfig());return true;}catch{return false;}};
+    const providerStatus=(lane:'chat'|'task')=>{try{return providerHealth.status(selectLaneModel(lane));}catch{return null;}};
+    const activeLaneSelection=(lane:'chat'|'task')=>{
+      try{
+        const primary=lane==='chat'?auxiliaryConfig(true):modelConfig();
+        const active=selectLaneModel(lane);
+        const primaryCooldown=providerHealth.quotaCooldown(primary.pin,now());
+        return {primary,active,failoverActive:active.pin.connectionId!==primary.pin.connectionId||active.pin.model!==primary.pin.model,primaryCooldown};
+      }catch{return null;}
+    };
+    const retryProvider=(lane:'chat'|'task')=>{
+      try{
+        for(const c of laneCandidates(lane)){
+          providerHealth.clear(c);
+          providerHealth.clearQuotaCooldown(c.pin.connectionId,c.pin.model);
+        }
+        refresh();
+        return true;
+      }catch{return false;}
+    };
     refresh();
     let closed=false;
     const recoverTask=(req:RecoveryRequest,atMs?:number)=>requestRecovery(req,atMs??now());
@@ -462,7 +501,7 @@ export function createGoalRuntimeHost(o:Options){
     const verificationHistory=(runId:string):readonly VerificationHistoryEntry[]=>store.verificationHistory(runId);
     const recoveryHistory=(taskId:string):readonly RecoveryRecord[]=>port.recoveryHistory(taskId);
     const taskHasExternalEffects=(taskId:string):boolean=>port.taskHasExternalEffects(taskId);
-    return {db,port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,recoverTask,resolveHumanReview,verificationHistory,recoveryHistory,taskHasExternalEffects,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+    return {db,port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,activeLaneSelection,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,recoverTask,resolveHumanReview,verificationHistory,recoveryHistory,taskHasExternalEffects,start(){if(closed)throw Error('Runtime closed');scheduler.start();
       chat.start();memory.start();
       events.start();},async close(){if(closed)return;closed=true;
       try{await chat.dispose();

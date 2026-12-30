@@ -38,6 +38,7 @@ export interface ModelAssignment {
   task?: ModelChoice;
   chatFallbacks?: ModelChoice[];
   taskFallbacks?: ModelChoice[];
+  autoFallbackOnQuota?: boolean;
 }
 
 export type ModelConnection = {
