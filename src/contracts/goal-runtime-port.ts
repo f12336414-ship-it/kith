@@ -1,6 +1,7 @@
 import type {GoalAttempt,GoalClaim,GoalDefinition,GoalOccurrence,GoalRecord,GoalRunSnapshot,GoalRuntimeEvent,GoalTaskSnapshot,GoalTaskSpec} from './goal-runtime-types.js';
 import type {GoalCollaborationRequest} from './goal-collaboration.js';
 import type {GoalWorkerRegistration,GoalWorkerState} from './goal-capability-types.js';
+import type {RecoveryRecord,RecoveryRequest,VerificationHistoryEntry} from './goal-scheduling-types.js';
 export interface GoalRuntimePort{
   createGoal(goal:GoalDefinition):void;reviseGoal(goal:GoalDefinition,revision:number):number|null;getGoal(id:string):GoalRecord|null;listGoals():readonly GoalRecord[];
   requestSchedule?(goal:GoalDefinition,revision:number,now:number):boolean;
@@ -31,6 +32,12 @@ export interface GoalRuntimePort{
   readDeclaredInput(id:string,lease:string,taskKey:string,artifactKey:string,now:number):{id:string;content:string;digest:string}|null;
   confirmStopped(id:string,evidence:string,now:number):boolean;acceptTask(taskId:string,attemptId:string,evidence:string,now:number,verificationToken?:string):boolean;
   rejectTask(taskId:string,attemptId:string,evidence:string,now:number):boolean;acceptRun(id:string,evidence:string,now:number,verificationToken?:string):boolean;
+  requestTaskRecovery?(req:RecoveryRequest,now:number):{admitted:boolean;reason:string;record?:RecoveryRecord};
+  taskHasExternalEffects?(taskId:string):boolean;
+  verificationHistory?(runId:string):readonly VerificationHistoryEntry[];
+  recoveryHistory?(taskId:string):readonly RecoveryRecord[];
+  priorStagedArtifacts?(taskId:string,beforeAttempt:number):readonly {attemptId:string;attemptNumber:number;artifactKey:string;content:string;digest:string}[];
+  resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
   controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number):boolean;
   attempts(taskId:string):readonly GoalAttempt[];pendingStops(limit:number):readonly GoalAttempt[];
   latestEventSeq?():number;

@@ -1,6 +1,7 @@
 import {goalRuleMatches,type GoalAuthorizationRule,type VerifiedGoalOperation} from './goal-authority-types.js';
 import type {GoalBudgetPolicy} from './goal-budget.js';
 import type {GoalWorkerRegistration} from './goal-capability-types.js';
+import type {EvidenceRequirement,RecoveryMode,VerificationIssue} from './goal-execution-provider.js';
 export type GoalKind='once'|'recurring';
 export type GoalState='active'|'paused'|'completed'|'archived';
 export type GoalRunState='active'|'verifying'|'succeeded'|'failed'|'cancelled';
@@ -8,7 +9,7 @@ export type GoalRunMode='running'|'paused'|'cancelling';
 export type GoalTaskState='waiting'|'ready'|'running'|'verifying'|'succeeded'|'failed'|'cancelled';
 export type AttemptState='running'|'ended'|'interrupted'|'suspended';
 export type EffectRisk='read_only'|'possible_write';
-export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'authorization_missing'|'capability'|'provider'|'budget'|null;
+export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'authorization_missing'|'capability'|'provider'|'budget'|'human_review'|null;
 export type GoalTriggerTarget=Pick<GoalAuthorizationRule,'capability'|'target'|'targetMatch'>;
 export interface GoalTriggerScope{objective:string;acceptance:readonly string[];requiredCapabilities:readonly string[];authorizationTargets?:readonly GoalTriggerTarget[]}
 export type GoalTriggerSpec=
@@ -50,10 +51,14 @@ export interface GoalTaskSpec{
   key:string;objective:string;acceptance:readonly string[];capabilities:readonly string[];
   dependsOn:readonly string[];effectRisk:EffectRisk;maxAttempts:number;
   outputs?:readonly string[];inputs?:readonly {taskKey:string;artifactKey:string}[];
+  evidenceRequirements?:readonly EvidenceRequirement[];maxRecoveryRounds?:number;
 }
 export interface GoalTaskSnapshot extends GoalTaskSpec{
   id:string;runId:string;state:GoalTaskState;blocker:GoalBlocker;acceptedEvidence:string|null;
   attemptCount:number;failedAttempts:number;
+  recoveryCount?:number;recoveryMode?:RecoveryMode|null;repairFeedback?:string|null;
+  repairCapabilities?:readonly string[]|null;repairIssues?:readonly VerificationIssue[]|null;
+  progressFingerprint?:string|null;lastRecoveryKey?:string|null;
 }
 export interface GoalRunSnapshot{
   id:string;goalId:string;goalRevision:number;triggerKey:string;definition:GoalDefinition;
@@ -88,6 +93,10 @@ export type GoalTaskEvent=
  |{type:'effect_resolved';effect:'none'|'confirmed';cancel:boolean}
  |{type:'accepted';evidence:string}
  |{type:'rejected';evidence:string}
+ |{type:'recovery_requested';mode:'collect_evidence'|'revise_output';count:number;feedback:string;capabilities:readonly string[];issues:readonly VerificationIssue[];progressFingerprint:string|null;requestKey:string}
+ |{type:'recovery_blocked';reason:string}
+ |{type:'reconcile_requested'}
+ |{type:'human_review_required'}
  |{type:'cancelled'};
 export type GoalTaskReducer=(task:GoalTaskSnapshot,event:GoalTaskEvent)=>GoalTaskSnapshot;
 export interface GoalClaim {attempt:GoalAttempt;task:GoalTaskSnapshot;worker:GoalWorkerRegistration}

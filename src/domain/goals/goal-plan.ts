@@ -33,13 +33,26 @@ export function validateGoal(g:GoalDefinition){
   }
 }
 export function validateGoalPlan(tasks:readonly GoalTaskSpec[],max=32){
+  const evidenceKinds=['structured_data','screenshot','link_list','text_report','action_receipt','read_receipt','custom'];
+  const freshnessValues=['any','same_business_day','current_attempt'];
   if(!Array.isArray(tasks)||!tasks.length||tasks.length>max)throw Error('Invalid task count');
   const byKey=new Map<string,GoalTaskSpec>();
   for(const t of tasks){
     if(!id.test(t.key)||byKey.has(t.key)||!text(t.objective)||!list(t.acceptance,16,x=>text(x,1000))||!t.acceptance.length||
       !list(t.capabilities,16,x=>cap.test(x))||!t.capabilities.length||!list(t.dependsOn,32,x=>id.test(x))||
       !['read_only','possible_write'].includes(t.effectRisk)||!Number.isSafeInteger(t.maxAttempts)||t.maxAttempts<1||t.maxAttempts>3||
-      t.outputs&&!list(t.outputs,8,x=>id.test(x))||t.inputs&&(!Array.isArray(t.inputs)||t.inputs.length>16||new Set(t.inputs.map((i:{taskKey:string;artifactKey:string})=>i.taskKey+'\0'+i.artifactKey)).size!==t.inputs.length))throw Error('Invalid task spec');
+      t.outputs&&!list(t.outputs,8,x=>id.test(x))||t.inputs&&(!Array.isArray(t.inputs)||t.inputs.length>16||new Set(t.inputs.map((i:{taskKey:string;artifactKey:string})=>i.taskKey+'\0'+i.artifactKey)).size!==t.inputs.length)||
+      t.maxRecoveryRounds!==undefined&&(!Number.isSafeInteger(t.maxRecoveryRounds)||t.maxRecoveryRounds<0||t.maxRecoveryRounds>2))throw Error('Invalid task spec');
+    if(t.evidenceRequirements!==undefined){
+      const reqs=t.evidenceRequirements;
+      if(!Array.isArray(reqs)||reqs.length>16||new Set(reqs.map(r=>r?.id)).size!==reqs.length)throw Error('Invalid evidence requirements');
+      for(const r of reqs){
+        if(!r||!id.test(r.id)||!evidenceKinds.includes(r.kind)||!text(r.label,200)||typeof r.required!=='boolean'||
+          r.capability!==undefined&&!cap.test(r.capability)||r.freshness!==undefined&&!freshnessValues.includes(r.freshness)||
+          r.minItems!==undefined&&(!Number.isSafeInteger(r.minItems)||r.minItems<1||r.minItems>1000)||
+          r.hint!==undefined&&!text(r.hint,500))throw Error('Invalid evidence requirement');
+      }
+    }
     byKey.set(t.key,t);
   }
   const done=new Set<string>(),visiting=new Set<string>();
