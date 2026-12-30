@@ -8,8 +8,26 @@ export class SqliteGoalTransitions{
   }
   apply(t:GoalTaskSnapshot,e:GoalTaskEvent,now:number){
     const n=this.reduce(t,e);
-    const changes=this.db.prepare('UPDATE goal_tasks SET state=?,blocker=?,accepted_evidence=?,attempt_count=?,failed_attempts=? WHERE id=? AND state=? AND attempt_count=?')
-      .run(n.state,n.blocker,n.acceptedEvidence,n.attemptCount,n.failedAttempts,t.id,t.state,t.attemptCount).changes;
+    const changes=this.db.prepare(`UPDATE goal_tasks SET state=?,blocker=?,accepted_evidence=?,attempt_count=?,failed_attempts=?,
+      recovery_count=?,recovery_mode=?,repair_feedback=?,repair_capabilities_json=?,repair_issues_json=?,progress_fingerprint=?,last_recovery_key=?
+      WHERE id=? AND state=? AND attempt_count=?`)
+      .run(
+        n.state,
+        n.blocker,
+        n.acceptedEvidence,
+        n.attemptCount,
+        n.failedAttempts,
+        n.recoveryCount??0,
+        n.recoveryMode??null,
+        n.repairFeedback??null,
+        n.repairCapabilities?JSON.stringify(n.repairCapabilities):null,
+        n.repairIssues?JSON.stringify(n.repairIssues):null,
+        n.progressFingerprint??null,
+        n.lastRecoveryKey??null,
+        t.id,
+        t.state,
+        t.attemptCount,
+      ).changes;
     if(changes!==1)throw Error('Concurrent task transition');
     this.event(now,t.runId,t.id,'task.'+e.type,{state:n.state,blocker:n.blocker});
     return n;

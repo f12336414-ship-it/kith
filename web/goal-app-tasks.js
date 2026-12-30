@@ -1,6 +1,281 @@
 import { ICONS } from './icons.js';
 import { renderMarkdown } from './markdown.js';
-import { goalReasonText, scheduleText } from './goal-user-panels.js';
+import {
+  blockerText,
+  displayStatusText,
+  goalReasonText,
+  issueCodeText,
+  recoveryModeText,
+  scheduleText,
+} from './goal-user-panels.js';
+
+const RECOVERY_ACTION_LABELS = {
+  reverify: '重新验收',
+  collect_evidence: '补充证据',
+  revise_output: '修订成果',
+  reconcile_effect: '核实执行结果',
+  authorize: '补充授权',
+  stop: '停止任务',
+};
+
+const VERDICT_LABELS = {
+  accepted: '验收通过',
+  rejected: '验收未通过',
+  inconclusive: '证据不足',
+};
+
+const EFFECT_RESOLUTION_LABELS = {
+  confirmed: '外部结果已确认',
+  none: '无外部副作用',
+};
+
+const NON_BLOCKING_TASK_BLOCKERS = new Set(['dependencies', 'execution_stopping']);
+
+export function hasBlockedVerification(run) {
+  return Array.isArray(run?.verifications) && run.verifications.some((v) => v && v.state === 'blocked');
+}
+
+export function taskHasBlockedVerification(run, taskId) {
+  return Array.isArray(run?.verifications)
+    && run.verifications.some((v) => v && v.subject === 'task' && v.id === taskId && v.state === 'blocked');
+}
+
+export function isAutoRecoveringTask(task) {
+  if (task?.displayStatus?.code) return task.displayStatus.code === 'auto_recovering';
+  return (task?.recoveryMode === 'collect_evidence' || task?.recoveryMode === 'revise_output')
+    && (task?.state === 'running' || task?.state === 'ready');
+}
+
+export function deriveTaskDisplayStatus(task, run = null) {
+  const blockedVerif = run ? taskHasBlockedVerification(run, task?.id) : false;
+  if (task?.displayStatus?.code) {
+    if (task.displayStatus.code === 'verifying' && blockedVerif) {
+      return { ...task.displayStatus, code: 'pending_action', label: '验收待处理', needsUserAction: true };
+    }
+    return task.displayStatus;
+  }
+  switch (task?.state) {
+    case 'succeeded':
+      return { code: 'accepted', label: '已验收', reason: '', needsUserAction: false };
+    case 'cancelled':
+      return { code: 'cancelled', label: '已取消', reason: '', needsUserAction: false };
+    case 'failed':
+      return { code: 'failed', label: '失败', reason: '', needsUserAction: false };
+    case 'verifying':
+      return blockedVerif
+        ? { code: 'pending_action', label: '验收待处理', reason: '', needsUserAction: true }
+        : { code: 'verifying', label: '验收中', reason: '', needsUserAction: false };
+    case 'running':
+      if (isAutoRecoveringTask(task)) {
+        return {
+          code: 'auto_recovering',
+          label: task.recoveryMode === 'collect_evidence' ? '自动补证中' : '自动修订中',
+          reason: task.repairFeedback ?? '',
+          needsUserAction: false,
+        };
+      }
+      return { code: 'active_running', label: '执行中', reason: '', needsUserAction: false };
+    case 'ready':
+      if (isAutoRecoveringTask(task)) {
+        return {
+          code: 'auto_recovering',
+          label: task.recoveryMode === 'collect_evidence' ? '等待自动补证' : '等待自动修订',
+          reason: task.repairFeedback ?? '',
+          needsUserAction: false,
+        };
+      }
+      return { code: 'active_running', label: '待执行', reason: '', needsUserAction: false };
+    case 'waiting':
+      if (task.blocker === 'dependencies') return { code: 'active_running', label: '等待依赖', reason: '', needsUserAction: false };
+      if (task.blocker === 'execution_stopping') return { code: 'active_running', label: '正在停止', reason: '', needsUserAction: false };
+      return {
+        code: 'pending_action',
+        label: task.blocker ? blockerText(task.blocker) : '等待中',
+        reason: task.repairFeedback ?? '',
+        needsUserAction: true,
+      };
+    default:
+      return { code: 'active_running', label: displayStatusText(task?.state), reason: '', needsUserAction: false };
+  }
+}
+
+export function deriveRunDisplayStatus(run) {
+  if (!run) return { code: 'failed', label: '失败', reason: '', needsUserAction: false };
+  if (run.state === 'succeeded') return run.displayStatus?.code === 'accepted' ? run.displayStatus : { code: 'accepted', label: '已验收', reason: '', needsUserAction: false };
+  if (run.state === 'cancelled') return run.displayStatus?.code === 'cancelled' ? run.displayStatus : { code: 'cancelled', label: '已取消', reason: '', needsUserAction: false };
+  if (run.state === 'failed') return run.displayStatus?.code === 'failed' ? run.displayStatus : { code: 'failed', label: '失败', reason: '', needsUserAction: false };
+  if (run.mode === 'paused') return run.displayStatus?.code === 'paused' ? run.displayStatus : { code: 'paused', label: '已暂停', reason: '', needsUserAction: true };
+  const blockedVerif = hasBlockedVerification(run);
+  if (run.displayStatus?.code) {
+    if (blockedVerif && run.displayStatus.code !== 'pending_action') {
+      return { ...run.displayStatus, code: 'pending_action', label: '待处理', needsUserAction: true };
+    }
+    return run.displayStatus;
+  }
+  const taskStatuses = (run.tasks ?? []).map((t) => deriveTaskDisplayStatus(t, run));
+  if (blockedVerif || taskStatuses.some((s) => s.code === 'pending_action')) {
+    return { code: 'pending_action', label: '待处理', reason: '', needsUserAction: true };
+  }
+  if (taskStatuses.some((s) => s.code === 'auto_recovering')) {
+    return { code: 'auto_recovering', label: '自动修复中', reason: '', needsUserAction: false };
+  }
+  if (run.state === 'verifying' || (taskStatuses.some((s) => s.code === 'verifying') && !taskStatuses.some((s) => s.code === 'active_running'))) {
+    return { code: 'verifying', label: '验收中', reason: '', needsUserAction: false };
+  }
+  return { code: 'active_running', label: '执行中', reason: '', needsUserAction: false };
+}
+
+export function computeTaskMetrics(snapshot) {
+  const goals = snapshot?.goals ?? [];
+  const runs = snapshot?.runs ?? [];
+  const activeGoals = goals.filter((g) => g.state === 'active').length;
+  const pausedGoals = goals.filter((g) => g.state === 'paused').length;
+  const acceptedRuns = runs.filter((r) => Boolean(r.accepted)).length;
+  const runningRuns = runs.filter((r) => deriveRunDisplayStatus(r).code === 'active_running').length;
+  const autoRecoveringRuns = runs.filter((r) => matchesStateFilter(r, 'runs', 'auto_recovering')).length;
+  let pendingTasks = 0;
+  for (const r of runs) {
+    if (!['active', 'verifying'].includes(r.state) || r.mode === 'paused') continue;
+    let countedInRun = 0;
+    for (const t of r.tasks ?? []) {
+      const ds = deriveTaskDisplayStatus(t, r);
+      if (ds.code === 'pending_action' || t.blocker === 'human_review' || taskHasBlockedVerification(r, t.id)) {
+        pendingTasks++;
+        countedInRun++;
+      }
+    }
+    if (countedInRun === 0 && hasBlockedVerification(r)) {
+      pendingTasks++;
+    }
+  }
+  const pending = (snapshot?.approvals?.length ?? 0) + (snapshot?.scopeRequests?.length ?? 0) + pendingTasks;
+  return { activeGoals, runningRuns, autoRecoveringRuns, pending, pausedGoals, acceptedRuns };
+}
+
+function defaultEsc(s) {
+  return String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
+
+function renderEvidenceChecklistMarkup(t, ds, esc) {
+  const reqs = Array.isArray(t.evidenceRequirements) ? t.evidenceRequirements : [];
+  const issues = Array.isArray(t.repairIssues) ? t.repairIssues : [];
+  if (!reqs.length && !issues.length) return '';
+  const missingById = new Map();
+  const extraMissing = [];
+  const standaloneIssues = [];
+  for (const issue of issues) {
+    const missing = Array.isArray(issue?.missingEvidence) ? issue.missingEvidence : [];
+    if (!missing.length) {
+      standaloneIssues.push(issue);
+      continue;
+    }
+    for (const m of missing) {
+      if (m?.id && reqs.some((req) => req.id === m.id)) missingById.set(m.id, issue);
+      else extraMissing.push({ item: m, issue });
+    }
+  }
+  const rows = [];
+  const hasVerdictContext = issues.length > 0 || ds.code === 'accepted' || Boolean(t.accepted) || t.state === 'verifying';
+  for (const req of reqs) {
+    const miss = missingById.get(req.id);
+    if (miss) {
+      const detail = [issueCodeText(miss.code), miss.description].filter(Boolean).join(' · ');
+      rows.push(`<li class="run-evidence-item" data-met="false" data-req-id="${esc(req.id)}"><span class="run-evidence-mark" aria-hidden="true">✗</span><span><strong>${esc(req.label)}</strong>${detail ? `<span class="run-evidence-detail">${esc(detail)}</span>` : ''}</span></li>`);
+    } else if (hasVerdictContext) {
+      rows.push(`<li class="run-evidence-item" data-met="true" data-req-id="${esc(req.id)}"><span class="run-evidence-mark" aria-hidden="true">✓</span><span>${esc(req.label)}</span></li>`);
+    } else {
+      rows.push(`<li class="run-evidence-item" data-met="pending" data-req-id="${esc(req.id)}"><span class="run-evidence-mark" aria-hidden="true">·</span><span>${esc(req.label)}</span></li>`);
+    }
+  }
+  for (const { item, issue } of extraMissing) {
+    const detail = [issueCodeText(issue.code), issue.description].filter(Boolean).join(' · ');
+    rows.push(`<li class="run-evidence-item" data-met="false"><span class="run-evidence-mark" aria-hidden="true">✗</span><span><strong>${esc(item?.label ?? issueCodeText(issue.code))}</strong>${detail ? `<span class="run-evidence-detail">${esc(detail)}</span>` : ''}</span></li>`);
+  }
+  for (const issue of standaloneIssues) {
+    rows.push(`<li class="run-evidence-item" data-met="false"><span class="run-evidence-mark" aria-hidden="true">✗</span><span><strong>${esc(issueCodeText(issue.code))}</strong>${issue.description ? `<span class="run-evidence-detail">${esc(issue.description)}</span>` : ''}</span></li>`);
+  }
+  return rows.length ? `<ul class="run-evidence-list" aria-label="证据核验清单">${rows.join('')}</ul>` : '';
+}
+
+function renderTaskActionsMarkup(t, r, esc) {
+  if (!Array.isArray(t.availableActions)) return '';
+  const buttons = [];
+  const attemptId = t.latestAttemptId ?? '';
+  const isHumanReview = t.state === 'waiting' && t.blocker === 'human_review';
+  for (const action of t.availableActions) {
+    const label = RECOVERY_ACTION_LABELS[action];
+    if (!label) continue;
+    if (action === 'authorize') {
+      buttons.push(`<button type="button" class="btn btn-sm" data-authorize-goal="${esc(r.goalId)}">${esc(label)}</button>`);
+    } else if (action === 'stop') {
+      if (isHumanReview) {
+        buttons.push(`<button type="button" class="btn btn-sm" data-action="recover-task" data-task-id="${esc(t.id)}" data-attempt-id="${esc(attemptId)}" data-mode="cancel" data-human-review="true">${esc(label)}</button>`);
+      } else {
+        buttons.push(`<button type="button" class="btn btn-sm" data-action="run-cancel" data-id="${esc(r.id)}" data-revision="${esc(r.revision)}">${esc(label)}</button>`);
+      }
+    } else if (action === 'reverify' || action === 'collect_evidence' || action === 'revise_output' || action === 'reconcile_effect') {
+      buttons.push(`<button type="button" class="btn btn-sm" data-action="recover-task" data-task-id="${esc(t.id)}" data-attempt-id="${esc(attemptId)}" data-mode="${esc(action)}">${esc(label)}</button>`);
+    }
+  }
+  if (!buttons.length) return '';
+  return `<div class="run-step-actions">${buttons.join('')}</div><p class="meta run-recover-feedback" data-recover-feedback="${esc(t.id)}" hidden></p>`;
+}
+
+function renderTaskHistoryMarkup(t, r, esc) {
+  const recovery = Array.isArray(t.recoveryHistory) ? t.recoveryHistory : [];
+  const verifications = Array.isArray(r?.verificationHistory)
+    ? r.verificationHistory.filter((v) => v && v.subject === 'task' && v.subjectId === t.id)
+    : [];
+  if (!recovery.length && !verifications.length) return '';
+  const items = [];
+  for (const rec of recovery) {
+    items.push({
+      at: Number(rec.createdAt ?? 0),
+      html: `<li class="run-history-item" data-kind="recovery"><div class="run-history-head"><strong>${esc(recoveryModeText(rec.mode))}</strong><span class="task-meta-chip">${rec.source === 'manual' ? '手动触发' : '自动触发'}</span>${rec.createdAt ? `<span class="meta">${esc(formatDateTime(rec.createdAt))}</span>` : ''}</div><span class="run-history-reason">${esc(goalReasonText(rec.reason))}${rec.issues?.length ? ` · ${esc(rec.issues.map((i) => issueCodeText(i.code)).join('、'))}` : ''}</span></li>`,
+    });
+  }
+  for (const v of verifications) {
+    const verdict = Object.hasOwn(VERDICT_LABELS, v.verdict) ? VERDICT_LABELS[v.verdict] : v.verdict;
+    const issues = v.decision?.issues ?? [];
+    items.push({
+      at: Number(v.at ?? 0),
+      html: `<li class="run-history-item" data-kind="verification"><div class="run-history-head"><strong>${esc(verdict)}</strong><span class="task-meta-chip">独立验收</span>${v.at ? `<span class="meta">${esc(formatDateTime(v.at))}</span>` : ''}</div><span class="run-history-reason">${esc(goalReasonText(v.reason))}${issues.length ? ` · ${esc(issues.map((i) => issueCodeText(i.code)).join('、'))}` : ''}</span></li>`,
+    });
+  }
+  items.sort((a, b) => b.at - a.at);
+  return `<details class="run-history-details"><summary>修复与验收记录（${items.length}）</summary><ul class="run-history-list">${items.map((x) => x.html).join('')}</ul></details>`;
+}
+
+/** Build structured step progress, repair badges, evidence checklist, actions, and history HTML for a task. */
+export function buildTaskRecoveryMarkup(t, r, opts = {}) {
+  const esc = opts.esc ?? defaultEsc;
+  const taskIndex = Number.isInteger(opts.taskIndex) ? opts.taskIndex : 0;
+  const taskTotal = Number.isInteger(opts.taskTotal) && opts.taskTotal > 0 ? opts.taskTotal : 1;
+  const ds = deriveTaskDisplayStatus(t, r);
+  const progressText = `步骤 ${taskIndex + 1} / ${taskTotal} · ${ds.label}`;
+  const badges = [];
+  const recoveryCount = Number(t.recoveryCount ?? 0);
+  if (recoveryCount > 0) {
+    badges.push(`<span class="run-repair-badge" data-repair-badge>自动修复第 ${esc(recoveryCount)} 次</span>`);
+  }
+  if (t.recoveryMode) {
+    badges.push(`<span class="run-repair-badge" data-tone="muted">${esc(recoveryModeText(t.recoveryMode))}</span>`);
+  }
+  if (recoveryCount > 0 || t.recoveryMode) {
+    if (t.hasExternalEffects === true) {
+      badges.push('<span class="run-repair-badge" data-tone="muted">已有外部操作记录，不会重复执行</span>');
+    } else if (t.hasExternalEffects === false || t.recoveryMode === 'collect_evidence' || t.recoveryMode === 'revise_output') {
+      badges.push('<span class="run-repair-badge" data-tone="muted">预计执行只读操作，不涉及发布</span>');
+    }
+  }
+  const checklist = renderEvidenceChecklistMarkup(t, ds, esc);
+  const actions = renderTaskActionsMarkup(t, r, esc);
+  const history = renderTaskHistoryMarkup(t, r, esc);
+  const feedback = t.repairFeedback && (ds.code === 'auto_recovering' || ds.code === 'pending_action')
+    ? `<p class="meta">${esc(goalReasonText(t.repairFeedback))}</p>`
+    : '';
+  return `<p class="run-step-progress">${esc(progressText)}</p>${badges.length ? `<div class="run-repair-badges">${badges.join('')}</div>` : ''}${feedback}${checklist}${actions}${history}`;
+}
 
 const GENERIC_HEADING_RE = /^(?:目标与定位|目标|定位|背景|说明|概述|简介|摘要|任务目标|核心目标|SOP|规则|约束|执行说明)$/i;
 const INTAKE_PREFIX_RE = /^\s*请创建(?:一次性|长期)目标(?:（[^）]*）|\([^)]*\))?[：:]\s*/;
@@ -170,6 +445,39 @@ export function latestFailedRunIssue(snapshot, goalId) {
 export function activeTriggerStatus(snapshot, goalId) {
   const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
   if (run) {
+    const ds = deriveRunDisplayStatus(run);
+    if (ds.code === 'pending_action') {
+      return {
+        kind: 'pending_action',
+        label: ds.label || '待处理',
+        detail: ds.reason || '当前执行需要人工复核或补充条件，点击右侧按钮查看详情。',
+        runId: run.id,
+      };
+    }
+    if (ds.code === 'paused') {
+      return {
+        kind: 'paused',
+        label: '已暂停',
+        detail: '当前执行已暂停，未在后台继续运行。',
+        runId: run.id,
+      };
+    }
+    if (ds.code === 'verifying') {
+      return {
+        kind: 'verifying',
+        label: ds.label || '验收中',
+        detail: '当前执行正在等待独立验收结果，不会重复执行外部操作。',
+        runId: run.id,
+      };
+    }
+    if (ds.code === 'auto_recovering') {
+      return {
+        kind: 'auto_recovering',
+        label: ds.label || '自动修复中',
+        detail: ds.reason || '当前执行正在后台自动补证或修订成果。',
+        runId: run.id,
+      };
+    }
     return {
       kind: 'running',
       label: '后台执行中',
@@ -209,8 +517,8 @@ export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
   )];
   const taskBlockers = [...new Set(
     (run.tasks ?? [])
-      .filter((t) => t.blocker)
-      .map((t) => blockerLabels[t.blocker] ?? t.blocker)
+      .filter((t) => t.blocker && !NON_BLOCKING_TASK_BLOCKERS.has(t.blocker))
+      .map((t) => blockerLabels[t.blocker] ?? blockerText(t.blocker))
   )];
   if (!paused && !blockedReasons.length && !taskBlockers.length) return null;
   const pills = [];
@@ -312,7 +620,21 @@ function goalStateGroup(state) {
 export function matchesStateFilter(item, tab, filter) {
   if (tab === 'runs') {
     if (!filter || filter === 'all') return true;
-    if (filter === 'running') return ['active', 'verifying', 'ready', 'running'].includes(item.state);
+    const ds = deriveRunDisplayStatus(item);
+    if (filter === 'running') return ds.code === 'active_running';
+    if (filter === 'auto_recovering') {
+      return ['active', 'verifying'].includes(item.state)
+        && item.mode !== 'paused'
+        && (ds.code === 'auto_recovering' || (item.tasks ?? []).some(isAutoRecoveringTask));
+    }
+    if (filter === 'pending_action') {
+      return ['active', 'verifying'].includes(item.state)
+        && item.mode !== 'paused'
+        && (ds.code === 'pending_action'
+          || hasBlockedVerification(item)
+          || (item.tasks ?? []).some((t) => deriveTaskDisplayStatus(t, item).code === 'pending_action' || t.blocker === 'human_review'));
+    }
+    if (filter === 'verifying') return ds.code === 'verifying';
     if (filter === 'accepted') return Boolean(item.accepted);
     if (filter === 'failed') return ['failed', 'cancelled'].includes(item.state);
     return true;
@@ -392,9 +714,15 @@ export function createTasksController(deps) {
     return match?.title || workerId;
   }
 
+  function statusChip(code, label) {
+    return `<span class="chip" data-status="${esc(code)}">${esc(label || displayStatusText(code))}</span>`;
+  }
+
   function metricMatches(key, tab, filter) {
     if (key === 'active' && tab !== 'runs' && filter === 'active') return true;
     if (key === 'running' && tab === 'runs' && filter === 'running') return true;
+    if (key === 'auto_recovering' && tab === 'runs' && filter === 'auto_recovering') return true;
+    if (key === 'pending_action' && tab === 'runs' && filter === 'pending_action') return true;
     if (key === 'paused' && tab !== 'runs' && filter === 'paused') return true;
     if (key === 'accepted' && tab === 'runs' && filter === 'accepted') return true;
     return false;
@@ -403,17 +731,13 @@ export function createTasksController(deps) {
   function renderMetrics(snapshot, tab) {
     const host = el('task-metrics');
     if (!host) return;
-    const activeGoals = snapshot.goals.filter((g) => g.state === 'active').length;
-    const activeRuns = snapshot.runs.filter((r) => ['active', 'verifying'].includes(r.state)).length;
-    const pending = snapshot.approvals.length + (snapshot.scopeRequests ?? []).length;
-    const pausedGoals = snapshot.goals.filter((g) => g.state === 'paused').length;
-    const acceptedRuns = snapshot.runs.filter((r) => r.accepted).length;
-
+    const { activeGoals, runningRuns, autoRecoveringRuns, pending, pausedGoals, acceptedRuns } = computeTaskMetrics(snapshot);
     const items = [
       { key: 'active', label: '跟进中', count: activeGoals, tone: 'accent' },
-      { key: 'running', label: '后台执行', count: activeRuns, tone: 'accent' },
-      { key: 'pending', label: '待你决定', count: pending, tone: pending > 0 ? 'warn' : 'muted' },
-      { key: 'paused', label: '暂停', count: pausedGoals, tone: pausedGoals > 0 ? 'warn' : 'muted' },
+      { key: 'running', label: '执行中', count: runningRuns, tone: 'accent' },
+      { key: 'auto_recovering', label: '自动修复', count: autoRecoveringRuns, tone: autoRecoveringRuns > 0 ? 'warn' : 'muted' },
+      { key: 'pending_action', label: '待处理', count: pending, tone: pending > 0 ? 'warn' : 'muted' },
+      { key: 'paused', label: '已暂停', count: pausedGoals, tone: pausedGoals > 0 ? 'warn' : 'muted' },
       { key: 'accepted', label: '已验收', count: acceptedRuns, tone: 'ok' },
     ];
     host.innerHTML = items.map((item) => {
@@ -430,9 +754,12 @@ export function createTasksController(deps) {
       const runs = snapshot.runs;
       defs = [
         ['all', '全部', runs.length],
-        ['running', '执行中', runs.filter((r) => ['active', 'verifying', 'ready', 'running'].includes(r.state)).length],
-        ['accepted', '已验收', runs.filter((r) => r.accepted).length],
-        ['failed', '未完成', runs.filter((r) => ['failed', 'cancelled'].includes(r.state)).length],
+        ['running', '执行中', runs.filter((r) => matchesStateFilter(r, 'runs', 'running')).length],
+        ['auto_recovering', '自动修复', runs.filter((r) => matchesStateFilter(r, 'runs', 'auto_recovering')).length],
+        ['pending_action', '待处理', runs.filter((r) => matchesStateFilter(r, 'runs', 'pending_action')).length],
+        ['verifying', '验收中', runs.filter((r) => matchesStateFilter(r, 'runs', 'verifying')).length],
+        ['accepted', '已验收', runs.filter((r) => matchesStateFilter(r, 'runs', 'accepted')).length],
+        ['failed', '未完成', runs.filter((r) => matchesStateFilter(r, 'runs', 'failed')).length],
       ];
     } else {
       const goals = snapshot.goals.filter((g) => g.kind === tab);
@@ -464,7 +791,8 @@ export function createTasksController(deps) {
     if (runIssue) {
       for (const text of runIssue.pills) pills.push({ text, cls: 'warn' });
     } else if (liveStatus) {
-      pills.push({ text: liveStatus.label, cls: 'ok' });
+      const okKinds = new Set(['running', 'queued', 'planning']);
+      pills.push({ text: liveStatus.label, cls: okKinds.has(liveStatus.kind) ? 'ok' : 'warn' });
     }
     const latestRunText = latestRun
       ? (runIssue?.paused ? ' · 最近执行已暂停' : runIssue?.blockedVerifications ? ' · 最近验收阻塞' : ` · 最近${states[latestRun.state] ?? latestRun.state}`)
@@ -506,6 +834,7 @@ export function createTasksController(deps) {
 
   function renderRunRow(r) {
     const progress = runCountsLabel(r.tasks);
+    const ds = deriveRunDisplayStatus(r);
     const selected = r.id === selectedRunId;
     const activeRun = r.state === 'active' || r.state === 'verifying';
     const quickBtns = activeRun
@@ -515,11 +844,11 @@ export function createTasksController(deps) {
         ]
       : [];
 
-    return `<article class="task-row" data-run-id="${esc(r.id)}" data-state="${esc(r.state)}" data-selected="${selected}" tabindex="0" role="button" aria-pressed="${selected}">
+    return `<article class="task-row" data-run-id="${esc(r.id)}" data-state="${esc(r.state)}" data-display-status="${esc(ds.code)}" data-selected="${selected}" tabindex="0" role="button" aria-pressed="${selected}">
       <div class="task-row-head">
         <span class="task-dot" data-state="${esc(r.state)}" aria-hidden="true"></span>
         <strong class="task-row-title">${esc(r.title)}</strong>
-        ${chip(r.state)}
+        ${statusChip(ds.code, ds.label)}
       </div>
       <div class="task-run-progress">
         <div class="task-progress-bar" aria-hidden="true"><span style="width:${progress.pct}%"></span></div>
@@ -528,7 +857,8 @@ export function createTasksController(deps) {
       <div class="task-row-foot">
         <div class="task-row-meta">
           ${r.mode === 'paused' ? '<span class="task-mini-pill" data-tone="warn">已暂停</span>' : ''}
-          ${r.verifications?.some((v) => v.state === 'blocked') ? '<span class="task-mini-pill" data-tone="warn">验收待处理</span>' : ''}
+          ${ds.code === 'pending_action' ? '<span class="task-mini-pill" data-tone="warn">待处理</span>' : ''}
+          ${ds.code === 'auto_recovering' ? '<span class="task-mini-pill" data-tone="warn">自动修复中</span>' : ''}
           <span class="task-meta-text">${r.tasks?.length ?? 0} 个步骤</span>
         </div>
         ${quickBtns.length ? `<div class="task-row-actions">${quickBtns.join('')}</div>` : ''}
@@ -722,29 +1052,35 @@ export function createTasksController(deps) {
       <section class="task-detail-section">
         <h4>执行步骤时间线（${r.tasks.length}）</h4>
         <ol class="run-timeline">
-          ${r.tasks.map((t) => {
+          ${r.tasks.map((t, idx) => {
             const tv = (r.verifications ?? []).find((v) => v.subject === 'task' && v.id === t.id);
+            const ds = deriveTaskDisplayStatus(t, r);
+            const hasExplicitActions = Array.isArray(t.availableActions);
             const autoOpenObs = r.tasks.length <= 2;
             const taskIncidents = runFailureDetails(snapshot, r).filter((i) => i.taskId === t.id);
-            return `<li class="run-step" data-state="${esc(t.state)}">
+            const recoveryMarkup = buildTaskRecoveryMarkup(t, r, { esc, taskIndex: idx, taskTotal: r.tasks.length });
+            return `<li class="run-step" data-state="${esc(t.state)}" data-display-status="${esc(ds.code)}">
               <span class="run-step-dot" aria-hidden="true"></span>
               <div class="run-step-body">
                 <div class="run-step-head">
                   <strong>${esc(t.title)}</strong>
-                  ${chip(t.state)}
-                  ${t.blocker ? `<span class="task-mini-pill" data-tone="warn">${esc(blockers[t.blocker] ?? t.blocker)}</span>` : ''}
+                  ${statusChip(ds.code, ds.label)}
+                  ${t.blocker ? `<span class="task-mini-pill" data-tone="warn">${esc(blockers[t.blocker] ?? blockerText(t.blocker))}</span>` : ''}
                 </div>
-                ${tv && tv.state === 'blocked' ? `<div class="task-callout compact" data-tone="warn"><div><p>验收阻塞：${esc(goalReasonText(tv.reason))}</p></div>${btn('重新验收', 'retry-verification', JSON.stringify({ subject: tv.subject, id: tv.id }))}</div>` : ''}
+                ${recoveryMarkup}
+                ${tv && tv.state === 'blocked' ? `<div class="task-callout compact" data-tone="warn"><div><p>验收阻塞：${esc(goalReasonText(tv.reason))}</p></div>${hasExplicitActions ? '' : btn('重新验收', 'retry-verification', JSON.stringify({ subject: tv.subject, id: tv.id }))}</div>` : ''}
                 ${taskIncidents.length ? taskIncidents.map((i) => `<p class="task-step-incident">失败原因：${esc(i.label)}${i.detail && i.detail !== i.code ? `（${esc(i.detail.slice(0, 220))}）` : ''}</p>`).join('') : (t.incidents ?? []).map((i) => `<p class="task-step-incident">问题记录：${esc(i.suspectedLayer)} · ${esc(i.state)} · ${esc(goalReasonText(i.evidence.code))}</p>`).join('')}
                 ${(t.artifacts ?? []).map((a) => `<p class="meta"><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/${encodeURIComponent(a.id)}">查看本次截图</a> · ${esc(a.target)}</p>`).join('')}
                 ${(t.attempts ?? []).map((a) => {
                   const obs = a.observation ? String(a.observation) : '';
                   const openObs = autoOpenObs && obs.length > 0 && obs.length <= 240;
+                  const effLabel = a.effectResolution && Object.hasOwn(EFFECT_RESOLUTION_LABELS, a.effectResolution) ? EFFECT_RESOLUTION_LABELS[a.effectResolution] : null;
                   return `<div class="run-attempt">
                     <div class="run-attempt-meta">
                       <span class="task-meta-chip">${esc(workerName(snapshot, a.workerId))}</span>
                       <span>第 ${esc(a.number)} 次</span>
                       <span class="task-mini-pill" data-tone="${a.stopped ? 'ok' : 'warn'}">${a.stopped ? '执行已停止' : '停止未核实'}</span>
+                      ${effLabel ? `<span class="task-mini-pill" data-tone="${a.effectResolution === 'confirmed' ? 'ok' : 'muted'}">${esc(effLabel)}</span>` : ''}
                       ${a.sandbox ? `<span class="task-mini-pill" data-tone="${a.sandbox.enforcementVerified ? 'ok' : 'muted'}">${esc(a.sandbox.ref.backendId)} · ${a.sandbox.enforcementVerified ? '隔离已核实' : '隔离待核实'}</span>` : ''}
                     </div>
                     ${obs ? `<details class="run-obs"${openObs ? ' open' : ''}><summary>执行回执预览</summary><pre>${esc(obs)}</pre></details>` : ''}
@@ -891,11 +1227,16 @@ export function createTasksController(deps) {
     const kpi = target.closest('[data-kpi]');
     if (kpi instanceof HTMLElement) {
       const key = kpi.dataset.kpi;
-      if (key === 'pending') {
-        el('approvals')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (key === 'pending_action') {
+        const approvalsEl = el('approvals');
+        if (approvalsEl && !approvalsEl.hidden) approvalsEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        const nextFilter = currentTab === 'runs' && statusFilter === key ? 'all' : key;
+        statusFilter = nextFilter;
+        mobileDetailOpen = false;
+        onSelectTab('runs', true);
         return true;
       }
-      if (key === 'running' || key === 'accepted') {
+      if (key === 'running' || key === 'auto_recovering' || key === 'accepted') {
         const nextFilter = currentTab === 'runs' && statusFilter === key ? 'all' : key;
         statusFilter = nextFilter;
         mobileDetailOpen = false;
@@ -934,7 +1275,7 @@ export function createTasksController(deps) {
       return true;
     }
 
-    if (target.closest('[data-action], [data-run-link], [data-new-goal], [data-adopt-legacy], [data-edit-goal], a, summary, select, input, textarea')) {
+    if (target.closest('[data-action], [data-run-link], [data-authorize-goal], [data-new-goal], [data-adopt-legacy], [data-edit-goal], a, summary, select, input, textarea')) {
       return false;
     }
 

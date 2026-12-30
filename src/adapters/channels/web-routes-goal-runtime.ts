@@ -7,12 +7,18 @@ import type {GoalSkillVersion} from '../../contracts/goal-skill-lifecycle.js';
 import type {GoalDiagnosticRecord} from '../../contracts/goal-incident-diagnostics.js';
 import type {GoalIncident} from '../../contracts/goal-incident.js';
 import type {GoalBudgetPolicy,GoalBudgetScope,GoalBudgetUsage} from '../../contracts/goal-budget.js';
-import type {GoalDefinition,GoalTriggerSpec} from '../../contracts/goal-runtime-types.js';
+import type {GoalDefinition,GoalRunSnapshot,GoalTaskSnapshot,GoalTaskSpec,GoalTriggerSpec} from '../../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
-import type {GoalSchedulingPort} from '../../contracts/goal-scheduling-types.js';
+import type {EvidenceRequirement,GoalSchedulingPort,RecoveryMode,RecoveryRecord,VerificationHistoryEntry,VerificationIssue,VerificationVerdict} from '../../contracts/goal-scheduling-types.js';
 import type {GoalChatMessage} from '../../contracts/goal-chat-types.js';
 import type {GoalApproval,GoalScopeRequest} from '../../contracts/goal-authority-types.js';
 import {HttpError,type WebRouteModule} from './web-http.js';
+type DisplayStatusCode='active_running'|'auto_recovering'|'verifying'|'pending_action'|'paused'|'accepted'|'failed'|'cancelled';
+type RecoveryUiAction='reverify'|'collect_evidence'|'revise_output'|'reconcile_effect'|'authorize'|'stop';
+interface DisplayVerificationSummary{state:string;reason:string|null;verdict?:VerificationVerdict;issues?:readonly VerificationIssue[]}
+interface TaskDisplayStatus{code:DisplayStatusCode;label:string;reason:string;needsUserAction:boolean;actions:readonly RecoveryUiAction[];blocker:GoalTaskSnapshot['blocker'];recoveryMode:RecoveryMode|null;recoveryCount:number;maxRecoveryRounds:number}
+interface RunDisplayStatus{code:DisplayStatusCode;label:string;reason:string;needsUserAction:boolean;actions:readonly RecoveryUiAction[];counts:{total:number;activeRunning:number;autoRecovering:number;verifying:number;pendingAction:number;accepted:number;failed:number;cancelled:number}}
+const ALLOWED_RECOVERY_MODES=new Set(['reverify','collect_evidence','revise_output','reconcile_effect','cancel']);
 interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[]};
   createGoal(g:GoalDefinition):void;reviseGoal?(g:GoalDefinition,revision:number):number|null;requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;installRoot(root:GoalAuthorization):boolean;
@@ -37,15 +43,116 @@ interface Options{
   skillVersions?():readonly (GoalSkillVersion&{currentProfile?:{decision:string|null;reason:string;at:number;usable:boolean}|null})[];
   incidents?(taskId:string):readonly GoalIncident[];
   budgetUsage?(scope:GoalBudgetScope):GoalBudgetUsage|null;extendBudget?(scope:GoalBudgetScope,version:number,policy:GoalBudgetPolicy,now:number):boolean;
+  recoverTask?(req:{taskId:string;expectedAttemptId:string;mode:RecoveryMode;requestKey:string;source:'manual'}):{admitted:boolean;reason:string;record?:RecoveryRecord};
+  resolveHumanReview?(taskId:string,action:'reverify'|'collect_evidence'|'revise_output'|'cancel',requestKey:string,now:number):{admitted:boolean;reason:string};
+  verificationHistory?(runId:string):readonly VerificationHistoryEntry[];
+  recoveryHistory?(taskId:string):readonly RecoveryRecord[];
+  taskHasExternalEffects?(taskId:string):boolean;
+  evaluateTaskDisplayStatus?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null):TaskDisplayStatus;
+  evaluateRunDisplayStatus?(run:Pick<GoalRunSnapshot,'state'|'mode'|'acceptedEvidence'>,tasks:readonly GoalTaskSnapshot[],taskVerifications?:Readonly<Record<string,DisplayVerificationSummary|null|undefined>>,runVerification?:DisplayVerificationSummary|null):RunDisplayStatus;
+  availableRecoveryActions?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null):readonly RecoveryUiAction[];
+  deriveEvidenceRequirements?(task:Pick<GoalTaskSpec,'capabilities'|'outputs'|'evidenceRequirements'|'effectRisk'>):readonly EvidenceRequirement[];
   sanitize(text:string):string;now?:()=>number;
 }
 export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
+  const sanitizeIssues=(issues:readonly VerificationIssue[]|null|undefined)=>issues?.map(i=>({
+    ...i,
+    description:d.sanitize(i.description),
+    missingEvidence:(i.missingEvidence??[]).map(m=>({...m,label:d.sanitize(m.label),...(m.hint?{hint:d.sanitize(m.hint)}:{})})),
+  }))??null;
+  const sanitizeReqs=(reqs:readonly EvidenceRequirement[])=>reqs.map(m=>({...m,label:d.sanitize(m.label),...(m.hint?{hint:d.sanitize(m.hint)}:{})}));
+  const sanitizeRecoveryRecord=(rec:RecoveryRecord)=>({
+    ...rec,
+    reason:d.sanitize(rec.reason),
+    issues:sanitizeIssues(rec.issues)??[],
+  });
+  const sanitizeVerificationEntry=(entry:VerificationHistoryEntry)=>({
+    ...entry,
+    reason:d.sanitize(entry.reason),
+    decision:{
+      ...entry.decision,
+      summary:d.sanitize(entry.decision.summary),
+      issues:sanitizeIssues(entry.decision.issues)??[],
+    },
+  });
+  const readVerificationHistory=(runId:string)=>d.verificationHistory?.(runId)??d.store.verificationHistory?.(runId)??d.port.verificationHistory?.(runId)??[];
+  const readRecoveryHistory=(taskId:string)=>d.recoveryHistory?.(taskId)??d.port.recoveryHistory?.(taskId)??[];
+  const readHasExternalEffects=(taskId:string)=>d.taskHasExternalEffects?d.taskHasExternalEffects(taskId):d.port.taskHasExternalEffects?d.port.taskHasExternalEffects(taskId):undefined;
+  const latestAttemptIdOf=(attempts:readonly {id:string;number:number}[])=>{
+    if(!attempts.length)return null;
+    const latest=attempts.reduce((best,cur)=>cur.number>=best.number?cur:best,attempts[0]);
+    return latest.id;
+  };
+  const latestEntry=(entries:readonly VerificationHistoryEntry[],subject:'task'|'run',subjectId:string)=>{
+    let best:VerificationHistoryEntry|undefined;
+    for(const entry of entries){
+      if(entry.subject===subject&&entry.subjectId===subjectId&&(!best||entry.at>=best.at))best=entry;
+    }
+    return best;
+  };
   const snapshot=()=>({
     eventSeq:d.port.latestEventSeq?.()??0,stopped:d.isStopped(),mode:d.mode?.()??'isolated',memory:d.memoryHealth?.(),models:d.modelHealth?.(),sandboxCandidates:d.sandboxCandidates?.(),
     goals:d.port.listGoals().map(g=>({id:g.definition.id,revision:g.revision,state:g.state,kind:g.definition.kind,title:d.sanitize(g.definition.title),objective:d.sanitize(g.definition.objective),requiredCapabilities:g.definition.requiredCapabilities,capabilityGaps:d.capabilityGaps?.(g.definition,g.revision),discovery:d.discovery?.(g.definition.id,g.revision),legacy: g.definition.id.startsWith('legacy:'),legacyReviewStatus:g.definition.id.startsWith('legacy:')?(d.legacyReviewStatus?.(g.definition.id)??null):null,triggerSpec:g.definition.triggerSpec,nextDue:g.definition.triggerSpec?.map(t=>({id:t.id,at:d.store.cursor(g.definition.id,g.revision,t.id)})),pendingSchedule:d.port.pendingSchedule?.(g.definition.id)?.definition.triggerSpec,acceptance:g.definition.acceptance.map(d.sanitize),authorizationRef:g.definition.authorizationRef,authorizationProposal:g.definition.authorizationProposal?.map(r=>({...r,target:d.sanitize(r.target)})),authorization:g.definition.authorizationRef?d.authorization?.(g.definition.authorizationRef):null})),
-    runs:d.port.listRuns(100).map(r=>({id:r.id,goalId:r.goalId,goalRevision:r.goalRevision,key:r.triggerKey,verifications:d.store.verificationStatus?.(r.id),budget:d.budgetUsage?.({goalId:r.goalId,revision:r.goalRevision,key:r.triggerKey}),title:d.sanitize(r.definition.title),state:r.state,mode:r.mode,revision:r.controlRevision,accepted:!!r.acceptedEvidence,
-      tasks:d.port.listTasks(r.id).map(t=>({id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,incidents:d.incidents?.(t.id),artifacts:d.browserArtifacts?.(t.id).map(a=>({...a,target:d.sanitize(a.target)})),accepted:!!t.acceptedEvidence,
-        attempts:d.port.attempts(t.id).map(a=>({id:a.id,workerId:a.workerId,number:a.number,state:a.state,stopped:!!a.stopEvidence,sandbox:d.sandboxPlacement?.(a.id),observation:a.observation?d.sanitize(a.observation).slice(0,6000):null}))}))})),
+    runs:d.port.listRuns(100).map(r=>{
+      const verifications=d.store.verificationStatus?.(r.id);
+      const rawVerifHistory=readVerificationHistory(r.id);
+      const runVerifStatus=verifications?.find(v=>v.subject==='run'&&v.id===r.id);
+      const runLatestEntry=latestEntry(rawVerifHistory,'run',r.id);
+      const runVerification:DisplayVerificationSummary|null=runVerifStatus||runLatestEntry?{
+        state:runVerifStatus?.state??(runLatestEntry?.verdict==='accepted'?'accepted':'blocked'),
+        reason:runVerifStatus?.reason??runLatestEntry?.reason??null,
+        ...(runLatestEntry?{verdict:runLatestEntry.verdict,issues:runLatestEntry.decision.issues}:{}),
+      }:null;
+      const tasks=d.port.listTasks(r.id);
+      const taskVerifications:Record<string,DisplayVerificationSummary|null>={};
+      const taskViews=tasks.map(t=>{
+        const attempts=d.port.attempts(t.id);
+        const tvStatus=verifications?.find(v=>v.subject==='task'&&v.id===t.id);
+        const tvEntry=latestEntry(rawVerifHistory,'task',t.id);
+        const tvSummary:DisplayVerificationSummary|null=tvStatus||tvEntry?{
+          state:tvStatus?.state??(tvEntry?.verdict==='accepted'?'accepted':'blocked'),
+          reason:tvStatus?.reason??tvEntry?.reason??null,
+          ...(tvEntry?{verdict:tvEntry.verdict,issues:tvEntry.decision.issues}:{}),
+        }:null;
+        taskVerifications[t.id]=tvSummary;
+        const rawDisplay=d.evaluateTaskDisplayStatus?.(t,tvSummary);
+        const displayStatus=rawDisplay?{...rawDisplay,label:d.sanitize(rawDisplay.label),reason:d.sanitize(rawDisplay.reason)}:undefined;
+        const availableActions=d.availableRecoveryActions?d.availableRecoveryActions(t,tvSummary):displayStatus?.actions;
+        const evidenceRequirements=d.deriveEvidenceRequirements?sanitizeReqs(d.deriveEvidenceRequirements(t)):(t.evidenceRequirements?sanitizeReqs(t.evidenceRequirements):undefined);
+        const recoveryHistory=readRecoveryHistory(t.id).map(sanitizeRecoveryRecord);
+        const hasExternalEffects=readHasExternalEffects(t.id);
+        return {
+          id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,incidents:d.incidents?.(t.id),
+          artifacts:d.browserArtifacts?.(t.id).map(a=>({...a,target:d.sanitize(a.target)})),accepted:!!t.acceptedEvidence,
+          ...(displayStatus?{displayStatus}:{}),
+          recoveryCount:t.recoveryCount??0,
+          recoveryMode:t.recoveryMode??null,
+          repairFeedback:t.repairFeedback?d.sanitize(t.repairFeedback):null,
+          repairIssues:sanitizeIssues(t.repairIssues),
+          ...(evidenceRequirements!==undefined?{evidenceRequirements}:{}),
+          ...(hasExternalEffects!==undefined?{hasExternalEffects}:{}),
+          recoveryHistory,
+          ...(availableActions!==undefined?{availableActions}:{}),
+          latestAttemptId:latestAttemptIdOf(attempts),
+          attempts:attempts.map(a=>({
+            id:a.id,workerId:a.workerId,number:a.number,state:a.state,stopped:!!a.stopEvidence,
+            sandbox:d.sandboxPlacement?.(a.id),observation:a.observation?d.sanitize(a.observation).slice(0,6000):null,
+            effectResolution:a.effectResolution??null,
+          })),
+        };
+      });
+      const rawRunDisplay=d.evaluateRunDisplayStatus?.(r,tasks,taskVerifications,runVerification);
+      const displayStatus=rawRunDisplay?{...rawRunDisplay,label:d.sanitize(rawRunDisplay.label),reason:d.sanitize(rawRunDisplay.reason)}:undefined;
+      const verificationHistory=rawVerifHistory.map(sanitizeVerificationEntry);
+      return {
+        id:r.id,goalId:r.goalId,goalRevision:r.goalRevision,key:r.triggerKey,verifications,
+        budget:d.budgetUsage?.({goalId:r.goalId,revision:r.goalRevision,key:r.triggerKey}),
+        title:d.sanitize(r.definition.title),state:r.state,mode:r.mode,revision:r.controlRevision,accepted:!!r.acceptedEvidence,
+        ...(displayStatus?{displayStatus}:{}),
+        verificationHistory,
+        tasks:taskViews,
+      };
+    }),
     workers:d.port.workers().filter(w=>w.state!=='reclaimed').map(w=>({id:w.registration.id,title:d.sanitize(w.registration.displayName??w.registration.id),revision:w.registration.revision,role:w.registration.role,lifecycle:w.registration.lifecycle,state:w.state,capacity:w.registration.maxConcurrency,occupied:w.occupied,capabilities:w.registration.capabilities.available,resourceLocks:w.registration.resourceLocks??[]})),
     incidents:d.recentIncidents?.(),
     skills:d.skillVersions?.().map(s=>({id:s.manifest.id,version:s.manifest.version,state:s.state,provides:s.manifest.provides,reviewReason:s.reviewReason,lastReviewAt:s.lastReviewAt,currentProfile:s.currentProfile})),
@@ -263,6 +370,89 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
       }else if(p==='/api/goal-runtime/retry-verification'){
         if(!['task','run'].includes(String(body.subject))||typeof body.id!=='string')throw new HttpError(400,'验收请求无效');
         accepted=d.store.wakeVerification(body.subject as 'task'|'run',body.id,now);
+      }else if(p==='/api/goal-runtime/recover-task'){
+        const taskId=typeof body.taskId==='string'?body.taskId.trim():'';
+        const mode=typeof body.mode==='string'?body.mode.trim():'';
+        const requestKey=typeof body.requestKey==='string'?body.requestKey.trim():'';
+        const hasExpectedAttempt=body.expectedAttemptId!==undefined;
+        const expectedAttemptId=typeof body.expectedAttemptId==='string'?body.expectedAttemptId.trim():'';
+        if(!taskId||taskId.length>256)throw new HttpError(400,'任务编号无效');
+        if(!ALLOWED_RECOVERY_MODES.has(mode))throw new HttpError(400,'恢复动作无效');
+        if(!requestKey||requestKey.length>128)throw new HttpError(400,'请求幂等键无效');
+        if(hasExpectedAttempt&&typeof body.expectedAttemptId!=='string')throw new HttpError(400,'尝试编号无效');
+        let targetTask:GoalTaskSnapshot|undefined;
+        for(const r of d.port.listRuns(100)){
+          targetTask=d.port.listTasks(r.id).find(t=>t.id===taskId);
+          if(targetTask)break;
+        }
+        if(!targetTask){
+          ctx.sendJson(409,{accepted:false,reason:'task_not_found'});
+          return true;
+        }
+        const latestAttemptId=latestAttemptIdOf(d.port.attempts(taskId));
+        if(targetTask.state==='verifying'&&!expectedAttemptId)throw new HttpError(400,'验收中的任务必须提供 expectedAttemptId');
+        const resolveReview=d.resolveHumanReview??(d.port.resolveHumanReview?(id,act,key,at)=>d.port.resolveHumanReview!(id,act,key,at):undefined);
+        if(targetTask.state==='waiting'&&targetTask.blocker==='human_review'){
+          if(mode==='reverify'||mode==='collect_evidence'||mode==='revise_output'||mode==='cancel'){
+            if(!resolveReview){
+              ctx.sendJson(409,{accepted:false,reason:'human_review_handler_unavailable'});
+              return true;
+            }
+            const res=resolveReview(taskId,mode,requestKey,now);
+            ctx.sendJson(res.admitted?200:409,{accepted:res.admitted,reason:d.sanitize(res.reason)});
+            return true;
+          }
+          if(d.recoverTask){
+            const res=d.recoverTask({taskId,expectedAttemptId:expectedAttemptId||latestAttemptId||'',mode:'reconcile_effect',requestKey,source:'manual'});
+            ctx.sendJson(res.admitted?200:409,{accepted:res.admitted,reason:d.sanitize(res.reason),...(res.record?{record:sanitizeRecoveryRecord(res.record)}:{})});
+            return true;
+          }
+          if(d.port.reconcileEffect){
+            const ok=d.port.reconcileEffect(taskId,now);
+            ctx.sendJson(ok?200:409,{accepted:ok,reason:ok?'reconcile_requested':'reconcile_rejected'});
+            return true;
+          }
+          ctx.sendJson(409,{accepted:false,reason:'reconcile_handler_unavailable'});
+          return true;
+        }
+        if(mode==='cancel'){
+          ctx.sendJson(409,{accepted:false,reason:'use_run_cancel_endpoint'});
+          return true;
+        }
+        if(targetTask.state==='waiting'&&targetTask.blocker==='effect_unverified'&&mode==='reconcile_effect'){
+          if(d.recoverTask){
+            const res=d.recoverTask({taskId,expectedAttemptId:expectedAttemptId||latestAttemptId||'',mode:'reconcile_effect',requestKey,source:'manual'});
+            ctx.sendJson(res.admitted?200:409,{accepted:res.admitted,reason:d.sanitize(res.reason),...(res.record?{record:sanitizeRecoveryRecord(res.record)}:{})});
+            return true;
+          }
+          if(d.port.reconcileEffect){
+            const ok=d.port.reconcileEffect(taskId,now);
+            ctx.sendJson(ok?200:409,{accepted:ok,reason:ok?'reconcile_requested':'reconcile_rejected'});
+            return true;
+          }
+          ctx.sendJson(409,{accepted:false,reason:'reconcile_handler_unavailable'});
+          return true;
+        }
+        if(targetTask.state==='verifying'){
+          if(d.recoverTask){
+            const res=d.recoverTask({taskId,expectedAttemptId,mode:mode as RecoveryMode,requestKey,source:'manual'});
+            ctx.sendJson(res.admitted?200:409,{accepted:res.admitted,reason:d.sanitize(res.reason),...(res.record?{record:sanitizeRecoveryRecord(res.record)}:{})});
+            return true;
+          }
+          if(mode==='reverify'){
+            if(latestAttemptId&&expectedAttemptId!==latestAttemptId){
+              ctx.sendJson(409,{accepted:false,reason:'stale_attempt'});
+              return true;
+            }
+            const ok=d.store.wakeVerification('task',taskId,now);
+            ctx.sendJson(ok?200:409,{accepted:ok,reason:ok?'verification_woken':'verification_not_blocked'});
+            return true;
+          }
+          ctx.sendJson(409,{accepted:false,reason:'recovery_handler_unavailable'});
+          return true;
+        }
+        ctx.sendJson(409,{accepted:false,reason:'task_not_recoverable'});
+        return true;
       }else if(p==='/api/goal-runtime/retry-plan'){
         if(typeof body.goalId!=='string'||typeof body.key!=='string'||!body.goalId.trim()||!body.key.trim())throw new HttpError(400,'规划重试参数无效');
         const g=d.port.getGoal(body.goalId);

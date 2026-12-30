@@ -8,6 +8,7 @@ export class SqliteGoalBudget{
         FOREIGN KEY(goal_id,revision,trigger_key) REFERENCES goal_budget_limits(goal_id,revision,trigger_key));
       CREATE INDEX IF NOT EXISTS idx_goal_budget_scope ON goal_budget_reservations(goal_id,revision,trigger_key);`);
   }
+  /** Unsettled reservations (settled=0) conservatively charge their full reserved amounts (fail-closed across interruptions and recoveries). */
   usage(scope:GoalBudgetScope):GoalBudgetUsage|null{
     const key=[scope.goalId,scope.revision,scope.key] as const,l=this.db.prepare('SELECT * FROM goal_budget_limits WHERE goal_id=? AND revision=? AND trigger_key=?').get(...key);
     if(!l)return null;
@@ -15,6 +16,13 @@ export class SqliteGoalBudget{
       coalesce(sum(actual_input),0) input,coalesce(sum(CASE WHEN settled=0 OR actual_generated IS NULL OR actual_input IS NULL THEN 1 ELSE 0 END),0) unknown
       FROM goal_budget_reservations WHERE goal_id=? AND revision=? AND trigger_key=?`).get(...key)!;
     return {policy:JSON.parse(String(l.policy_json)),version:Number(l.version),startedAt:Number(l.started_at),chargedSteps:Number(row.steps),chargedGeneratedTokens:Number(row.generated),knownInputTokens:Number(row.input),unknownUsage:Number(row.unknown)};
+  }
+  hasRemainingBudget(scope:GoalBudgetScope,steps:number,generated:number,now:number):boolean{
+    const policy=scope.policy??DEFAULT_GOAL_BUDGET;
+    if(!validGoalBudget(policy)||!Number.isSafeInteger(steps)||steps<=0||!Number.isSafeInteger(generated)||generated<=0)return false;
+    const u=this.usage(scope);
+    if(!u)return now>=0&&steps<=policy.maxModelSteps&&generated<=policy.maxGeneratedTokens;
+    return now<u.startedAt+u.policy.maxWallMs&&u.chargedSteps+steps<=u.policy.maxModelSteps&&u.chargedGeneratedTokens+generated<=u.policy.maxGeneratedTokens;
   }
   reserveInTransaction(scope:GoalBudgetScope,id:string,kind:'worker'|'planner'|'verifier',steps:number,generated:number,now:number){
     const policy=scope.policy??DEFAULT_GOAL_BUDGET;
