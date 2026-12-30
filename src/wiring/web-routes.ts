@@ -55,6 +55,8 @@ import type { TaskStoreService } from '../runtime/tasks/task-store-service.js';
 import type { WorkstreamActivityTracker } from '../runtime/workstreams/workstream-activity.js';
 import type { WorkstreamRuntime } from '../runtime/workstreams/workstream-runtime.js';
 import type { WorkstreamService } from '../runtime/workstreams/workstream-service.js';
+import { redactSecrets } from '../kernel/dlp.js';
+import type { ExternalActionGuard } from '../runtime/tasks/external-action-guard.js';
 import { mapRecallToSearchHits } from '../runtime/memory/memory-tool-handlers.js';
 import type { MemoryServiceWiring } from './memory-wiring.js';
 
@@ -82,6 +84,7 @@ export interface WebRouteWiringDeps {
   chatLane: ChatLane;
   taskLane: TaskLaneManager;
   tasks: TaskStoreService;
+  actionGuard?: Pick<ExternalActionGuard, 'reconcileByUser'>;
   approvalGate: TaskApprovalGate;
   locks: ResourceLockManager;
   workstreams: WorkstreamService;
@@ -184,7 +187,23 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
     }),
     createMonitoringRoutes({
       monitors: d.storage.monitors, subscriptions: d.storage.subscriptions, events: d.storage.events,
+      actions: d.storage.actions, tasks: d.storage.tasks,
       getDetail: (s) => d.workstreams.getWorkstreamDetail(s), runPlanNow: (id) => d.workstreamRuntime.runMonitorPlanNow(id),
+      confirmVerification: (s, input) => {
+        const res = d.workstreamRuntime.confirmVerification(s, input);
+        if (res.ok && res.settled) d.taskLane.kick();
+        return res;
+      },
+      reconcileMainAction: (input, owner) => {
+        if (d.actionGuard) return d.actionGuard.reconcileByUser(input, owner);
+        const action = d.storage.actions.finish(
+          { ...input, note: input.note ? redactSecrets(input.note).slice(0, 500) : undefined },
+          owner,
+          'uncertain',
+          'user_reconcile',
+        );
+        return { updated: Boolean(action), action };
+      },
       onEventRequeued: (s) => d.workstreamRuntime.flushEvents(s),
       onPlanChanged:s=>{d.taskLane.kick();d.workstreamRuntime.flushEvents(s);},
     }),

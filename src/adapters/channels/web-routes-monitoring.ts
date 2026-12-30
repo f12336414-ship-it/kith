@@ -1,23 +1,32 @@
 import { parseMonitorLocalSchedule } from '../../contracts/monitor-calendar.js';
 import type {
-  EventInboxRepo,
-  EventSubscriptionRepo,
-  HumanEventDecision,
-  MonitorPlanRecord,
-  MonitorPlanRepo,
-  MonitorPlanStatus,
-  UpsertMonitorPlanInput,
-  UpsertSubscriptionInput,
+  EventInboxRepo, EventSubscriptionRepo, ExternalActionFinishInput, ExternalActionRecord, ExternalActionRepo,
+  HumanEventDecision, MonitorPlanRecord, MonitorPlanRepo, MonitorPlanStatus, TaskRepo,
+  UpsertMonitorPlanInput, UpsertSubscriptionInput,
 } from '../../contracts/ports.js';
 import type { WorkstreamDetailRecord } from '../../contracts/workstream-types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
+
+export interface ConfirmVerificationInput {
+  taskId?: string; operationKey?: string; actionId?: string;
+  outcome: 'confirmed' | 'failed_safe';
+  actor?: string; note?: string; externalUrl?: string; externalId?: string;
+}
+
+export interface ConfirmVerificationResult {
+  ok: boolean; reason?: string; settled?: boolean; verification?: unknown;
+}
 
 export interface MonitoringRoutesDeps {
   monitors: MonitorPlanRepo;
   subscriptions: EventSubscriptionRepo;
   events: EventInboxRepo;
+  actions?: Pick<ExternalActionRepo, 'getById' | 'finish'>;
+  tasks?: Pick<TaskRepo, 'getById'>;
   getDetail(slug: string): WorkstreamDetailRecord | null;
   runPlanNow(planId: string): Promise<{ plan: MonitorPlanRecord; inserted: number; deduplicated: number; error?: string }>;
+  confirmVerification?(slug: string, input: ConfirmVerificationInput): ConfirmVerificationResult;
+  reconcileMainAction?(input: ExternalActionFinishInput, owner: { taskId: string; scopeId: string }): { updated: boolean; action: ExternalActionRecord | null };
   onEventRequeued?(slug: string): void;
   onPlanChanged?(slug: string): void;
 }
@@ -25,16 +34,72 @@ export interface MonitoringRoutesDeps {
 const VALID_KINDS = new Set(['builtin_email', 'l2_script', 'scheduled_task']);
 const VALID_STATUSES = new Set<MonitorPlanStatus>(['active', 'paused', 'error', 'disabled']);
 const VALID_HUMAN_DECISIONS = new Set<HumanEventDecision>(['verified', 'queued', 'dismissed']);
+const VERIFY_ERR_MESSAGES: Record<string, string> = {
+  action_scope_mismatch: '外发记录不属于当前工位作用域。',
+  task_scope_mismatch: '任务不属于当前工位作用域。',
+  action_not_reconcilable: '该外发记录当前不可核验或已完成可信核验，请刷新查看。',
+  task_not_awaiting_human_check: '该任务当前不处于待人工核验状态。',
+};
+
+function parseOptionalHttpUrl(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') throw new HttpError(400, 'externalUrl 必须是有效的 http(s) 链接。');
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) throw new Error('invalid');
+    return trimmed;
+  } catch { throw new HttpError(400, 'externalUrl 必须是有效的 http(s) 链接。'); }
+}
+
+function parseOptionalString(raw: unknown, field: string, maxLen = 200): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') throw new HttpError(400, `${field} 必须是字符串。`);
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > maxLen) throw new HttpError(400, `${field} 长度不能超过 ${maxLen}。`);
+  return trimmed;
+}
+
+function parseVerificationPayload(body: Record<string, unknown>) {
+  if (body.outcome !== 'confirmed' && body.outcome !== 'failed_safe') {
+    throw new HttpError(400, 'outcome 必须为 confirmed 或 failed_safe。');
+  }
+  if (typeof body.note !== 'string' || !body.note.trim() || body.note.length > 500) {
+    throw new HttpError(400, '请填写非空核验依据 note（不超过 500 字）。');
+  }
+  return {
+    outcome: body.outcome as 'confirmed' | 'failed_safe', note: body.note.trim(),
+    actionId: parseOptionalString(body.actionId, 'actionId'),
+    taskId: parseOptionalString(body.taskId, 'taskId'),
+    operationKey: parseOptionalString(body.operationKey, 'operationKey'),
+    externalUrl: parseOptionalHttpUrl(body.externalUrl),
+    externalId: parseOptionalString(body.externalId, 'externalId'),
+  };
+}
+
+function assertConfirmResultOk(res: ConfirmVerificationResult): void {
+  if (res.ok) return;
+  if (res.reason === 'not_found') throw new HttpError(404, '未找到对应工位。');
+  if (res.reason === 'mail_owner_review_required') {
+    throw new HttpError(409, '受控邮件外发记录请前往「设置 → 目标与授权（邮件委托）」页面人工核验。');
+  }
+  throw new HttpError(409, VERIFY_ERR_MESSAGES[res.reason ?? ''] ?? `人工核验失败：${res.reason ?? 'unknown'}`);
+}
 
 export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModule {
   return {
     name: 'monitoring',
     async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
-      const humanMutation = (method === 'POST' && /^\/api\/workstreams\/[^/]+\/(?:plans(?:\/[^/]+\/run)?|subscriptions|events\/[^/]+\/resolve)$/.test(p)) ||
+      const humanMutation = (method === 'POST' && (
+        /^\/api\/workstreams\/[^/]+\/(?:plans(?:\/[^/]+\/run)?|subscriptions|events\/[^/]+\/resolve|verifications\/confirm)$/.test(p)
+        || /^\/api\/actions\/[^/]+\/reconcile$/.test(p)
+      )) ||
         (method === 'PATCH' && /^\/api\/workstreams\/[^/]+\/plans\/[^/]+$/.test(p)) ||
         (method === 'DELETE' && /^\/api\/workstreams\/[^/]+\/(?:plans|subscriptions)\/[^/]+$/.test(p));
-      if (humanMutation && !ownerSessionKey) throw new HttpError(403, '修改监控、订阅或人工核验事件需要已配对的用户会话。');
+      if (humanMutation && !ownerSessionKey) throw new HttpError(403, '修改监控、订阅或人工核验操作需要已配对的用户会话。');
 
       const getMatch = /^\/api\/workstreams\/([^/]+)\/monitoring$/.exec(p);
       if (method === 'GET' && getMatch) {
@@ -44,10 +109,52 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
         sendJson(200, {
           slug,
           businessHealth: detail.workstream.businessHealth ?? [],
+          unverifiedActions: detail.unverifiedActions ?? [],
           plans: deps.monitors.listPlans(slug),
           subscriptions: deps.subscriptions.listSubscriptions(slug),
           events: deps.events.listBySlug(slug, { limit: 40 }),
         });
+        return true;
+      }
+
+      const verifyMatch = /^\/api\/workstreams\/([^/]+)\/verifications\/confirm$/.exec(p);
+      if (method === 'POST' && verifyMatch) {
+        if (!deps.confirmVerification) throw new HttpError(503, '工位人工核验服务未启用。');
+        const slug = decodePathParam(verifyMatch[1]);
+        const payload = parseVerificationPayload(await readJson(8192));
+        const res = deps.confirmVerification(slug, { ...payload, actor: 'user' });
+        assertConfirmResultOk(res);
+        sendJson(200, { ok: true, settled: Boolean(res.settled), verification: res.verification });
+        return true;
+      }
+
+      const actionReconcileMatch = /^\/api\/actions\/([^/]+)\/reconcile$/.exec(p);
+      if (method === 'POST' && actionReconcileMatch) {
+        if (!deps.actions) throw new HttpError(503, '外发台账核验服务未启用。');
+        const actionId = decodePathParam(actionReconcileMatch[1]);
+        const payload = parseVerificationPayload(await readJson(8192));
+        const act = deps.actions.getById(actionId);
+        if (!act) throw new HttpError(404, '未找到对应外发记录。');
+        if (act.platform === 'email' && act.actionType === 'send') {
+          throw new HttpError(409, '受控邮件外发记录请前往「设置 → 目标与授权（邮件委托）」页面人工核验。');
+        }
+        if (act.scopeId.startsWith('ws:')) {
+          if (!deps.confirmVerification) throw new HttpError(503, '工位人工核验服务未启用。');
+          const res = deps.confirmVerification(act.scopeId.slice(3), {
+            actionId: act.id, taskId: act.taskId, outcome: payload.outcome, note: payload.note,
+            externalUrl: payload.externalUrl, externalId: payload.externalId, actor: 'user',
+          });
+          assertConfirmResultOk(res);
+          sendJson(200, { ok: true, settled: Boolean(res.settled), verification: res.verification, action: deps.actions.getById(act.id) });
+          return true;
+        }
+        const owner = { taskId: act.taskId || 'manual_verify', scopeId: act.scopeId };
+        const finishInput = { actionId: act.id, status: payload.outcome, note: payload.note, externalUrl: payload.externalUrl, externalId: payload.externalId };
+        const reconciled = deps.reconcileMainAction
+          ? deps.reconcileMainAction(finishInput, owner)
+          : (() => { const action = deps.actions!.finish(finishInput, owner, 'uncertain', 'user_reconcile'); return { updated: Boolean(action), action }; })();
+        if (!reconciled.updated || !reconciled.action) throw new HttpError(409, '该外发记录当前不可核验或已完成可信核验，请刷新查看。');
+        sendJson(200, { ok: true, action: reconciled.action });
         return true;
       }
 

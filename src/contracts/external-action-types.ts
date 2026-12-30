@@ -102,6 +102,7 @@ export interface ExternalActionRepo {
   getById(actionId: string): ExternalActionRecord | null;
   listRecent(query?: ExternalActionListQuery): ExternalActionRecord[];
   listByTask?(taskId: string): ExternalActionRecord[];
+  listUnverifiedByScope?(scopeId: string): ExternalActionRecord[];
   markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[];
   markAllReservedUncertain(note: string): ExternalActionRecord[];
 }

@@ -19,7 +19,7 @@ import {
 
 export interface WorkstreamViewDeps {
   tasks?: Pick<TaskQueryPort, 'listActiveTasks'>;
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listUnverifiedByScope'>;
   monitorRepo?: MonitorPlanRepo;
   subscriptionRepo?: EventSubscriptionRepo;
   eventRepo?: EventInboxRepo;
@@ -41,6 +41,7 @@ export function enrichWorkstreamView(
   ws: WorkstreamRecord,
   chatMessageCount: number,
   recoveryEvents: readonly WorkstreamActivityItem[] = [],
+  scopedActions?: ReturnType<typeof partitionScopeActions>,
 ): WorkstreamRecord {
   let latest = deps.activity?.getLatest(ws.slug);
   if (!latest && ws.recentRuns.length > 0) {
@@ -52,7 +53,7 @@ export function enrichWorkstreamView(
       at: r.receipt?.finishedAt || r.updatedAt,
     };
   }
-  const { inFlightActions, unresolvedActions } = partitionScopeActions(deps, ws);
+  const { inFlightActions, unresolvedActions } = scopedActions ?? partitionScopeActions(deps, ws);
   const readTrace = deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => deps.activity!.readTaskTrace(r) : undefined;
   const businessHealth = deps.monitorRepo && deps.subscriptionRepo && deps.eventRepo
     ? buildBusinessHealth(
@@ -98,7 +99,8 @@ export function buildWorkstreamDetailView(
     .filter((item) => !seenIds.has(item.id) && Boolean(seenIds.add(item.id) || true))
     .sort((a, b) => b.at.localeCompare(a.at))
     .slice(0, 60);
-  const enriched = enrichWorkstreamView(deps, ws, chatMessageCount, recovery);
+  const scoped = partitionScopeActions(deps, ws);
+  const enriched = enrichWorkstreamView(deps, ws, chatMessageCount, recovery, scoped);
   const monitorPlans = deps.monitorRepo?.listPlans(ws.slug);
   const subscriptions = deps.subscriptionRepo?.listSubscriptions(ws.slug);
   const pendingEvents = deps.eventRepo?.listBySlug(ws.slug, { limit: 30 });
@@ -106,6 +108,6 @@ export function buildWorkstreamDetailView(
     workstream: enriched, scopeId, chatMessages,
     scopeSummary: scopeCtx?.summaryText || undefined, scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
     activity, lastMonitor: monitorPlans?.length ? (deps.activity?.getLastMonitor(ws.slug) ?? null) : null,
-    monitorPlans, subscriptions, pendingEvents,
+    monitorPlans, subscriptions, pendingEvents, unverifiedActions: scoped.unresolvedActions,
   };
 }

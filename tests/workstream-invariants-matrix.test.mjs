@@ -219,7 +219,6 @@ test('6. replayed done completion via TaskCompletionCoordinator.drain settles su
     let coord;
     try {
       h.workstreams.createWorkstream({ slug: 'rp-ops', title: 'RP Ops', autonomy: 'full' });
-      h.store.schedule.openCircuit('rp-ops', 'task_old', 'effect_started');
       h.workstreams.updateWorkstream('rp-ops', { waitFor: 'user', waitReason: 'await confirm' });
       const { task: oldTask } = h.tasks.dispatchTask({
         kind: 'research', title: 'Interrupted old task', project: 'rp-ops', scopeId: 'ws:rp-ops',
@@ -227,6 +226,7 @@ test('6. replayed done completion via TaskCompletionCoordinator.drain settles su
       }, undefined, { origin: 'user_workstream' });
       h.store.tasks.claim(oldTask);
       h.store.tasks.updateStatus(oldTask.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      h.store.schedule.openCircuit('rp-ops', oldTask.id, 'effect_started');
 
       const { task: repTask } = h.tasks.dispatchTask({
         kind: 'workstream-step', title: 'Replay replacement', project: 'rp-ops', scopeId: 'ws:rp-ops',
