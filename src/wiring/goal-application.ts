@@ -241,6 +241,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     verificationHistory:host.verificationHistory,
     recoveryHistory:host.recoveryHistory,
     taskHasExternalEffects:host.taskHasExternalEffects,
+    kickReconcile:host.kickReconcile,
     evaluateTaskDisplayStatus,
     evaluateRunDisplayStatus,
     availableRecoveryActions,

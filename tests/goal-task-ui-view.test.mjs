@@ -919,3 +919,40 @@ test('snapshot exposes policy displayStatus/history/actions and POST /recover-ta
   const fbAgain = await callFallback({ taskId: 't-verif', expectedAttemptId: 'att-1', mode: 'reverify', requestKey: 'fb-4' });
   assert.deepEqual(fbAgain, { status: 409, payload: { accepted: false, reason: 'verification_not_blocked' } });
 });
+
+test('cancelling run with effect_unverified is never double-counted as running or pending_action and exposes immediate cancel UI', () => {
+  const cancellingRun = {
+    id: 'r-cancel',
+    goalId: 'g-1',
+    title: 'CSDN 每日发帖',
+    state: 'active',
+    mode: 'cancelling',
+    revision: 2,
+    accepted: false,
+    displayStatus: { code: 'active_running', label: '正在取消', reason: 'Run cancellation in progress', needsUserAction: false },
+    tasks: [
+      { id: 't-done', state: 'succeeded', blocker: null },
+      { id: 't-unv', state: 'waiting', blocker: 'effect_unverified', availableActions: ['reconcile_effect'] },
+      { id: 't-c', state: 'cancelled', blocker: null },
+    ],
+    verifications: [],
+  };
+  const snap = {
+    goals: [{ id: 'g-1', state: 'active', kind: 'recurring' }],
+    runs: [cancellingRun],
+    approvals: [],
+    scopeRequests: [],
+    occurrences: [],
+  };
+  const metrics = computeTaskMetrics(snap);
+  assert.equal(metrics.runningRuns, 0, 'cancelling run must not count as active running');
+  assert.equal(metrics.pending, 0, 'cancelling run must not count as pending_action');
+  assert.equal(matchesStateFilter(cancellingRun, 'runs', 'running'), false);
+  assert.equal(matchesStateFilter(cancellingRun, 'runs', 'pending_action'), false);
+  assert.equal(activeTriggerStatus(snap, 'g-1')?.label, '正在取消');
+  assert.equal(latestRunIssue(snap, 'g-1'), null);
+  const taskHtml = buildTaskRecoveryMarkup(cancellingRun.tasks[1], cancellingRun, { taskIndex: 3, taskTotal: 5 });
+  assert.match(taskHtml, /正在取消（保留待核实记录）/);
+  assert.match(taskHtml, /data-action="run-cancel" data-id="r-cancel" data-revision="2">立即取消</);
+  assert.doesNotMatch(taskHtml, /核实执行结果/);
+});

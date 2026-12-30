@@ -161,8 +161,11 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     return !matches.some(rule=>rule.mode==='deny')&&matches.some(rule=>ruleInGoalScope(r.definition,rule)&&risks.indexOf(rule.maxRisk)>=risks.indexOf(a.operation.risk));
   }
   settleReconciliation(a:GoalUnknownAction,proof:GoalEffectProof,n:number){
-    return this.tx(()=>{if(!this.unknownActionScope(a,n)||!this.authority.settleEffect(a.id,a.attemptId,proof,n))return false;
-      return this.execution.reconcileEffect(a.taskId,n);});
+    return this.tx(()=>{
+      if(proof.state==='unknown')return this.execution.cancelUnverified(a.taskId,n);
+      if(!this.unknownActionScope(a,n)||!this.authority.settleEffect(a.id,a.attemptId,proof,n))return false;
+      return this.execution.reconcileEffect(a.taskId,n);
+    });
   }
   reconcileEffect(t:string,n:number){return this.tx(()=>this.execution.reconcileEffect(t,n));}
   canCollaborate(id:string,l:string,r:GoalCollaborationRequest,n:number){return !this.isStopped()&&this.collaboration.canRequest(id,l,r,n);}

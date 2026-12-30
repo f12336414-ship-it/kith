@@ -412,6 +412,7 @@ document.addEventListener('click',async e=>{
       pendingTriggerNotice={goalId:target.goalId,prevRunIds:new Set((snapshot?.runs??[]).filter(r=>r.goalId===target.goalId).map(r=>r.id)),startedAt:Date.now()};
       message('已重新入队规划，请稍候…');
     }
+    else if(a==='run-cancel')message(res?.state==='cancelled'?'已取消执行。':'已发起取消执行，正在完成最后核验并收尾…');
     else if(a==='goal-authorize-auto')message('已切换为目标内全自动授权。');
     else if(a==='goal-authorize')message('目标授权已更新。');
     else message('');

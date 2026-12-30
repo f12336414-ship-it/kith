@@ -98,6 +98,6 @@ export type GoalTaskEvent=
  |{type:'reconcile_requested'}
  |{type:'human_review_required'}
  |{type:'human_review_resolved';action:'reverify'|'collect_evidence'|'revise_output'|'cancel';feedback?:string;capabilities?:readonly string[];requestKey:string}
- |{type:'cancelled'};
+ |{type:'cancelled';allowUnverifiedEffect?:boolean};
 export type GoalTaskReducer=(task:GoalTaskSnapshot,event:GoalTaskEvent)=>GoalTaskSnapshot;
 export interface GoalClaim {attempt:GoalAttempt;task:GoalTaskSnapshot;worker:GoalWorkerRegistration}

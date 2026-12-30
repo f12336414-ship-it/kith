@@ -502,7 +502,8 @@ export function createGoalRuntimeHost(o:Options){
     const verificationHistory=(runId:string):readonly VerificationHistoryEntry[]=>store.verificationHistory(runId);
     const recoveryHistory=(taskId:string):readonly RecoveryRecord[]=>port.recoveryHistory(taskId);
     const taskHasExternalEffects=(taskId:string):boolean=>port.taskHasExternalEffects(taskId);
-    return {db,port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,activeLaneSelection,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,recoverTask,resolveHumanReview,verificationHistory,recoveryHistory,taskHasExternalEffects,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+    const kickReconcile=()=>reconcile.kick();
+    return {db,port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,activeLaneSelection,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,recoverTask,resolveHumanReview,verificationHistory,recoveryHistory,taskHasExternalEffects,kickReconcile,start(){if(closed)throw Error('Runtime closed');scheduler.start();
       chat.start();memory.start();
       events.start();},async close(){if(closed)return;closed=true;
       try{await chat.dispose();

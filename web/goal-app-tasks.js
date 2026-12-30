@@ -48,6 +48,9 @@ export function isAutoRecoveringTask(task) {
 }
 
 export function deriveTaskDisplayStatus(task, run = null) {
+  if (run?.mode === 'cancelling' && task?.state === 'waiting' && task?.blocker === 'effect_unverified') {
+    return { code: 'active_running', label: '正在取消（保留待核实记录）', reason: '', needsUserAction: false };
+  }
   const blockedVerif = run ? taskHasBlockedVerification(run, task?.id) : false;
   if (task?.displayStatus?.code) {
     if (task.displayStatus.code === 'verifying' && blockedVerif) {
@@ -132,11 +135,11 @@ export function computeTaskMetrics(snapshot) {
   const activeGoals = goals.filter((g) => g.state === 'active').length;
   const pausedGoals = goals.filter((g) => g.state === 'paused').length;
   const acceptedRuns = runs.filter((r) => Boolean(r.accepted)).length;
-  const runningRuns = runs.filter((r) => deriveRunDisplayStatus(r).code === 'active_running').length;
+  const runningRuns = runs.filter((r) => deriveRunDisplayStatus(r).code === 'active_running' && r.mode !== 'cancelling').length;
   const autoRecoveringRuns = runs.filter((r) => matchesStateFilter(r, 'runs', 'auto_recovering')).length;
   let pendingTasks = 0;
   for (const r of runs) {
-    if (!['active', 'verifying'].includes(r.state) || r.mode === 'paused') continue;
+    if (!['active', 'verifying'].includes(r.state) || r.mode === 'paused' || r.mode === 'cancelling') continue;
     let countedInRun = 0;
     for (const t of r.tasks ?? []) {
       const ds = deriveTaskDisplayStatus(t, r);
@@ -199,6 +202,12 @@ function renderEvidenceChecklistMarkup(t, ds, esc) {
 }
 
 function renderTaskActionsMarkup(t, r, esc) {
+  if (r?.mode === 'cancelling') {
+    if (t?.state === 'waiting' && t?.blocker === 'effect_unverified') {
+      return `<div class="run-step-actions"><button type="button" class="btn btn-sm" data-action="run-cancel" data-id="${esc(r.id)}" data-revision="${esc(r.revision)}">立即取消</button></div>`;
+    }
+    return '';
+  }
   if (!Array.isArray(t.availableActions)) return '';
   const buttons = [];
   const attemptId = t.latestAttemptId ?? '';
@@ -446,6 +455,14 @@ export function latestFailedRunIssue(snapshot, goalId) {
 export function activeTriggerStatus(snapshot, goalId) {
   const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
   if (run) {
+    if (run.mode === 'cancelling') {
+      return {
+        kind: 'cancelling',
+        label: '正在取消',
+        detail: '正在完成取消收尾，不会继续执行后续步骤。',
+        runId: run.id,
+      };
+    }
     const ds = deriveRunDisplayStatus(run);
     if (ds.code === 'pending_action') {
       return {
@@ -508,7 +525,7 @@ export function activeTriggerStatus(snapshot, goalId) {
 /** Detect paused or verification-blocked status on a Goal's latest active/verifying Run. */
 export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
   const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
-  if (!run) return null;
+  if (!run || run.mode === 'cancelling') return null;
   const paused = run.mode === 'paused';
   const blockedVerifications = (run.verifications ?? []).filter((v) => v.state === 'blocked');
   const blockedReasons = [...new Set(
@@ -622,15 +639,17 @@ export function matchesStateFilter(item, tab, filter) {
   if (tab === 'runs') {
     if (!filter || filter === 'all') return true;
     const ds = deriveRunDisplayStatus(item);
-    if (filter === 'running') return ds.code === 'active_running';
+    if (filter === 'running') return ds.code === 'active_running' && item.mode !== 'cancelling';
     if (filter === 'auto_recovering') {
       return ['active', 'verifying'].includes(item.state)
         && item.mode !== 'paused'
+        && item.mode !== 'cancelling'
         && (ds.code === 'auto_recovering' || (item.tasks ?? []).some(isAutoRecoveringTask));
     }
     if (filter === 'pending_action') {
       return ['active', 'verifying'].includes(item.state)
         && item.mode !== 'paused'
+        && item.mode !== 'cancelling'
         && (ds.code === 'pending_action'
           || hasBlockedVerification(item)
           || (item.tasks ?? []).some((t) => deriveTaskDisplayStatus(t, item).code === 'pending_action' || t.blocker === 'human_review'));
@@ -838,12 +857,16 @@ export function createTasksController(deps) {
     const ds = deriveRunDisplayStatus(r);
     const selected = r.id === selectedRunId;
     const activeRun = r.state === 'active' || r.state === 'verifying';
-    const quickBtns = activeRun
-      ? [
-          btn(r.mode === 'paused' ? '恢复' : '暂停', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision),
-          btn('取消', 'run-cancel', r.id, r.revision),
-        ]
-      : [];
+    const isCancelling = activeRun && r.mode === 'cancelling';
+    const hasStoppingAttempt = isCancelling && (r.tasks ?? []).some((t) => t.state === 'running' || t.blocker === 'execution_stopping');
+    const quickBtns = !activeRun
+      ? []
+      : isCancelling
+        ? (hasStoppingAttempt ? ['<button type="button" class="btn btn-sm" disabled>正在停止…</button>'] : [btn('立即取消', 'run-cancel', r.id, r.revision)])
+        : [
+            btn(r.mode === 'paused' ? '恢复' : '暂停', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision),
+            btn('取消', 'run-cancel', r.id, r.revision),
+          ];
 
     return `<article class="task-row" data-run-id="${esc(r.id)}" data-state="${esc(r.state)}" data-display-status="${esc(ds.code)}" data-selected="${selected}" tabindex="0" role="button" aria-pressed="${selected}">
       <div class="task-row-head">
@@ -1015,7 +1038,10 @@ export function createTasksController(deps) {
 
   function renderRunDetail(snapshot, r) {
     const progress = runCountsLabel(r.tasks);
+    const runDs = deriveRunDisplayStatus(r);
     const activeRun = r.state === 'active' || r.state === 'verifying';
+    const isCancelling = activeRun && r.mode === 'cancelling';
+    const hasStoppingAttempt = isCancelling && (r.tasks ?? []).some((t) => t.state === 'running' || t.blocker === 'execution_stopping');
     const hasProviderBlock = r.verifications?.some((v) => v.reason === 'goal_provider_unavailable');
     const otherBlocked = [...new Set((r.verifications ?? []).filter((v) => v.state === 'blocked' && v.reason && v.reason !== 'goal_provider_unavailable').map((v) => goalReasonText(v.reason)))];
     const hasBudgetBlock = r.tasks.some((t) => t.blocker === 'budget') || r.verifications?.some((v) => v.reason === 'goal_budget_exhausted');
@@ -1026,15 +1052,16 @@ export function createTasksController(deps) {
       <header class="task-detail-head">
         <div class="task-detail-kicker">
           <span class="task-kind-pill">执行记录</span>
-          ${chip(r.state)}
+          ${statusChip(runDs.code, runDs.label)}
           <span class="task-mini-pill" data-tone="${r.accepted ? 'ok' : 'muted'}">${r.accepted ? '业务目标已验收' : '业务目标未验收'}</span>
         </div>
         <h3>${esc(r.title)}</h3>
       </header>
 
       ${activeRun || (hasBudgetBlock && r.budget) ? `<div class="task-detail-actions">
-        ${activeRun ? btn(r.mode === 'paused' ? '恢复执行' : '暂停执行', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision) : ''}
-        ${activeRun ? btn('取消执行', 'run-cancel', r.id, r.revision) : ''}
+        ${activeRun && !isCancelling ? btn(r.mode === 'paused' ? '恢复执行' : '暂停执行', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision) : ''}
+        ${activeRun && !isCancelling ? btn('取消执行', 'run-cancel', r.id, r.revision) : ''}
+        ${isCancelling ? (hasStoppingAttempt ? '<button type="button" class="btn btn-sm" disabled>正在安全停止…</button>' : btn('立即取消（保留待核实记录）', 'run-cancel', r.id, r.revision)) : ''}
         ${r.budget && hasBudgetBlock ? showBudget : ''}
       </div>` : ''}
 

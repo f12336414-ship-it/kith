@@ -87,7 +87,11 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
         }
       }
       break;
-    case 'cancelled':if(t.state==='ready'||t.state==='verifying'||t.state==='waiting'&&t.blocker!=='execution_stopping'&&t.blocker!=='effect_unverified')return next(t,'cancelled',null,clearActiveRepair);break;
+    case 'cancelled':
+      if(t.state==='ready'||t.state==='verifying'||(t.state==='waiting'&&t.blocker!=='execution_stopping'&&(t.blocker!=='effect_unverified'||e.allowUnverifiedEffect===true))){
+        return next(t,'cancelled',null,clearActiveRepair);
+      }
+      break;
   }
   throw Error('Illegal Goal task transition: '+t.state+' / '+String(e.type));
 }

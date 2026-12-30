@@ -125,4 +125,14 @@ export class SqliteGoalAttempts{
     this.transitions.converge(run.id,now);
     return true;
   }
+  cancelUnverified(taskId:string,now:number){
+    safeTime(now);
+    const task=getTask(this.db,taskId),run=task?getRun(this.db,task.runId):null;
+    if(!task||!run||run.mode!=='cancelling'||!['active','verifying'].includes(run.state)||task.state!=='waiting'||task.blocker!=='effect_unverified')return false;
+    const a=listAttempts(this.db,taskId).at(-1);
+    if(a&&!a.stopEvidence)return false;
+    this.transitions.apply(task,{type:'cancelled',allowUnverifiedEffect:true},now);
+    this.transitions.converge(run.id,now);
+    return true;
+  }
 }

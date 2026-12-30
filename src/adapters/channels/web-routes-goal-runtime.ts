@@ -48,6 +48,7 @@ interface Options{
   verificationHistory?(runId:string):readonly VerificationHistoryEntry[];
   recoveryHistory?(taskId:string):readonly RecoveryRecord[];
   taskHasExternalEffects?(taskId:string):boolean;
+  kickReconcile?():void;
   evaluateTaskDisplayStatus?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null):TaskDisplayStatus;
   evaluateRunDisplayStatus?(run:Pick<GoalRunSnapshot,'state'|'mode'|'acceptedEvidence'>,tasks:readonly GoalTaskSnapshot[],taskVerifications?:Readonly<Record<string,DisplayVerificationSummary|null|undefined>>,runVerification?:DisplayVerificationSummary|null):RunDisplayStatus;
   availableRecoveryActions?(task:GoalTaskSnapshot,latestVerification?:DisplayVerificationSummary|null):readonly RecoveryUiAction[];
@@ -347,7 +348,16 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
           if(goal[2]==='resume'&&prior?.definition.id.startsWith('legacy:')&&prior.definition.requiredCapabilities?.includes('capability.unresolved'))throw new HttpError(409,'请先核实迁移目标的能力和触发条件');
           accepted=Number.isSafeInteger(body.revision)&&d.port.pauseGoal(id,goal[2]==='pause',Number(body.revision),now);
         }
-      }else if(run)accepted=Number.isSafeInteger(body.revision)&&d.port.controlRun(decodeURIComponent(run[1]),run[2]==='pause'?'paused':run[2]==='resume'?'running':'cancelling',Number(body.revision),now);
+      }else if(run){
+        const runId=decodeURIComponent(run[1]);
+        accepted=Number.isSafeInteger(body.revision)&&d.port.controlRun(runId,run[2]==='pause'?'paused':run[2]==='resume'?'running':'cancelling',Number(body.revision),now);
+        if(accepted&&run[2]==='cancel'){
+          d.kickReconcile?.();
+          const updated=d.port.getRun(runId);
+          ctx.sendJson(200,{accepted:true,state:updated?.state??null,mode:updated?.mode??null});
+          return true;
+        }
+      }
       else if(worker){
         if(typeof body.revision!=='string')throw new HttpError(400,'缺少 Worker 版本');
         accepted=d.port.retireWorker(decodeURIComponent(worker[1]),body.revision);
