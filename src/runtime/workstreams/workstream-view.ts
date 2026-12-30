@@ -16,6 +16,7 @@ import {
   partitionPendingActions,
   resolveWorkstreamStatusLabel,
 } from './workstream-state-machine.js';
+import { deriveWorkstreamRuntimeState } from './workstream-state-projection.js';
 
 export interface WorkstreamViewDeps {
   tasks?: Pick<TaskQueryPort, 'listActiveTasks'>;
@@ -65,10 +66,28 @@ export function enrichWorkstreamView(
     buildPlatformHealth(ws, unresolvedActions, readTrace, inFlightActions),
     businessHealth,
   );
+  const hasRecurringMonitor = Boolean(
+    ws.monitor
+    || deps.monitorRepo?.listPlans(ws.slug).some((p) => p.status === 'active' || p.status === 'error')
+    || deps.subscriptionRepo?.listSubscriptions(ws.slug).some((s) => s.enabled),
+  );
+  const runtimeState = deriveWorkstreamRuntimeState({
+    status: ws.status,
+    autonomy: ws.autonomy,
+    rawWaitFor: ws.waitFor,
+    waitReason: ws.waitReason,
+    circuit: ws.circuit ?? null,
+    recentRuns: ws.recentRuns,
+    activeRunCount: ws.activeRunCount,
+    hasRunningTask: ws.phase === 'running',
+    hasScheduledWakeup: Boolean(ws.nextWakeup),
+    hasRecurringMonitor,
+    unverifiedActionCount: unresolvedActions.length,
+  });
   const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, unresolvedActions, recoveryEvents);
   const mood = classifyWorkstreamMood(ws, platformHealth, businessHealth, diagnosis);
   const statusLabel = resolveWorkstreamStatusLabel(mood, diagnosis, platformHealth);
-  return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis, mood, statusLabel };
+  return { ...ws, runtimeState, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis, mood, statusLabel };
 }
 
 /** Assemble the full detail view (messages, activity timeline, monitor plans, events) in one projection pass. */

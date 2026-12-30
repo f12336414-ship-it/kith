@@ -95,7 +95,7 @@ async function bootstrap(): Promise<void> {
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus, undefined, undefined, isSchedulerStopped);
   const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });
   workstreamActivity.start();
-  const workstreams = new WorkstreamService({ memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader, workstreamRepo: storage.workstreams, actionRepo: storage.actions, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, eventRepo: storage.events, activity: workstreamActivity, messageRepo: storage.messages, eventBus });
+  const workstreams = new WorkstreamService({ memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader, workstreamRepo: storage.workstreams, scheduleRepo: storage.schedule, actionRepo: storage.actions, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, eventRepo: storage.events, activity: workstreamActivity, messageRepo: storage.messages, eventBus });
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({

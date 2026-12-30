@@ -3,9 +3,10 @@ import { profileName } from '../../contracts/browser-profiles.js';
 import { createHash } from 'node:crypto';
 import type { ProactiveStateRecord, SkillSummary } from '../../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, CreateWorkstreamInput, WorkstreamAutonomy, WorkstreamPhase, WorkstreamRecord, WorkstreamStatus } from '../../contracts/workstream-types.js';
-import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../../contracts/ports.js';
+import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamCircuitRecord, WorkstreamMetaRow, WorkstreamRuns } from '../../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../../domain/memory/frontmatter.js';
 import { parsePlatformList } from './platform-catalog.js';
+import { deriveWorkstreamRuntimeState, normalizePersistedWaitFor } from './workstream-state-projection.js';
 
 const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
 const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
@@ -66,8 +67,17 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   if (patch.wakeAt !== undefined || patch.status === 'archived' || patch.status === 'done') delete meta.wakeAt;
   if (patch.status && VALID_STATUSES.has(patch.status)) meta.status = patch.status;
   if (patch.autonomy && VALID_AUTONOMY.has(patch.autonomy)) meta.autonomy = patch.autonomy;
-  if (patch.waitFor !== undefined) meta.waitFor = patch.waitFor.trim().replace(/[\r\n]+/g, ' ');
-  if (patch.waitReason !== undefined) meta.waitReason = patch.waitReason.trim().replace(/[\r\n]+/g, ' ');
+  if (patch.waitFor !== undefined) {
+    const cleanWait = normalizePersistedWaitFor(patch.waitFor);
+    if (cleanWait) meta.waitFor = cleanWait;
+    else delete meta.waitFor;
+  }
+  if (meta.waitFor === 'circuit_open') delete meta.waitFor;
+  if (patch.waitReason !== undefined) {
+    const cleanReason = patch.waitReason.trim().replace(/[\r\n]+/g, ' ');
+    if (cleanReason && patch.waitFor?.trim() !== 'circuit_open') meta.waitReason = cleanReason;
+    else delete meta.waitReason;
+  }
   if (patch.platforms !== undefined) meta.platform = patch.platforms.map((s) => s.trim()).filter(Boolean).join(', ');
   if (patch.browserProfile !== undefined) meta.browserProfile = profileName(patch.browserProfile);
   if (patch.cadence !== undefined) meta.cadence = patch.cadence.trim();
@@ -112,8 +122,8 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
     autonomy,
     controlRevision: 1,
     bodyRevision,
-    waitFor: meta.waitFor?.trim() || undefined,
-    waitReason: meta.waitReason?.trim() || undefined,
+    waitFor: normalizePersistedWaitFor(meta.waitFor),
+    waitReason: meta.waitFor?.trim() === 'circuit_open' ? undefined : (meta.waitReason?.trim() || undefined),
     monitor: meta.monitor?.trim() || undefined,
     monitorIntervalSec: Number.isFinite(rawInt) ? Math.max(60, rawInt) : 300,
     monitorNetwork: (meta.monitorNetwork ?? '').trim().toLowerCase() === 'true',
@@ -150,11 +160,12 @@ export function buildWorkstreamRecord(
   topics: ProactiveStateRecord[],
   artifacts: ArtifactPort,
   sqlRow?: WorkstreamMetaRow | null,
+  circuit?: WorkstreamCircuitRecord | null,
 ): WorkstreamRecord {
   const fileRow = extractWorkstreamMetaRow(entry);
   const status = (sqlRow?.status as WorkstreamStatus) ?? fileRow.status;
   const autonomy = (sqlRow?.autonomy as WorkstreamAutonomy) ?? fileRow.autonomy;
-  const waitFor = sqlRow ? sqlRow.waitFor : fileRow.waitFor;
+  const waitFor = normalizePersistedWaitFor(sqlRow ? sqlRow.waitFor : fileRow.waitFor);
   const waitReason = sqlRow ? sqlRow.waitReason : fileRow.waitReason;
   const browserProfile = sqlRow ? sqlRow.browserProfile : fileRow.browserProfile;
   const rawPlatforms = sqlRow?.platforms?.length ? sqlRow.platforms : fileRow.platforms;
@@ -166,20 +177,29 @@ export function buildWorkstreamRecord(
 
   const nextWakeup = workstreamTimer(row.slug, topics);
   const hasWakeFrontmatter = Boolean(parseFrontmatter(entry.content).meta.wakeAt?.trim());
-  const unregistered = !nextWakeup && (row.waitFor === 'time' || hasWakeFrontmatter);
-  const missingTimer = unregistered;
-  const phase: WorkstreamPhase =
-    status === 'done' || status === 'archived'
-      ? 'done'
-      : runs.running
-        ? 'running'
-        : row.waitFor === 'user' || missingTimer
-          ? 'waiting_user'
-          : row.waitFor === 'circuit_open'
-            ? 'circuit_open'
-            : row.waitFor || nextWakeup
-              ? 'waiting_event'
-              : 'ready';
+  const legacyWakeAtWarning = Boolean(!nextWakeup && hasWakeFrontmatter && row.waitFor !== 'time');
+  const runtimeState = deriveWorkstreamRuntimeState({
+    status,
+    autonomy,
+    rawWaitFor: row.waitFor,
+    waitReason: row.waitReason,
+    circuit: circuit ?? null,
+    recentRuns: runs.recent,
+    activeRunCount: runs.active,
+    hasRunningTask: runs.running,
+    hasScheduledWakeup: Boolean(nextWakeup),
+    hasRecurringMonitor: Boolean(row.monitor),
+  });
+  const missingTimer = runtimeState.blocker?.kind === 'time_unregistered';
+  const phase: WorkstreamPhase = runtimeState.phase;
+  const effectiveWaitReason =
+    missingTimer
+      ? runtimeState.blocker?.reason
+      : legacyWakeAtWarning && !row.waitReason && !circuit?.detail
+        ? '定时未登记，等待 Kith 自动排期。'
+        : phase === 'circuit_open'
+          ? (circuit?.detail || row.waitReason)
+          : row.waitReason;
   const latestRunAt = runs.recent[0]?.updatedAt ?? '';
 
   return {
@@ -189,7 +209,11 @@ export function buildWorkstreamRecord(
     autonomy,
     phase,
     waitFor: missingTimer ? 'user' : row.waitFor,
-    waitReason: unregistered ? [row.waitReason, '定时未登记，等待 Kith 自动排期。'].filter(Boolean).join(' · ') : row.waitReason,
+    waitReason: effectiveWaitReason,
+    blocker: runtimeState.blocker,
+    circuit: circuit ?? null,
+    runtimeState,
+    ...(legacyWakeAtWarning ? { legacyWakeAtWarning: true } : {}),
     monitor: row.monitor,
     monitorIntervalSec: row.monitorIntervalSec,
     monitorNetwork: row.monitorNetwork,

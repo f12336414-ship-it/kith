@@ -33,7 +33,7 @@ function readRetryCount(task: TaskRecord): number {
 }
 
 export function buildPlatformHealth(
-  ws: Pick<WorkstreamRecord, 'platforms' | 'waitFor' | 'recentRuns'>,
+  ws: Pick<WorkstreamRecord, 'platforms' | 'waitFor' | 'recentRuns' | 'circuit'>,
   unresolvedActions: readonly ExternalActionRecord[] = [],
   readTrace?: TraceReader,
   inFlightActions: readonly ExternalActionRecord[] = [],
@@ -108,7 +108,7 @@ export function buildPlatformHealth(
 
   const ckptLower = ((humanCheckRun ?? latestRun)?.checkpointJson ?? '').toLowerCase();
   const cleanDone = !runningRun && latestRun?.status === 'done' && !latestRun.receipt?.platformIssues?.length
-    && ws.waitFor !== 'circuit_open' && !ws.waitFor?.toLowerCase().startsWith('login:');
+    && !ws.circuit && !ws.waitFor?.toLowerCase().startsWith('login:');
   for (const [key, item] of map.entries()) {
     if (cleanDone && !item.uncertainActionId && item.taskId && item.taskId !== latestRun.id) {
       map.set(key, { ...item, status: 'ok', detail: '最近一轮已完成', taskId: latestRun.id, updatedAt: latestRun.receipt?.finishedAt ?? latestRun.updatedAt });
@@ -170,7 +170,7 @@ export function extractRecoveryEvents(
 }
 
 export function buildWorkstreamDiagnosis(
-  ws: Pick<WorkstreamRecord, 'slug' | 'title' | 'status' | 'phase' | 'waitFor' | 'waitReason' | 'recentRuns'>,
+  ws: Pick<WorkstreamRecord, 'slug' | 'title' | 'status' | 'phase' | 'waitFor' | 'waitReason' | 'recentRuns' | 'circuit' | 'blocker' | 'legacyWakeAtWarning'>,
   platformHealth: readonly WorkstreamPlatformHealth[] = [],
   unresolvedActions: readonly ExternalActionRecord[] = [],
   recoveryEvents: readonly WorkstreamActivityItem[] = []
@@ -259,9 +259,9 @@ export function buildWorkstreamDiagnosis(
       platforms: badNames.length ? badNames : undefined, recoverySummary, actions,
     };
   }
-  if (!isRunning && ws.waitReason?.includes('定时未登记')) {
+  if (!isRunning && (ws.legacyWakeAtWarning || ws.blocker?.kind === 'time_unregistered' || ws.waitReason?.includes('定时未登记'))) {
     return {
-      code: 'missing_timer', severity: 'warn', title: '定时唤醒未登记', cause: ws.waitReason,
+      code: 'missing_timer', severity: 'warn', title: '定时唤醒未登记', cause: ws.waitReason || '定时未登记，等待 Kith 自动排期。',
       guide: '该工位当前没有生效的系统定时器，不会自动唤醒。点「让 Kith 自动排期」或「立即跑一轮」即可由 Kith 自行重新登记。',
       recoverySummary,
       actions: [

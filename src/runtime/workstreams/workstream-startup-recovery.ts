@@ -85,14 +85,14 @@ export function clearCircuitOnWorkstreamRecovery(
   if (!ver.canSettleRoot) return false;
   const isUserTask = Boolean(task && task.kind !== 'workstream-step' && task.kind !== 'system-sandbox');
   let recovered = false;
-  if (circuit || ws.waitFor === 'circuit_open') {
-    if (circuit && circuit.taskId === receipt.taskId) return false;
-    const allowClear = !circuit || canClearEffectCircuit({
+  if (circuit) {
+    if (circuit.taskId === receipt.taskId) return false;
+    const allowClear = canClearEffectCircuit({
       circuit, settledTaskId: targetId, settledCanClose: ver.canSettleRoot,
       taskRepo: deps.taskRepo, actionRepo: deps.actionRepo, verifications: deps.verifications, scopePendingActions: scopePending,
     });
     if (allowClear) {
-      if (circuit) deps.schedule.clearCircuit(slug);
+      deps.schedule.clearCircuit(slug);
       transitionWorkstreamWait(deps.workstreams, slug, { type: 'circuit_cleared', ws });
       deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
       recovered = true;
@@ -165,11 +165,11 @@ export function recoverInterruptedWorkstreams(deps: {
   const recovered: string[] = [];
   for (const meta of deps.workstreams.automaticTargets()) {
     const circuit = deps.schedule.getCircuit(meta.slug);
-    if (meta.waitFor !== 'circuit_open' && !circuit) continue;
+    if (!circuit) continue;
     const ws = deps.workstreams.getWorkstream(meta.slug);
     const latest = ws?.recentRuns[0];
     if (!ws || ws.status !== 'active' || ws.activeRunCount || latest?.status !== 'done') continue;
-    if (latest.receipt?.platformIssues?.length || (circuit && latest.id === circuit.taskId)) continue;
+    if (latest.receipt?.platformIssues?.length || latest.id === circuit.taskId) continue;
     const scopePending = pendingScopeActions(deps.actionRepo, ws.slug, activeTasks);
     if (scopePending.length > 0) continue;
     const latestRootId = readSupersedesTaskId(latest);
@@ -180,11 +180,11 @@ export function recoverInterruptedWorkstreams(deps: {
       scopePendingActions: scopePending, taskVerifications: latestRootId && deps.verifications ? deps.verifications.listByTask(latestRootId) : [], circuit,
     });
     if (!loopVer.canSettleRoot) continue;
-    if (circuit && !canClearEffectCircuit({
+    if (!canClearEffectCircuit({
       circuit, settledTaskId: latestRootId, settledCanClose: loopVer.canSettleRoot,
       taskRepo: { getById: lookupTask }, actionRepo: deps.actionRepo, verifications: deps.verifications, scopePendingActions: scopePending,
     })) continue;
-    if (circuit) deps.schedule.clearCircuit(ws.slug);
+    deps.schedule.clearCircuit(ws.slug);
     transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'circuit_cleared', ws });
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
     recovered.push(ws.slug);
@@ -249,7 +249,7 @@ export function recoverInterruptedWorkstreams(deps: {
       const uncertain = safety.unresolvedActions;
       const needReadOnly = safety.requiresReadOnly;
       const readOnlyReconcile = stale.some((t) => parseWorkstreamTaskMeta(t).isReadOnlyReconcile && t.humanCheckReason === 'crash_interrupted') && needReadOnly;
-      if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || circuit) && !readOnlyReconcile)) continue;
+      if (ws.waitFor === 'user' || (circuit && !readOnlyReconcile)) continue;
 
       const latest = stale[0];
       const target = resolveRootHumanCheckTarget(stale, safety.allHumanChecks) ?? latest;

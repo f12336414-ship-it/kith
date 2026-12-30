@@ -12,6 +12,50 @@ export type WorkstreamStatus = 'active' | 'paused' | 'done' | 'archived';
 export type WorkstreamAutonomy = 'full' | 'draft' | 'manual';
 export type WorkstreamPhase = 'ready' | 'running' | 'waiting_event' | 'waiting_user' | 'circuit_open' | 'done';
 export type WorkstreamMood = 'working' | 'attention' | 'slacking' | 'sick';
+export type WorkstreamBlockerKind = 'login' | 'user' | 'capability' | 'signal' | 'time_unregistered';
+export type WorkstreamRecoveryOwner =
+  | 'none'
+  | 'task_lane'
+  | 'approval_gate'
+  | 'verification'
+  | 'circuit_breaker'
+  | 'login_manager'
+  | 'user'
+  | 'evolution'
+  | 'signal_watcher'
+  | 'scheduler';
+
+export interface WorkstreamBlocker {
+  kind: WorkstreamBlockerKind;
+  code: string;
+  reason?: string;
+  recoveryOwner: 'login_manager' | 'user' | 'evolution' | 'signal_watcher' | 'scheduler';
+}
+
+export interface WorkstreamCircuitView {
+  taskId: string;
+  reason: 'effect_started' | 'transient' | 'failed' | 'burst';
+  detail?: string;
+  openedAt?: string;
+}
+
+export interface WorkstreamRuntimeState {
+  control: { status: WorkstreamStatus; autonomy: WorkstreamAutonomy };
+  blocker: WorkstreamBlocker | null;
+  circuit: WorkstreamCircuitView | null;
+  activeTasks: {
+    total: number;
+    running: number;
+    queued: number;
+    waitingApproval: number;
+    needsHumanCheck: number;
+  };
+  unverifiedActionCount: number;
+  hasScheduledWakeup: boolean;
+  hasRecurringMonitor: boolean;
+  phase: WorkstreamPhase;
+  recoveryOwner: WorkstreamRecoveryOwner;
+}
 
 export interface WorkstreamArtifact {
   name: string;
@@ -78,6 +122,10 @@ export interface WorkstreamRecord {
   phase: WorkstreamPhase;
   waitFor?: string;
   waitReason?: string;
+  blocker?: WorkstreamBlocker | null;
+  circuit?: WorkstreamCircuitView | null;
+  runtimeState?: WorkstreamRuntimeState;
+  legacyWakeAtWarning?: boolean;
   monitor?: string;
   monitorIntervalSec?: number;
   monitorNetwork?: boolean;

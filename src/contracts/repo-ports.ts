@@ -235,10 +235,18 @@ export interface WorkstreamRepo {
   runSummary(slug: string): WorkstreamRuns;
   nextRunIndex?(slug: string): number;
   getRunSeq?(slug: string): number;
+  getCircuit?(slug: string): WorkstreamCircuitRecord | null;
   delete(slug: string): boolean;
 }
 
 export type CircuitReason = 'effect_started' | 'transient' | 'failed' | 'burst';
+
+export interface WorkstreamCircuitRecord {
+  taskId: string;
+  reason: CircuitReason;
+  detail?: string;
+  openedAt?: string;
+}
 
 export interface PendingWorkAction {
   slug: string;
@@ -260,7 +268,7 @@ export interface StepSettlementCommit {
   recordVerifications?: Array<Omit<TaskVerificationRecord, 'updatedAt'>>;
   eventOps?: EventResolutionOp[];
   enqueue?: { action: PendingWorkAction; source: string };
-  openCircuit?: { slug: string; taskId: string; reason: CircuitReason };
+  openCircuit?: { slug: string; taskId: string; reason: CircuitReason; detail?: string };
   clearCircuitSlug?: string;
   controlPatch?: {
     slug: string;
@@ -281,8 +289,8 @@ export interface WorkstreamScheduleRepo {
   pendingActions(): PendingWorkAction[];
   finishAction(slug: string, key: string): void;
   cancelActions(slug?: string, source?: string): void;
-  openCircuit(slug: string, taskId: string, reason: CircuitReason): void;
-  getCircuit(slug: string): { taskId: string; reason: CircuitReason } | null;
+  openCircuit(slug: string, taskId: string, reason: CircuitReason, detail?: string): void;
+  getCircuit(slug: string): WorkstreamCircuitRecord | null;
   clearCircuit(slug: string): void;
 }
 export type { SchedulerControlRepo, SchedulerControlState } from './task-control-types.js';

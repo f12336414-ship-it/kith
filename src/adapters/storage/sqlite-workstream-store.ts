@@ -3,7 +3,12 @@ import { SELECT_TASKS } from './sqlite-task-store.js';
 import { mapTaskRow } from './sqlite-schema.js';
 import { workstreamScopeId } from '../../contracts/context-types.js';
 import type { DatabaseSync } from 'node:sqlite';
-import type { WorkstreamMetaRow, WorkstreamRepo } from '../../contracts/ports.js';
+import type { CircuitReason, WorkstreamCircuitRecord, WorkstreamMetaRow, WorkstreamRepo } from '../../contracts/ports.js';
+
+function cleanWaitFor(raw?: string | null): string | null {
+  const s = (raw ?? '').trim().replace(/[\r\n]+/g, ' ');
+  return !s || s === 'circuit_open' ? null : s;
+}
 
 function parseStringArray(raw: unknown): string[] {
   if (typeof raw !== 'string') return [];
@@ -24,7 +29,7 @@ function mapWorkstreamRow(r: Record<string, unknown>): WorkstreamMetaRow {
     autonomy: String(r.autonomy),
     controlRevision: Number(r.control_revision ?? 1),
     bodyRevision: typeof r.body_revision === 'string' && r.body_revision ? r.body_revision : undefined,
-    waitFor: typeof r.wait_for === 'string' && r.wait_for ? r.wait_for : undefined,
+    waitFor: cleanWaitFor(typeof r.wait_for === 'string' ? r.wait_for : undefined) ?? undefined,
     waitReason: typeof r.wait_reason === 'string' && r.wait_reason ? r.wait_reason : undefined,
     monitor: typeof r.monitor === 'string' && r.monitor ? r.monitor : undefined,
     monitorIntervalSec: Number(r.monitor_interval_sec ?? 300),
@@ -56,8 +61,17 @@ export function updateWorkstreamControlInTx(
   };
   if (patch.status !== undefined) push('status', patch.status);
   if (patch.autonomy !== undefined) push('autonomy', patch.autonomy);
-  if (patch.waitFor !== undefined) push('wait_for', patch.waitFor || null);
-  if (patch.waitReason !== undefined) push('wait_reason', patch.waitReason || null);
+  if (patch.waitFor !== undefined) {
+    const cleaned = cleanWaitFor(patch.waitFor);
+    push('wait_for', cleaned);
+    if (patch.waitFor.trim() === 'circuit_open' && patch.waitReason === undefined) {
+      push('wait_reason', null);
+    }
+  }
+  if (patch.waitReason !== undefined) {
+    const ignoreCircuitReason = patch.waitFor !== undefined && patch.waitFor.trim() === 'circuit_open';
+    push('wait_reason', ignoreCircuitReason ? null : (patch.waitReason || null));
+  }
   if (patch.browserProfile !== undefined) push('browser_profile', patch.browserProfile || null);
   if (patch.platforms !== undefined) push('platforms_json', JSON.stringify(patch.platforms));
   if (patch.bodyRevision !== undefined) push('body_revision', patch.bodyRevision || null, false);
@@ -109,8 +123,8 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
         row.title,
         row.status,
         row.autonomy,
-        row.waitFor ?? null,
-        row.waitReason ?? null,
+        cleanWaitFor(row.waitFor),
+        row.waitFor === 'circuit_open' ? null : (row.waitReason ?? null),
         row.monitor ?? null,
         row.monitorIntervalSec,
         row.monitorNetwork ? 1 : 0,
@@ -191,6 +205,19 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
   getRunSeq(slug: string): number {
     const row = this.db.prepare('SELECT run_seq FROM workstreams WHERE lower(slug) = lower(?)').get(slug) as { run_seq?: unknown } | undefined;
     return Number(row?.run_seq ?? 0);
+  }
+
+  getCircuit(slug: string): WorkstreamCircuitRecord | null {
+    const row = this.db
+      .prepare('SELECT task_id, reason, detail, opened_at FROM workstream_circuits WHERE lower(slug) = lower(?)')
+      .get(slug) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      taskId: String(row.task_id),
+      reason: String(row.reason) as CircuitReason,
+      ...(typeof row.detail === 'string' && row.detail ? { detail: row.detail } : {}),
+      ...(typeof row.opened_at === 'string' && row.opened_at ? { openedAt: row.opened_at } : {}),
+    };
   }
 
   delete(slug: string): boolean {

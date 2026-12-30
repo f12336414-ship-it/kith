@@ -41,7 +41,7 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
       if (input.eventOps?.length) resolveEventOpsInTx(this.db, input.eventOps, now);
       if (input.enqueue) this.enqueueAction(input.enqueue.action, input.enqueue.source);
       if (input.clearCircuitSlug) this.clearCircuit(input.clearCircuitSlug);
-      if (input.openCircuit) this.openCircuit(input.openCircuit.slug, input.openCircuit.taskId, input.openCircuit.reason);
+      if (input.openCircuit) this.openCircuit(input.openCircuit.slug, input.openCircuit.taskId, input.openCircuit.reason, input.openCircuit.detail);
       if (input.controlPatch) {
         const { slug, ...patch } = input.controlPatch;
         updateWorkstreamControlInTx(this.db, slug, patch, now);
@@ -102,16 +102,25 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
       AND (? IS NULL OR slug=?) AND (? IS NULL OR source=?)`).run(slug ?? null, slug ?? null, source ?? null, source ?? null);
   }
 
-  openCircuit(slug: string, taskId: string, reason: CircuitReason): void {
-    this.db.prepare('INSERT OR REPLACE INTO workstream_circuits (slug, task_id, reason) VALUES (?, ?, ?)').run(slug, taskId, reason);
+  openCircuit(slug: string, taskId: string, reason: CircuitReason, detail?: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare('INSERT OR REPLACE INTO workstream_circuits (slug, task_id, reason, detail, opened_at) VALUES (?, ?, ?, ?, ?)')
+      .run(slug, taskId, reason, detail ?? null, now);
   }
 
   getCircuit(slug: string) {
-    const row = this.db.prepare('SELECT task_id, reason FROM workstream_circuits WHERE slug = ?').get(slug);
-    return row ? { taskId: String(row.task_id), reason: row.reason as CircuitReason } : null;
+    const row = this.db.prepare('SELECT task_id, reason, detail, opened_at FROM workstream_circuits WHERE lower(slug) = lower(?)').get(slug);
+    if (!row) return null;
+    return {
+      taskId: String(row.task_id),
+      reason: String(row.reason) as CircuitReason,
+      ...(typeof row.detail === 'string' && row.detail ? { detail: row.detail } : {}),
+      ...(typeof row.opened_at === 'string' && row.opened_at ? { openedAt: row.opened_at } : {}),
+    };
   }
 
   clearCircuit(slug: string): void {
-    this.db.prepare('DELETE FROM workstream_circuits WHERE slug = ?').run(slug);
+    this.db.prepare('DELETE FROM workstream_circuits WHERE lower(slug) = lower(?)').run(slug);
   }
 }

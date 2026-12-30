@@ -242,7 +242,7 @@ export function confirmWorkstreamVerification(
     : null;
   const remaining = remainingSafety?.allHumanChecks.length ?? 0;
   const remainingPending = remainingSafety?.unresolvedActions.length ?? scopePending.length;
-  if (ver.canSettleRoot && remaining === 0 && remainingPending === 0 && !liveCircuit && (ws.waitFor === 'circuit_open' || ws.waitFor === 'user')) {
+  if (ver.canSettleRoot && remaining === 0 && remainingPending === 0 && !liveCircuit && ws.waitFor === 'user') {
     transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws });
   }
   return { ok: true, settled: ver.canSettleRoot, verification: ver };

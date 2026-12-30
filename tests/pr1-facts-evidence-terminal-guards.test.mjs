@@ -1790,17 +1790,18 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
       assert.equal(resA.settled, true);
       assert.equal(h.store.tasks.getById(taskA.id).status, 'cancelled', 'Task A is settled cleanly');
 
-      // Task B's effect_started circuit & waitFor='circuit_open' MUST remain intact!
+      // Task B's effect_started circuit MUST remain intact (and wait_for never duplicates 'circuit_open')!
       assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'confirming A must NOT clear B effect_started circuit');
       assert.equal(h.store.schedule.getCircuit(slug)?.reason, 'effect_started');
-      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open', 'confirming A must NOT clear circuit_open waitFor');
+      assert.equal(h.workstreams.getWorkstream(slug).phase, 'circuit_open', 'confirming A must keep phase=circuit_open');
+      assert.equal(h.store.workstreams.getBySlug(slug).waitFor, undefined, 'workstreams.wait_for must not duplicate circuit_open');
 
-      // Now operator verifies Task B -> B's circuit and circuit_open finally clear (while B remains failed terminal!)
+      // Now operator verifies Task B -> B's circuit finally clears (while B remains failed terminal!)
       const resB = h.runtime.confirmVerification(slug, { taskId: taskB.id, outcome: 'failed_safe', note: 'verified B did not post' });
       assert.equal(resB.ok, true);
       assert.equal(resB.settled, true);
       assert.equal(h.store.schedule.getCircuit(slug), null, 'confirming B clears B effect_started circuit');
-      assert.notEqual(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+      assert.notEqual(h.workstreams.getWorkstream(slug).phase, 'circuit_open');
       assert.equal(h.store.tasks.getById(taskB.id).status, 'failed', 'terminal failed status of B is preserved');
     } finally {
       await h.close();
@@ -1852,12 +1853,12 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
       h.lifecycle.complete(recA.id, recAClaim.attempt.id, doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
       h.runtime.onTaskCompleted(h.store.tasks.getById(recA.id), doneRecA, 'A checked\n```kith-result\n{"status":"completed","summary":"A reconciled"}\n```');
 
-      // Task A settled, but Task B's circuit & circuit_open MUST survive onTaskCompleted!
+      // Task A settled, but Task B's circuit & phase='circuit_open' MUST survive onTaskCompleted!
       assert.equal(h.store.tasks.getById(taskA.id).status, 'cancelled');
       assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'step-commit settling A must NOT clear B effect_started circuit');
-      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+      assert.equal(h.workstreams.getWorkstream(slug).phase, 'circuit_open');
 
-      // Also verify incomplete & blocked reports from another step cannot overwrite B's waitFor='circuit_open'
+      // Also verify incomplete & blocked reports from another step cannot clear B's circuit_open phase
       for (const [idx, kithResult] of [
         '{"status":"incomplete","summary":"partial"}',
         '{"status":"blocked","blocker":"monitor","summary":"wait monitor"}',
@@ -1874,7 +1875,8 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
         h.lifecycle.complete(extraStep.id, exClaim.attempt.id, recExtra, rawExtra);
         h.runtime.onTaskCompleted(h.store.tasks.getById(extraStep.id), recExtra, rawExtra);
         assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, `extra step ${idx} must keep B circuit`);
-        assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open', `extra step ${idx} must not overwrite waitFor=circuit_open`);
+        assert.equal(h.workstreams.getWorkstream(slug).circuit?.taskId, taskB.id, `extra step ${idx} must keep projected circuit=B`);
+        assert.equal(h.store.workstreams.getBySlug(slug).waitFor, undefined, `extra step ${idx} must not write waitFor=circuit_open`);
       }
 
       // Non-workstream recovery task finishing done MUST NOT clear B's unverified effect_started circuit via settleCompletedWorkstreamRecovery
@@ -1888,19 +1890,19 @@ test('Hardening P1-4: verifying task A never clears task B effect_started circui
       h.lifecycle.complete(nonStep.id, nsClaim.attempt.id, nonStepReceipt);
       h.runtime.settleCompletedWorkstreamRecovery(nonStepReceipt);
       assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'settleCompletedWorkstreamRecovery must NOT clear B unverified effect_started circuit');
-      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+      assert.equal(h.workstreams.getWorkstream(slug).circuit?.taskId, taskB.id);
 
       // Startup recovery Loop #1 MUST NOT clear B's effect_started circuit just because latest run is done
       h.runtime.recoverInterruptedOnStartup();
       assert.equal(h.store.schedule.getCircuit(slug)?.taskId, taskB.id, 'recoverInterruptedOnStartup must NOT clear B unverified effect_started circuit');
-      assert.equal(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+      assert.equal(h.workstreams.getWorkstream(slug).circuit?.taskId, taskB.id);
 
       // Once B itself is verified by user, B's circuit finally clears
       const resB = h.runtime.confirmVerification(slug, { taskId: taskB.id, outcome: 'confirmed', note: 'verified B live' });
       assert.equal(resB.ok, true);
       assert.equal(resB.settled, true);
       assert.equal(h.store.schedule.getCircuit(slug), null);
-      assert.notEqual(h.workstreams.getWorkstream(slug).waitFor, 'circuit_open');
+      assert.equal(h.workstreams.getWorkstream(slug).circuit, null);
     } finally {
       await h.close();
     }

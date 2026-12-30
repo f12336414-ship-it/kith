@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { EventInboxRepo, ProactiveRepo, TaskRepo } from '../../contracts/ports.js';
+import type { EventInboxRepo, ProactiveRepo, TaskRepo, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { TaskRecord } from '../../contracts/types.js';
 import type { WorkstreamMetaRow } from '../../contracts/ports.js';
 import { redactJson } from '../../kernel/dlp.js';
@@ -10,6 +10,7 @@ export interface WebhookOccurrenceResult {
 }
 interface WebhookDeps {
   events:EventInboxRepo;proactiveRepo:ProactiveRepo;
+  schedule?: Pick<WorkstreamScheduleRepo,'getCircuit'>;
   taskRepo?: Pick<TaskRepo,'listActive'> & {getById?:TaskRepo['getById']};
   router:Pick<EventRouter,'flushWorkstream'>;
 }
@@ -30,6 +31,7 @@ export function persistWebhookOccurrence(deps:WebhookDeps,ws:WorkstreamMetaRow, 
   try { deps.router.flushWorkstream(ws.slug); } catch {}
   const row=deps.events.listPendingBySlug(ws.slug).find(e=>e.id===inserted.record.id);
   const task=row?.taskId ? deps.taskRepo?.getById?.(row.taskId) : undefined;
+  const hasCircuit = Boolean(deps.schedule?.getCircuit(ws.slug));
   return task ? {accepted:true,task} : {accepted:true,queued:true,
-    reason:ws.status!=='active'?'paused':ws.autonomy==='manual'?'manual_mode':ws.waitFor==='user'||ws.waitFor==='circuit_open'?'waiting_user':'already_running'};
+    reason:ws.status!=='active'?'paused':ws.autonomy==='manual'?'manual_mode':ws.waitFor==='user'||hasCircuit?'waiting_user':'already_running'};
 }

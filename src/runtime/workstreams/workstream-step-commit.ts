@@ -18,7 +18,7 @@ export interface StepCommitEffect {
   notice?: { title: string; body: string; urgency: 'normal' | 'urgent' };
   activity?: { text: string; level: 'ok' | 'warn' | 'error' };
   enqueue?: { key: string; options: WorkstreamTriggerOptions; delayMs: number };
-  circuit?: CircuitReason;
+  circuit?: CircuitReason | { reason: CircuitReason; detail?: string };
   clearCircuitSlug?: string;
   settleHumanCheckTasks?: StepSettlementCommit['settleHumanCheckTasks'];
   recordVerifications?: StepSettlementCommit['recordVerifications'];
@@ -68,7 +68,7 @@ export function decideWorkstreamStepSettlement(input: {
       const reason = `只读核验失败，已熔断等待人工核对：${receipt.summary.slice(0, 100)}`;
       return {
         activity: { text: '只读核验失败，按安全规则熔断等待人工核对（禁止自动升级为可写任务）', level: 'error' },
-        circuit: 'effect_started', patch: { waitFor: 'circuit_open', waitReason: reason },
+        circuit: { reason: 'effect_started', detail: reason },
         notice: { title: `${ws.title} 只读核验受阻`, body: reason, urgency: 'urgent' },
       };
     }
@@ -84,8 +84,7 @@ export function decideWorkstreamStepSettlement(input: {
       };
     }
     return {
-      activity: { text: dec.logSummary, level: 'error' }, circuit: dec.cause,
-      patch: { waitFor: 'circuit_open', waitReason: dec.reason },
+      activity: { text: dec.logSummary, level: 'error' }, circuit: { reason: dec.cause, detail: dec.reason },
       notice: { title: `${ws.title} 执行受阻`, body: dec.reason, urgency: 'urgent' },
       ...(dec.halfOpenDelayMs ? { enqueue: { key: `half_open:${task.id}`, options: { source: 'half_open', autonomyLimit: ws.autonomy, halfOpenAttempt: 1, summary: '熔断冷却期结束，自动执行半开探活尝试恢复。' }, delayMs: dec.halfOpenDelayMs } } : {}),
     };
@@ -106,9 +105,9 @@ export function decideWorkstreamStepSettlement(input: {
         };
       }
       const reason = `只读核验已连续推进 ${ws.maxTurnsPerBurst} 步仍未确认，等待人工核对：${missing}`;
-      return { circuit: 'effect_started', patch: { waitFor: 'circuit_open', waitReason: reason }, notice: { title: `${ws.title} 需人工核对`, body: reason, urgency: 'urgent' } };
+      return { circuit: { reason: 'effect_started', detail: reason }, notice: { title: `${ws.title} 需人工核对`, body: reason, urgency: 'urgent' } };
     }
-    const keepEffectCircuitOpen = circuit?.reason === 'effect_started' && ws.waitFor === 'circuit_open';
+    const keepEffectCircuitOpen = circuit?.reason === 'effect_started';
     if (act?.status === 'blocked' && act.blocker !== 'user') {
       if (keepEffectCircuitOpen && !act.blocker.toLowerCase().startsWith('login:')) {
         return { activity: { text: `核验仍为 pending，工位保持 effect_started 熔断等待人工核对（原报告：${act.blocker}）`, level: 'warn' } };
@@ -137,14 +136,13 @@ export function decideWorkstreamStepSettlement(input: {
     if (partial) return { activity: { text: partial.logSummary, level: 'warn' }, enqueue: { key: `retry:${parentId}`, options: carryOpts(partial.options, input.carryData, input.runIndex, supersedesTaskId, task.id), delayMs: partial.delayMs } };
     const reason = receipt.platformIssues.map((i) => `【${i.platform}】${i.detail}`).join('，').slice(0, 320);
     const notice = !(act?.status === 'blocked' && act.blocker === 'user') ? { title: `${ws.title} 部分平台受阻`, body: reason, urgency: 'urgent' as const } : undefined;
-    const preserveCircuit = circuitStillOpen && ws.waitFor === 'circuit_open';
-    if (!act || act.status === 'completed') return { notice, ...(preserveCircuit ? {} : { patch: { waitFor: 'user', waitReason: reason } }) };
+    if (!act || act.status === 'completed') return { notice, ...(circuitStillOpen ? {} : { patch: { waitFor: 'user', waitReason: reason } }) };
     if (act.status === 'blocked') act.summary = `${reason}。${act.summary}`;
-    if (notice && act.status === 'blocked' && act.blocker !== 'user') return { notice, ...(!preserveCircuit && act.blocker ? { patch: { waitFor: act.blocker, waitReason: act.summary } } : {}) };
+    if (notice && act.status === 'blocked' && act.blocker !== 'user') return { notice, ...(!circuitStillOpen && act.blocker ? { patch: { waitFor: act.blocker, waitReason: act.summary } } : {}) };
   }
   if (!act) {
-    if (circuitStillOpen && ws.waitFor === 'circuit_open') return { settleHumanCheckTasks };
-    const clearWait = (canClearCircuit || settleIds.length > 0) && input.otherHumanCheckCount === 0 && !circuitStillOpen && (ws.waitFor === 'circuit_open' || ws.waitFor === 'user');
+    if (circuitStillOpen) return { settleHumanCheckTasks };
+    const clearWait = (canClearCircuit || settleIds.length > 0) && input.otherHumanCheckCount === 0 && !circuitStillOpen && ws.waitFor === 'user';
     const idlePatch: UpdateWorkstreamInput | undefined = ws.monitor || input.hasRecurringMonitor
       ? { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' }
       : ws.nextWakeup ? { waitFor: 'time', waitReason: ws.nextWakeup.note }
@@ -152,21 +150,21 @@ export function decideWorkstreamStepSettlement(input: {
     return { settleHumanCheckTasks, clearCircuitSlug, ...(idlePatch ? { patch: idlePatch } : {}) };
   }
   if (act.status === 'incomplete') {
-    if (circuitStillOpen && ws.waitFor === 'circuit_open') {
+    if (circuitStillOpen) {
       return { settleHumanCheckTasks, activity: { text: '本次片段未完成；工位仍存在未核验熔断任务。', level: 'warn' } };
     }
     if (task.effectStarted) {
       const reason = '本次片段已有外部副作用，未完成部分需要协调层凭真实回执决定，不能盲目重复。';
       return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: reason }, notice: { title: ws.title, body: reason, urgency: 'urgent' } };
     }
-    const clearWaitPatch: UpdateWorkstreamInput | undefined = (canClearCircuit || settleIds.length > 0) && input.otherHumanCheckCount === 0 && !circuitStillOpen && (ws.waitFor === 'circuit_open' || ws.waitFor === 'user')
+    const clearWaitPatch: UpdateWorkstreamInput | undefined = (canClearCircuit || settleIds.length > 0) && input.otherHumanCheckCount === 0 && !circuitStillOpen && ws.waitFor === 'user'
       ? { waitFor: '', waitReason: '' } : undefined;
     if (burstTurn + 1 < ws.maxTurnsPerBurst) return { settleHumanCheckTasks, clearCircuitSlug, ...(clearWaitPatch ? { patch: clearWaitPatch } : {}), enqueue: { key: `continue:${parentId}`, delayMs: 0, options: carryOpts({ source: 'continue', autonomyLimit: ws.autonomy, summary: '继续当前已登记且尚未完成的执行片段。', burstTurn: burstTurn + 1 }, input.carryData, input.runIndex, undefined, task.id) } };
     const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
-    return { settleHumanCheckTasks, circuit: 'burst', patch: { waitFor: 'circuit_open', waitReason: reason }, notice: { title: ws.title, body: reason, urgency: 'normal' } };
+    return { settleHumanCheckTasks, circuit: { reason: 'burst', detail: reason }, notice: { title: ws.title, body: reason, urgency: 'normal' } };
   }
   if (act.status === 'blocked' && act.blocker !== 'user') {
-    if (circuitStillOpen && ws.waitFor === 'circuit_open') {
+    if (circuitStillOpen && !act.blocker.toLowerCase().startsWith('login:')) {
       return { settleHumanCheckTasks, activity: { text: '本次片段受阻；工位仍存在未核验熔断任务。', level: 'warn' } };
     }
     if (act.blocker === 'monitor' && !ws.monitor && !input.hasRecurringMonitor) {
@@ -182,14 +180,14 @@ export function decideWorkstreamStepSettlement(input: {
     return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: act.blocker, waitReason: act.summary, wakeAt: resolved.wakeAt } };
   }
   if ((act.status === 'blocked' && act.blocker === 'user')) {
-    if (circuitStillOpen && ws.waitFor === 'circuit_open') {
+    if (circuitStillOpen) {
       return { settleHumanCheckTasks, activity: { text: '本次片段需人工处理；工位仍存在未核验熔断任务。', level: 'warn' } };
     }
     return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: act.summary }, notice: { title: `${ws.title} 需要你拍板`, body: act.summary, urgency: 'urgent' } };
   }
   // A worker finishes a fragment, never the long-term goal. Only the coordinator
   // may mark a goal done or author its next objective.
-  if (circuitStillOpen && ws.waitFor === 'circuit_open') {
+  if (circuitStillOpen) {
     return { settleHumanCheckTasks, activity: { text: '本次片段已提交；工位仍存在未核验熔断任务。', level: 'warn' } };
   }
   const patch: UpdateWorkstreamInput = ws.monitor || input.hasRecurringMonitor
@@ -207,7 +205,11 @@ export function commitWorkstreamStep(
   plan?: EventSettlementPlan, effect?: StepCommitEffect,
 ): boolean | 'conflict' {
   const enqueue = effect?.enqueue ? { action: buildPendingAction(slug, effect.enqueue.key, effect.enqueue.options, Date.now() + effect.enqueue.delayMs), source: effect.enqueue.options.source } : undefined;
-  const openCircuit = effect?.circuit ? { slug, taskId, reason: effect.circuit } : undefined;
+  const openCircuit = effect?.circuit
+    ? (typeof effect.circuit === 'string'
+        ? { slug, taskId, reason: effect.circuit }
+        : { slug, taskId, reason: effect.circuit.reason, detail: effect.circuit.detail })
+    : undefined;
   const stepNotice = effect?.notice ? buildWorkstreamNoticeJob(slug, effect.notice.title, effect.notice.body, effect.notice.urgency, `step:${taskId}`) : undefined;
   const exhausted = plan?.exhaustedNotice ? buildWorkstreamNoticeJob(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent', `evt_exhausted:${taskId}`) : undefined;
   const noticeJobs: NonNullable<StepSettlementCommit['notices']> = [stepNotice, exhausted].filter((n): n is NonNullable<typeof stepNotice> => Boolean(n));
@@ -240,7 +242,7 @@ export function commitWorkstreamStep(
   if (effect?.clearCircuitSlug) deps.schedule.clearCircuit(effect.clearCircuitSlug);
   for (const op of plan?.ops ?? []) deps.events?.resolveByIds(op.eventIds, op.status, op.error, op.externalActionId);
   if (enqueue) deps.schedule.enqueueAction(enqueue.action, enqueue.source);
-  if (openCircuit) deps.schedule.openCircuit(openCircuit.slug, openCircuit.taskId, openCircuit.reason);
+  if (openCircuit) deps.schedule.openCircuit(openCircuit.slug, openCircuit.taskId, openCircuit.reason, openCircuit.detail);
   deps.schedule.markStepApplied(taskId);
   return true;
 }

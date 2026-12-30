@@ -210,7 +210,9 @@ test('5. manual reconcile_readonly under waitFor=user commits sticky retry on EC
       h.runtime.onTaskCompleted(ro2, r2);
 
       assert.equal(h.store.schedule.getCircuit('wu-ops')?.reason, 'effect_started');
-      assert.equal(h.workstreams.getWorkstream('wu-ops').waitFor, 'circuit_open');
+      assert.equal(h.workstreams.getWorkstream('wu-ops').phase, 'circuit_open');
+      assert.equal(h.workstreams.getWorkstream('wu-ops').circuit?.reason, 'effect_started');
+      assert.equal(h.workstreams.getWorkstream('wu-ops').waitFor, 'user');
     } finally { h.close(); }
   });
 });

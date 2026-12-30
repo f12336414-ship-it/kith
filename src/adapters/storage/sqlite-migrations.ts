@@ -16,6 +16,7 @@ import { applyPlanAcceptanceCriteriaMigration } from './sqlite-v30-schema.js'; i
 import { applyTrustedExternalActionDedupMigration } from './sqlite-v32-schema.js';
 import { applyTaskLifecycleV33Migration } from './sqlite-v33-schema.js';
 import { applyDurableApprovalsV34Migration } from './sqlite-v34-schema.js';
+import { applyWorkstreamConvergenceV35Migration } from './sqlite-v35-schema.js';
 interface MigrationContext {
   projectSlug: (name: string) => string;
   readArtifact?: (path: string) => string | null;
@@ -258,6 +259,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 32, name: 'trusted_external_action_dedup', apply: applyTrustedExternalActionDedupMigration },
   { version: 33, name: 'task_state_machine_and_attempts', apply: applyTaskLifecycleV33Migration },
   { version: 34, name: 'durable_approvals_and_admission', apply: applyDurableApprovalsV34Migration },
+  { version: 35, name: 'workstream_state_convergence', apply: applyWorkstreamConvergenceV35Migration },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 export function getSchemaVersion(db: DatabaseSync): number {

@@ -6,7 +6,7 @@ import { parseWorkstreamScopeSlug, workstreamScopeId } from '../../contracts/con
 import type { EventBusPort } from '../../contracts/events.js';
 import type {
   ArtifactStorePort, EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo,
-  MonitorPlanRepo, ProactivePort, ProjectMemoryPort, SkillLoaderPort, TaskQueryPort, WorkstreamMetaRow, WorkstreamRepo,
+  MonitorPlanRepo, ProactivePort, ProjectMemoryPort, SkillLoaderPort, TaskQueryPort, WorkstreamMetaRow, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamDetailRecord, WorkstreamRecord } from '../../contracts/workstream-types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
@@ -30,6 +30,7 @@ export interface WorkstreamServiceDeps {
   proactive: Pick<ProactivePort, 'listState' | 'scheduleWakeup' | 'cancelWakeup'>;
   skills: SkillLoaderPort;
   workstreamRepo: WorkstreamRepo;
+  scheduleRepo?: Pick<WorkstreamScheduleRepo, 'getCircuit' | 'clearCircuit'>;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   monitorRepo?: MonitorPlanRepo;
   subscriptionRepo?: EventSubscriptionRepo;
@@ -51,13 +52,8 @@ export class WorkstreamService {
     this.syncAllFromMemory();
   }
 
-  dispose(): void {
-    this.unsubscribe();
-  }
-
-  private invalidateSummaryCache(): void {
-    this.cachedSummary = null;
-  }
+  dispose(): void { this.unsubscribe(); }
+  private invalidateSummaryCache(): void { this.cachedSummary = null; }
 
   syncAllFromMemory(): void {
     this.invalidateSummaryCache();
@@ -94,13 +90,8 @@ export class WorkstreamService {
     } : { ...fileRow, recentRuns };
   }
 
-  nextRunIndex(slug: string): number {
-    return this.deps.workstreamRepo.nextRunIndex?.(projectSlug(slug)) ?? 1;
-  }
-
-  getRunSeq(slug: string): number {
-    return this.deps.workstreamRepo.getRunSeq?.(projectSlug(slug)) ?? 0;
-  }
+  nextRunIndex(slug: string): number { return this.deps.workstreamRepo.nextRunIndex?.(projectSlug(slug)) ?? 1; }
+  getRunSeq(slug: string): number { return this.deps.workstreamRepo.getRunSeq?.(projectSlug(slug)) ?? 0; }
 
   listScopeHeaders() {
     return this.deps.memory.listProjectEntries().map(entry => {
@@ -136,7 +127,8 @@ export class WorkstreamService {
       .map((entry) => {
         const runs = this.deps.workstreamRepo.runSummary(entry.slug);
         const sqlRow = this.deps.workstreamRepo.getBySlug(entry.slug);
-        const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow);
+        const circuit = this.deps.scheduleRepo?.getCircuit(entry.slug) ?? this.deps.workstreamRepo.getCircuit?.(entry.slug) ?? null;
+        const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow, circuit);
         return enrichWorkstreamView(this.deps, ws, scopeStats.get(workstreamScopeId(ws.slug)) ?? 0);
       })
       .sort(
@@ -154,9 +146,10 @@ export class WorkstreamService {
 
     const runs = this.deps.workstreamRepo.runSummary(entry.slug);
     const sqlRow = this.deps.workstreamRepo.getBySlug(entry.slug);
+    const circuit = this.deps.scheduleRepo?.getCircuit(entry.slug) ?? this.deps.workstreamRepo.getCircuit?.(entry.slug) ?? null;
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
-    const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow);
+    const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow, circuit);
     const stat = this.deps.messageRepo?.listScopeStats?.().find((s) => s.scopeId === workstreamScopeId(ws.slug));
     return { ws, chatMessageCount: stat?.messageCount ?? 0 };
   }

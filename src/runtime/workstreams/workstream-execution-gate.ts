@@ -113,7 +113,7 @@ export function evaluateWorkstreamExecutionGate(input: ExecutionGateInput): Exec
         }
         return { status: 'wait', reason: 'waiting_user', wakeCondition: 'user_decision' };
       }
-    } else if ((circuit || ws.currentWaitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !effectiveReconcile) {
+    } else if (circuit && !webhookRecovery && !halfOpenRecovery && !effectiveReconcile) {
       return { status: 'wait', reason: 'waiting_user', wakeCondition: 'circuit_recovery' };
     } else if (stage === 'claim' && isReconcileFollowup && reconcileAuth && reconcileAuth.initiatedWaitFor === 'user' && curCtrlRev !== reconcileAuth.initiatedControlRevision) {
       return { status: 'obsolete', reason: 'superseded_by_user_control' };
