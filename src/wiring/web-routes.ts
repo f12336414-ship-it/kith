@@ -210,7 +210,7 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
     }),
     createWorkerRoutes({workers:d.storage.workers, connections:()=>d.settings.get().models.connections,
-      activeTaskIds:()=>d.taskLane.activeTaskIds(), onChanged:()=>d.taskLane.kick()}),
+      activeTaskIds:()=>d.taskLane.activeTaskIds(), schedulerStopped:()=>d.taskLane.isStopped(), onChanged:()=>d.taskLane.kick()}),
     createTaskTimelineRoutes(id=>{
       const source=d.storage.taskTimeline.read(id);
       if(!source)return null;

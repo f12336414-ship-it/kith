@@ -28,7 +28,7 @@ async function serve(h,ws){
     createGoalPermissionRoutes({localConstraints:e.store.localConstraints,journal:e.store.journal}),
     createMailMandateRoutes({store:e.store.mailMandates,actions:e.store.actions,localConstraints:e.store.localConstraints,
       senderIdentity:()=>({id:'test-mail',email:'fixture@example.test'}),scopeAvailable:s=>s==='main'||e.workstreams.listWorkstreams().some(w=>'ws:'+w.slug===s)}),
-    createWorkerRoutes({workers:e.store.workers,connections:()=>[connection],activeTaskIds:()=>e.taskLane.activeTaskIds(),
+    createWorkerRoutes({workers:e.store.workers,connections:()=>[connection],activeTaskIds:()=>e.taskLane.activeTaskIds(),schedulerStopped:()=>e.taskLane.isStopped(),
       onChanged:()=>{e.taskLane.kick();e.bus.emit('worker.updated',{});}}),
     createTaskTimelineRoutes(id=>{const d=e.store.taskTimeline.read(id);return d?buildTaskTimeline(d,{
       live:e.taskLane.activeTaskIds().has(id),waitingReason:e.taskLane.workerWaitReason(id),trace:e.activity.readTaskTrace(d.task),
@@ -407,6 +407,13 @@ test('real office layout maps four persisted Worker identities and real capacity
       const task=e.tasks.dispatchTask({kind:'agent-job',title:'汇总今日开源项目信息（合成）',payload:{},sideEffect:false}).task;
       await until(()=>prompts.includes(task.id));
       assert.equal(e.store.tasks.getById(task.id).workerAssignment.workerId,mira.id);
+      // A durable claim without a mounted runtime is not an observed live task.
+      const at=new Date().toISOString(),orphan={id:'fixture-unmounted-worker-run',scopeId:'main',kind:'workstream-step',title:'未挂载的旧执行（合成）',
+        queueProfile:'workspace',status:'queued',idempotencyKey:'fixture-unmounted-worker-run',sideEffect:false,payloadJson:JSON.stringify({_model:pin}),createdAt:at,updatedAt:at};
+      e.store.tasks.create(orphan);
+      assert.ok(e.store.locks.acquireBatch(orphan.id,['worker:'+nora.id+':0'],60_000).acquired);
+      assert.equal(e.store.tasks.claim(orphan,{workerId:nora.id,workerName:nora.name,workerRole:nora.role,workerRevision:nora.revision,slot:0,assignedAt:at,model:pin}),true);
+      assert.equal(e.taskLane.activeTaskIds().has(orphan.id),false);
       ui=await serve(h,ws);
       browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM||undefined,headless:true,args:['--disable-dev-shm-usage','--disable-gpu']});
       const page=await browser.newPage({viewport:{width:1440,height:960}});page.setDefaultTimeout(12000);
@@ -422,18 +429,33 @@ test('real office layout maps four persisted Worker identities and real capacity
       await station(mira.id).locator('[data-worker-state=busy]').waitFor();
       assert.equal(await page.locator('.office-station').count(),4);
       assert.equal(await page.locator('.office-desk-art').count(),4);
+      await page.locator('[data-worker-summary] [data-scheduler-state=running]').waitFor();
       await station(nora.id).locator('[data-worker-state=available]').waitFor();
+      await station(nora.id).locator('.office-seat-unreconciled').getByText('1 个占用待核实',{exact:true}).waitFor();
+      await station(nora.id).locator('.office-slot-count').getByText('1/2',{exact:true}).waitFor();
       await station(quinn.id).locator('[data-worker-state=unconfigured]').waitFor();
       await station('default').locator('[data-worker-state=disabled]').waitFor();
+      await station(mira.id).locator('.office-seat-model').getByText(/Synthetic.*ACP.*fixture/).waitFor();
+      await station(mira.id).locator('.office-seat-mode').getByText(/普通任务/).waitFor();
+      e.store.schedulerControl.stopAll('fixture','test display only');
+      await page.locator('#btn-refresh-workers').click();
+      await page.locator('[data-worker-summary] [data-scheduler-state=stopped]').waitFor();
+      await station(nora.id).locator('[data-worker-state=available][data-scheduler-state=stopped]').getByText(/调度已暂停/).waitFor();
+      e.store.schedulerControl.resumeAll('fixture');
+      await page.locator('#btn-refresh-workers').click();
+      await page.locator('[data-worker-summary] [data-scheduler-state=running]').waitFor();
       await station(mira.id).focus();await page.keyboard.press('Enter');
       await detail.locator('[data-worker-detail="'+mira.id+'"]').waitFor();
       assert.equal(await station(mira.id).getAttribute('aria-pressed'),'true');
       await detail.getByText('汇总今日开源项目信息（合成）',{exact:true}).waitFor();
       assert.equal(await detail.locator('[data-worker-trace="'+task.id+'"]').count(),1);
+      await detail.locator('.worker-run-facts').getByText(/Synthetic.*fixture.*连接版本 1/).waitFor();
+      await detail.locator('.worker-config').getByText(mira.id,{exact:true}).waitFor();
+      await detail.locator('.worker-config').getByText(/工位没有独立绑定记录/).waitFor();
       await station(mira.id).locator('.office-active-title').getByText('汇总今日开源项目信息（合成）',{exact:true}).waitFor();
       for(const [system,setting] of [['dark','light dark'],['light','light dark'],['light','dark'],['dark','light']]){
         await page.emulateMedia({colorScheme:system});await page.evaluate(v=>document.querySelector('meta[name=color-scheme]').setAttribute('content',v),setting);
-        const contrast=await page.locator('.office-nameline strong,.office-seat-role,.office-seat-state,.office-slot-count,.office-active-title,.office-station-code,.office-room-head>span,.office-room-foot>span,.office-inspector-head>span').evaluateAll(els=>{
+        const contrast=await page.locator('.office-nameline strong,.office-seat-role,.office-seat-model,.office-seat-mode,.office-seat-idle,.office-seat-state,.office-slot-count,.office-active-title,.office-station-code,.office-room-head>span,.office-room-foot>span,.office-inspector-head>span').evaluateAll(els=>{
           const canvas=document.createElement('canvas');canvas.width=canvas.height=1;const ctx=canvas.getContext('2d',{willReadFrequently:true});
           function lum([r,g,b]){const l=x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4;};return .2126*l(r)+.7152*l(g)+.0722*l(b);}
           return els.map(el=>{const ancestors=[];for(let p=el;p;p=p.parentElement)ancestors.push(p);ctx.clearRect(0,0,1,1);ctx.fillStyle='#fff';ctx.fillRect(0,0,1,1);
@@ -445,9 +467,14 @@ test('real office layout maps four persisted Worker identities and real capacity
         for(const c of contrast)assert.ok(c.ratio>=4.5,JSON.stringify(c));
       }
       await detail.locator('.office-inspector-head').click();
-      await page.locator('.worker-page').evaluate(el=>el.scrollTop=0);
+      await page.locator('#work-office-heading').evaluate(el=>el.scrollIntoView({block:'start'}));
       if(process.env.KITH_OFFICE_DESKTOP_SCREENSHOT)await page.screenshot({path:process.env.KITH_OFFICE_DESKTOP_SCREENSHOT,animations:'disabled'});
       await station(nora.id).click();await detail.locator('[data-worker-detail="'+nora.id+'"]').waitFor();
+      await detail.locator('.worker-unreconciled').getByText('未挂载的旧执行（合成）',{exact:true}).waitFor();
+      await detail.locator('.worker-unreconciled').getByText('未见活跃执行 · 占用待核实',{exact:true}).waitFor();
+      assert.equal(await detail.locator('.worker-assigned:not(.worker-unreconciled) [data-worker-trace]').count(),0);
+      await detail.locator('[data-worker-history]>summary').click();
+      await detail.locator('[data-worker-history-body]').getByText('未见活跃执行 · 占用待核实',{exact:true}).waitFor();
       assert.equal(await station(mira.id).getAttribute('aria-pressed'),'false');
       assert.equal(await detail.locator('[data-worker-trace="'+task.id+'"]').count(),0);
       await detail.locator('[data-clear-worker]').click();await detail.getByText('选择一个工位',{exact:true}).waitFor();
@@ -459,7 +486,7 @@ test('real office layout maps four persisted Worker identities and real capacity
       await station(nora.id).click();await detail.locator('[data-worker-detail="'+nora.id+'"]').waitFor();
       assert.equal(await page.locator('#worker-pool').evaluate(el=>el.scrollWidth<=el.clientWidth+2),true);
       for(const el of await page.locator('.office-station').all()){const b=await el.boundingBox();assert.ok(b.width>=44&&b.height>=44);}
-      await page.locator('.worker-page').evaluate(el=>el.scrollTop=0);
+      await page.locator('#work-office-heading').evaluate(el=>el.scrollIntoView({block:'start'}));
       if(process.env.KITH_OFFICE_MOBILE_SCREENSHOT)await page.screenshot({path:process.env.KITH_OFFICE_MOBILE_SCREENSHOT,animations:'disabled'});
       await page.route('**/api/workers',r=>r.fulfill({status:503,contentType:'application/json',body:'{"error":"fixture unavailable"}'}));
       await page.locator('#btn-refresh-workers').click();await page.locator('[data-worker-status]').getByText(/状态未知/).waitFor();

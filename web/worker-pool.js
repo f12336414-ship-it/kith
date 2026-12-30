@@ -1,14 +1,7 @@
 import { escapeHtml as esc } from './markdown.js';
 import {workerPortrait} from './worker-avatar.js';
-import {officeStation,officeFurnishings,officeState} from './worker-office.js';
+import {officeStation,officeFurnishings,officeState,modes,kindLabel,taskLabels,dateText,modelLabel,pinLabel,capacityLabel} from './worker-office.js';
 
-const states = {available:'可继续分配',busy:'执行槽已满',disabled:'已停用',unconfigured:'未配置连接',unknown:'状态未知'};
-const modes = {general:'通用执行',read_only:'仅限可信只读任务',specialist:'指定角色的受限专项'};
-const kinds = {'workstream-step':'长期任务执行','mission-step':'计划步骤','temp-worker':'临时专项任务',sandbox:'沙箱任务','agent':'普通任务','research':'调研任务'};
-const taskLabels = {queued:'排队中',running:'执行中',waiting_approval:'等待确认',needs_human_check:'结果待核实',done:'已完成',failed:'失败',cancelled:'已取消',interrupted:'执行中断'};
-const workerState = state => states[state] || states.unknown;
-const kindLabel = kind => kinds[kind] || kind;
-const dateText = at => at && Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleString('zh-CN') : '未知';
 const request = (api, url, method, data) => api(url,{method,body:JSON.stringify(data)});
 
 /** Profile capacity is a scheduler resource, not evidence of a human/agent being online. */
@@ -16,34 +9,39 @@ export function workerStats(rows){
   return {total:rows.length,available:rows.filter(w=>w.state==='available').length,busy:rows.filter(w=>w.state==='busy').length,
     unavailable:rows.filter(w=>['disabled','unconfigured'].includes(w.state)).length,unknown:rows.filter(w=>!['available','busy','disabled','unconfigured'].includes(w.state)).length};
 }
-function modelLabel(profile,connections){
-  if(!profile.model)return '跟随任务已选连接';
-  const found=connections.find(c=>c.id===profile.model.connectionId);
-  return found ? [found.name,profile.model.model||'客户端默认'].join(' · ') : '所绑定的连接已找不到';
-}
-function runRow(r){
+function runRow(r,live=false){
   const assignment=r.workerAssignment,scope=typeof r.scopeId==='string'&&r.scopeId.startsWith('ws:')?r.scopeId:null;
-  return `<li class="worker-run"><div><strong>${esc(r.title||'未命名任务')}</strong><span class="worker-state">${esc(taskLabels[r.status]||'状态待确认')}</span></div>
+  const state=live||r.finishedAt?taskLabels[r.status]||'状态待确认':'未见活跃执行 · 占用待核实';
+  return `<li class="worker-run"><div><strong>${esc(r.title||'未命名任务')}</strong><span class="worker-state">${esc(state)}</span></div>
     <p>分配于 ${esc(dateText(r.assignedAt))}${r.finishedAt?' · 结束于 '+esc(dateText(r.finishedAt)):''}</p>
-    ${assignment?.workerRevision!==undefined?`<small>分配时配置版本 ${esc(assignment.workerRevision)}</small>`:''}
+    <dl class="worker-run-facts"><div><dt>任务归属</dt><dd>${esc(r.scopeId==='main'?'主对话':r.scopeId||'未记录')}</dd></div>
+      <div><dt>实际模型</dt><dd>${esc(pinLabel(assignment?.model))}</dd></div>
+      <div><dt>执行槽 / 版本</dt><dd>${Number.isInteger(assignment?.slot)?esc(assignment.slot+1):'未知'} / ${esc(assignment?.workerRevision??'未知')}</dd></div></dl>
     <div class="row-actions">${scope?`<button type="button" class="btn btn-sm" data-worker-goal="${esc(scope)}">查看对应目标</button>`:''}
        ${r.taskId?`<button type="button" class="btn btn-sm" data-worker-trace="${esc(r.taskId)}">查看任务轨迹</button>`:''}</div></li>`;
 }
-function workerDetail(w, connections){
-  const active=Array.isArray(w.runs)?w.runs:[];
-  const limits=Array.isArray(w.taskKinds)&&w.taskKinds.length?w.taskKinds.map(kindLabel).join('、'):'可匹配所有任务类别';
+function workerDetail(w,connections,schedulerState){
+  const active=Array.isArray(w.runs)?w.runs:[],unreconciled=Array.isArray(w.unreconciledRuns)?w.unreconciledRuns:[];
+  const conn=connections.find(c=>c.id===w.model?.connectionId);
+  const limits=Array.isArray(w.taskKinds)&&w.taskKinds.length?w.taskKinds.map(kindLabel).join('、'):'兼容任务类别不限';
   return `<article class="worker-detail" data-worker-detail="${esc(w.id)}">
     <header class="office-inspector-head"><span>工位详情</span><button type="button" class="btn btn-sm" data-clear-worker aria-label="关闭工位详情">关闭</button></header>
     <div class="worker-card-head">
       <div class="worker-identity">${workerPortrait(w.id,'lg')}<div><div class="worker-ai-label">AI Worker</div><h3>${esc(w.name||'未命名 Worker')}</h3>${w.role?`<p>${esc(w.role)}</p>`:''}</div></div>
-      <span class="worker-state" data-detail-state="${esc(w.state)}">${esc(workerState(w.state))}</span>
+      <span class="worker-state" data-detail-state="${esc(w.state)}">${esc(capacityLabel(w,schedulerState))}</span>
     </div>
-    <div class="worker-capacity"><strong>${Number.isFinite(w.activeCount)?esc(w.activeCount):'未知'} / ${esc(w.maxConcurrency)}</strong><span>已占用执行槽位</span></div>
+    <div class="worker-capacity"><strong>${Number.isFinite(w.occupiedCount)?esc(w.occupiedCount):'未知'} / ${esc(w.maxConcurrency)}</strong><span>已占用执行槽 · 活跃 ${esc(w.activeCount??'未知')}</span></div>
     <section class="worker-assigned"><h4>当前工作 ${active.length?`<span class="worker-count">${active.length}</span>`:''}</h4>
-      ${active.length?`<ul>${active.map(runRow).join('')}</ul>`:'<p class="muted">没有已记录的当前执行。</p>'}</section>
-    <dl class="worker-facts">
-      <div><dt>连接</dt><dd>${esc(modelLabel(w,connections))}${w.model?`<small class="muted"> · ${w.offerModel===true?'可为未指定模型的任务提供（已有明确连接不会替换）':'仅匹配任务已选模型'}</small>`:''}</dd></div>
-      <div><dt>执行限制</dt><dd>${esc(modes[w.mode]||'未确认')} · ${esc(limits)}</dd></div></dl>
+      ${active.length?`<ul>${active.map(r=>runRow(r,true)).join('')}</ul>`:'<p class="muted">没有观察到活跃执行。</p>'}</section>
+    ${unreconciled.length?`<section class="worker-assigned worker-unreconciled"><h4>占用待核实 <span class="worker-count">${esc(unreconciled.length)}</span></h4><p class="muted">有持久分配记录但未观察到活跃运行。仍占用执行槽，不会显示为已完成。</p><ul>${unreconciled.map(r=>runRow(r,false)).join('')}</ul></section>`:''}
+    <section class="worker-config"><h4>工位配置</h4><dl class="worker-facts">
+      <div><dt>固定 ID</dt><dd class="worker-id">${esc(w.id)}</dd></div>
+      <div><dt>配置版本</dt><dd>${esc(w.revision??'未知')} · 更新于 ${esc(dateText(w.updatedAt))}</dd></div>
+      <div><dt>模型配置</dt><dd>${esc(modelLabel(w,connections))}${w.model?`<small class="muted"> · ${w.offerModel===true?'可为未指定模型的任务提供（已有明确连接不会替换）':'仅匹配任务已选模型'}</small>`:''}${conn?`<small class="muted"> · 连接并发上限 ${esc(conn.maxTasks)}</small>`:''}</dd></div>
+      <div><dt>执行限制</dt><dd>${esc(modes[w.mode]||'未确认')} · ${esc(limits)}</dd></div>
+      <div><dt>Skill / MCP</dt><dd>当前按任务范围与授权装配；工位没有独立绑定记录。</dd></div>
+      <div><dt>调度状态</dt><dd>${schedulerState==='running'?'调度运行中':schedulerState==='stopped'?'调度已暂停，不接受新分配':'调度状态待核实'}。连接配置不代表在线或健康。</dd></div>
+    </dl></section>
     <div class="worker-card-actions row-actions"><button class="btn btn-sm" type="button" data-edit-worker>编辑配置</button>
       <button class="btn btn-sm" type="button" data-toggle-worker>${w.enabled?'停用':'启用'}</button></div>
     <details data-worker-history><summary>运行历史</summary><div data-worker-history-body>展开后读取持久运行记录。</div></details>
@@ -55,7 +53,7 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
   const historyReads=new WeakMap();
   const add=/** @type {HTMLButtonElement|null} */ (document.getElementById('btn-add-worker')),reload=document.getElementById('btn-refresh-workers');
   const roles=/** @type {HTMLDetailsElement|null} */ (document.getElementById('worker-role-history')),roleList=document.getElementById('temp-roles-list');
-  root.innerHTML='<div data-worker-summary></div><div role="status" data-worker-status>正在读取办公室…</div><div class="worker-office-layout"><section class="worker-office-room" aria-label="办公室实景"><header class="office-room-head"><div><span class="office-kicker">TEAM SPACE</span><h3>办公室</h3></div><span>每位 AI Worker 一个工位</span></header>'+officeFurnishings()+'<div class="office-floor"><div data-worker-list aria-label="选择工位"></div></div><footer class="office-room-foot"><span><i class="office-legend-dot is-available"></i>可分配</span><span><i class="office-legend-dot is-busy"></i>槽位已满</span><span><i class="office-legend-dot is-disabled"></i>停用</span><span><i class="office-legend-dot is-missing"></i>未配置</span></footer></section><aside id="worker-office-detail" aria-label="选中工位详情"></aside></div>';
+  root.innerHTML='<div data-worker-summary></div><div role="status" data-worker-status>正在读取办公室…</div><div class="worker-office-layout"><section class="worker-office-room" aria-label="办公室实景"><header class="office-room-head"><div><span class="office-kicker">TEAM SPACE</span><h3>办公室</h3></div><span>每位 AI Worker 一个工位</span></header>'+officeFurnishings()+'<div class="office-floor"><div data-worker-list aria-label="选择工位"></div></div><footer class="office-room-foot"><span><i class="office-legend-dot is-available"></i>槽位有余量</span><span><i class="office-legend-dot is-busy"></i>槽位已满</span><span><i class="office-legend-dot is-disabled"></i>停用</span><span><i class="office-legend-dot is-missing"></i>未配置</span></footer></section><aside id="worker-office-detail" aria-label="选中工位详情"></aside></div>';
   const summary=root.querySelector('[data-worker-summary]'),status=root.querySelector('[data-worker-status]'),list=root.querySelector('[data-worker-list]'),detail=root.querySelector('#worker-office-detail');
   const note=text=>status.textContent=text;
   const dialog=document.createElement('dialog');dialog.className='modal worker-edit-dialog';
@@ -67,17 +65,18 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
     try{
       const r=await api('/api/workers/'+encodeURIComponent(id)+'/runs?limit=100');
       if(!details.isConnected||!details.open||seq!==historyReads.get(details))return;
-      if(!Array.isArray(r.runs))throw new Error('运行记录格式无效');
-      body.innerHTML=r.runs.length?`<ul class="worker-history-runs">${r.runs.map(runRow).join('')}</ul>`:'<p class="muted">暂无持久运行记录。</p>';
+      if(!Array.isArray(r.runs)||!Array.isArray(r.liveRunIds))throw new Error('运行记录格式无效');
+      const live=new Set(r.liveRunIds);
+      body.innerHTML=r.runs.length?`<ul class="worker-history-runs">${r.runs.map(run=>runRow(run,live.has(run.runId))).join('')}</ul>`:'<p class="muted">暂无持久运行记录。</p>';
     }catch(err){if(details.isConnected&&details.open&&seq===historyReads.get(details))body.textContent='无法读取运行记录：'+err.message;}
   }
   function seat(id){return [...list.querySelectorAll('[data-worker-id]')].find(el=>el.getAttribute('data-worker-id')===id);}
   function renderDetail(rememberHistory=false){
-    const w=byId(selectedId),signature=w?JSON.stringify([w,data.connections]):'empty';
+    const w=byId(selectedId),signature=w?JSON.stringify([w,data.connections,data.schedulerState]):'empty';
     if(signature===lastDetailSignature)return;
     lastDetailSignature=signature;
     if(!w){detail.innerHTML='<div class="office-detail-empty"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M11 19h26v7H11zM15 26v12m18-12v12M19 11h10v8H19z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg><strong>选择一个工位</strong><p>查看执行者的当前工作、分配历史和配置。这里不创建业务任务。</p></div>';return;}
-    detail.innerHTML=workerDetail(w,data.connections);
+    detail.innerHTML=workerDetail(w,data.connections,data.schedulerState);
     const d=detail.querySelector('[data-worker-history]');
     d.ontoggle=()=>{if(d.open)void readHistory(d,w.id);};
     if(rememberHistory)d.open=true;
@@ -117,7 +116,7 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
     try{
       const r=await api('/api/workers');
       if(seq!==generation||mutating)return;
-      if(!Array.isArray(r.workers)||!Array.isArray(r.connections)||!Array.isArray(r.availableTaskKinds))throw new Error('Worker 数据格式无效');
+      if(!Array.isArray(r.workers)||!Array.isArray(r.connections)||!Array.isArray(r.availableTaskKinds)||!['running','stopped'].includes(r.schedulerState)||r.workers.some(w=>!Number.isFinite(w.occupiedCount)||!Array.isArray(w.unreconciledRuns)))throw new Error('Worker 数据格式无效');
       data=r;
       if(autoSelect&&r.workers.length){selectedId=(r.workers.find(w=>officeState(w).active)||r.workers.find(w=>w.state==='available')||r.workers[0]).id;autoSelect=false;}
       if(selectedId&&!byId(selectedId))selectedId=null;
@@ -126,9 +125,9 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
       if(signature===lastSignature)return;
       const focused=focusToken(),openHistory=Boolean(detail.querySelector('[data-worker-history][open]'));
       lastSignature=signature;
-      const occupied=r.workers.some(w=>!Number.isFinite(w.activeCount))?'未知':r.workers.reduce((n,w)=>n+w.activeCount,0);
-      summary.innerHTML=`<div class="worker-summary">${[['工位',stats.total],['占用执行槽位',occupied],['可继续分配',stats.available],['槽位已满',stats.busy],['停用 / 未配置',stats.unavailable],...(stats.unknown?[['状态待确认',stats.unknown]]:[])].map(([title,n])=>`<div><strong>${esc(n)}</strong><span>${esc(title)}</span></div>`).join('')}</div><p class="office-status-note">按实际任务占用显示，不代表连接在线或接下来一定成功。</p>`;
-      list.innerHTML=r.workers.length?r.workers.map((w,i)=>officeStation(w,i,w.id===selectedId)).join(''):'<div class="office-no-seats"><strong>办公室还没有工位</strong><p>新增可复用 AI Worker 后，Kith 才能分配匹配它的任务。</p></div>';
+      const occupied=r.workers.reduce((n,w)=>n+w.occupiedCount,0),active=r.workers.reduce((n,w)=>n+w.activeCount,0),unreconciled=r.workers.reduce((n,w)=>n+w.unreconciledRuns.length,0);
+      summary.innerHTML=`<div class="worker-summary">${[['工位',stats.total],['占用执行槽位',occupied],['活跃执行',active],['槽位有余量',stats.available],['槽位已满',stats.busy],['停用 / 未配置',stats.unavailable],...(stats.unknown?[['状态待确认',stats.unknown]]:[])].map(([title,n])=>`<div><strong>${esc(n)}</strong><span>${esc(title)}</span></div>`).join('')}</div><p class="office-status-note" data-scheduler-state="${esc(r.schedulerState)}"><strong>${r.schedulerState==='stopped'?'调度已暂停，不接受新分配':'调度运行中'}</strong> · 持久占用 ${esc(occupied)} 槽，活跃 ${esc(active)} 项，待核实 ${esc(unreconciled)} 项。槽位余量与连接配置不代表模型在线或任务一定可执行。</p>`;
+      list.innerHTML=r.workers.length?r.workers.map((w,i)=>officeStation(w,i,w.id===selectedId,r.connections,r.schedulerState)).join(''):'<div class="office-no-seats"><strong>办公室还没有工位</strong><p>新增可复用 AI Worker 后，Kith 才能分配匹配它的任务。</p></div>';
       renderDetail(openHistory);restoreFocus(focused);
     }catch(err){if(seq===generation&&!mutating){data=null;lastSignature='';summary.textContent='';list.textContent='无法读取工位：'+err.message;renderDetail();note('当前状态未知，未显示历史可用状态。');onCount?.(null);}}
   }
@@ -174,7 +173,7 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
     const hasSelected=connections.some(c=>c.id===selected);
     dialog.innerHTML=`<div class="modal-head"><h2 id="worker-edit-title">${w?'编辑 Worker':'新增 Worker'}</h2><button type="button" class="btn btn-sm" data-close-worker aria-label="关闭">关闭</button></div>
       <form class="worker-edit-form">
-        <p class="muted">这里设置可复用的执行资源，不创建任务、计划或触发条件，也不会授予外部操作权限。</p>
+        <p class="muted">这里设置可复用的执行资源。角色是路由标签；Skill/MCP 与业务权限由任务范围决定，不会因工位配置增加。</p>
         <label class="field">名称<input name="name" required maxlength="80" value="${esc(start.name)}"></label>
         <label class="field">角色 / 专长<input name="role" maxlength="80" required value="${esc(start.role||'')}" placeholder="例如：内容整理、资料调研"></label>
         <label class="field">可同时执行的任务数<input name="maxConcurrency" type="number" min="1" max="7" step="1" required value="${esc(start.maxConcurrency)}"></label>

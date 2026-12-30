@@ -818,13 +818,13 @@ $('btn-emergency').addEventListener('click', async () => {
   if (!window.confirm('确认停止对话并持久化急停所有后台自动运行？')) return;
   const r = await api('/api/emergency-stop', { method: 'POST' });
   showToast(`已阻止新任务，取消 ${r.cancelledTasks} 个后台任务`);
-  await Promise.all([goalsView.refresh(), refreshApprovals(), refreshStatus()]);
+  await Promise.all([goalsView.refresh(),workerView.refresh(), refreshApprovals(), refreshStatus()]);
 });
 $('btn-emergency-resume')?.addEventListener('click', async () => {
   if (!window.confirm('确认恢复自动运行？仅重新验过的安全待办与新事件将被调度，不会重放旧审批。')) return;
   await api('/api/emergency-resume', { method: 'POST' });
   showToast('已恢复自动调度');
-  await Promise.all([goalsView.refresh(), refreshApprovals(), refreshStatus()]);
+  await Promise.all([goalsView.refresh(),workerView.refresh(), refreshApprovals(), refreshStatus()]);
 });
 
 function bindSseStream(stream) {
@@ -906,6 +906,7 @@ function bindSseStream(stream) {
     }
   });
   stream.addEventListener('worker.updated',()=>{workerView.scheduleRefresh();goalsView.scheduleGoalRefresh();});
+  stream.addEventListener('system.emergency_stop',()=>{workerView.scheduleRefresh();void refreshStatus();});
   stream.addEventListener('workstream.activity', (e) => {
     goalsView.handleLiveActivity(JSON.parse(e.data));
   });
@@ -955,7 +956,7 @@ function bindSseStream(stream) {
   const refreshApprovalViews = e => {
     taskTimeline.schedule(JSON.parse(e.data).taskId);void refreshApprovals();
     if ($("goals-dialog").open) goalCenter?.refresh();
-    goalsView.scheduleGoalRefresh?.();
+    goalsView.scheduleGoalRefresh?.();workerView.scheduleRefresh();
   };
   stream.addEventListener('task.approval_needed', refreshApprovalViews);
   stream.addEventListener('task.approval_resolved', refreshApprovalViews);

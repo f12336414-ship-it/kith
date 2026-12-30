@@ -1,11 +1,30 @@
 import {escapeHtml as esc} from './markdown.js';
 import {workerPortrait} from './worker-avatar.js';
 
-const labels={available:'可分配',busy:'执行槽已满',disabled:'已停用',unconfigured:'未配置连接',unknown:'状态待确认'};
+const labels={available:'槽位有余量',busy:'执行槽已满',disabled:'已停用',unconfigured:'连接未配置',unknown:'状态待确认'};
+export const modes={general:'通用执行',read_only:'仅限可信只读任务',specialist:'指定角色的受限专项'};
+const kinds={'agent-job':'普通任务','workstream-step':'长期任务执行','mission-step':'计划步骤','temp-worker':'临时专项任务',sandbox:'沙箱任务','system-sandbox':'系统沙箱',agent:'普通任务',research:'调研任务'};
+export const kindLabel=kind=>kinds[kind]||kind;
+export const taskLabels={queued:'排队中',running:'执行中',waiting_approval:'等待确认',needs_human_check:'结果待核实',done:'执行已结束',failed:'失败',cancelled:'已取消',interrupted:'执行中断'};
+export const dateText=at=>at&&Number.isFinite(Date.parse(at))?new Date(at).toLocaleString('zh-CN'):'未知';
+export function modelLabel(profile,connections){
+  if(!profile.model)return '继承任务已选连接';
+  const c=connections.find(item=>item.id===profile.model.connectionId);
+  if(!c)return '所绑定的连接已不存在';
+  const model=profile.model.model;
+  const valid=c.models.includes(model)||(c.kind==='acp'&&model==='');
+  return [c.name,c.kind==='acp'?'ACP':'API',model||'客户端默认',...(!valid?['模型不在当前配置']:[])].join(' · ');
+}
+export function pinLabel(pin){return pin?[pin.name||pin.connectionId,pin.model||'客户端默认','连接版本 '+pin.version].join(' · '):'未记录';}
+export function capacityLabel(w,schedulerState){
+  if(schedulerState==='stopped'&&w.state==='available')return '调度已暂停';
+  if(schedulerState!=='running'&&w.state==='available')return '调度状态待核实';
+  return labels[w.state]||labels.unknown;
+}
 /** Capacity is independent from presence: a half-full worker can still take work. */
 export function officeState(w){
-  const count=Number.isFinite(w.activeCount)?w.activeCount:null;
-  return {status:labels[w.state]||labels.unknown,active:count!==null&&count>0,count,
+  const count=Number.isFinite(w.occupiedCount)?w.occupiedCount:null;
+  return {status:labels[w.state]||labels.unknown,active:Number.isFinite(w.activeCount)&&w.activeCount>0,count,
     state:Object.hasOwn(labels,w.state)?w.state:'unknown'};
 }
 
@@ -48,18 +67,22 @@ function deskDrawing(id,active){
   </svg>`;
 }
 /** One real Worker profile maps to one native, keyboard-selectable seat. */
-export function officeStation(w,index,selected){
-  const {status,active,count,state}=officeState(w),name=w.name||'未命名 Worker';
+export function officeStation(w,index,selected,connections=[],schedulerState='unknown'){
+  const {active,count,state}=officeState(w),status=capacityLabel(w,schedulerState),name=w.name||'未命名 Worker';
   const runs=Array.isArray(w.runs)?w.runs:[],workTitle=runs[0]?.title;
   const title=workTitle?(runs[0].status==='waiting_approval'?'待确认：':'')+String(workTitle):'有已记录的当前工作',more=workTitle&&runs.length>1?' + '+(runs.length-1)+' 项':'';
-  const caption=title+more;
+  const caption=title+more,unreconciled=Array.isArray(w.unreconciledRuns)?w.unreconciledRuns.length:0;
+  const capability=Array.isArray(w.taskKinds)&&w.taskKinds.length?w.taskKinds.map(kindLabel).join('、'):'兼容类别不限';
   return `<button type="button" class="office-station" data-worker-id="${esc(w.id)}" aria-pressed="${selected?'true':'false'}" aria-controls="worker-office-detail" aria-label="${esc(name+'，'+status+(active?'，'+caption:'')+'，执行槽 '+(count??'未知')+'/'+w.maxConcurrency)}">
     <div class="office-station-code">工位 ${String(index+1).padStart(2,'0')} <span class="office-state-mark" data-state="${esc(state)}"></span></div>
     ${deskDrawing(w.id,active)}
     <div class="office-nameline"><strong>${esc(name)}</strong></div>
-    <span class="office-seat-role">${esc(w.role?'AI · '+w.role:'AI Worker')}</span>
-    <span class="office-seat-state" data-worker-state="${esc(state)}"><span class="office-dot" aria-hidden="true"></span>${esc(status)} <span class="office-slot-count">${esc(count??'未知')}/${esc(w.maxConcurrency)}</span></span>
-    ${active?`<span class="office-active-caption" title="${esc(caption)}"><span class="office-active-title">${esc(title)}</span>${more?`<span class="office-active-more">${esc(more)}</span>`:''}</span>`:''}
+    <span class="office-seat-role">${esc(w.role||'未设置角色')}</span>
+    <span class="office-seat-model" title="${esc(modelLabel(w,connections))}">${esc(modelLabel(w,connections))}</span>
+    <span class="office-seat-mode">${esc(modes[w.mode]||'模式待核实')} · ${esc(capability)}</span>
+    <span class="office-seat-state" data-worker-state="${esc(state)}" data-scheduler-state="${esc(schedulerState)}"><span class="office-dot" aria-hidden="true"></span>${esc(status)} <span class="office-slot-count">${esc(count??'未知')}/${esc(w.maxConcurrency)}</span></span>
+    ${active?`<span class="office-active-caption" title="${esc(caption)}"><span class="office-active-title">${esc(title)}</span>${more?`<span class="office-active-more">${esc(more)}</span>`:''}</span>`:'<span class="office-seat-idle">无活跃执行</span>'}
+    ${unreconciled?`<span class="office-seat-unreconciled">${esc(unreconciled)} 个占用待核实</span>`:''}
   </button>`;
 }
 /** Decorative backdrop is not an extra Worker, clickable object or virtual simulation. */

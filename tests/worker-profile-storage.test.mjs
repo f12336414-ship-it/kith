@@ -89,8 +89,8 @@ test('worker mode matches trusted frozen task metadata only; never supplies priv
 });
 
 test('real paired HTTP worker settings and history are owner-only and expose no secrets',async t=>{
-  const {store:s,dir}=fixture(t),sessions=new WebSessions(dir,path.join(dir,'sessions')),live=new Set();let changed=0;
-  const routes=[createWorkerRoutes({workers:s.workers,connections:()=>[{id:'synthetic',name:'Synthetic',kind:'api',models:['mock'],maxTasks:2,secretName:'secret-hidden'}],activeTaskIds:()=>live,onChanged:()=>changed++})];
+  const {store:s,dir}=fixture(t),sessions=new WebSessions(dir,path.join(dir,'sessions')),live=new Set();let changed=0,stopped=false;
+  const routes=[createWorkerRoutes({workers:s.workers,connections:()=>[{id:'synthetic',name:'Synthetic',kind:'api',models:['mock'],maxTasks:2,secretName:'secret-hidden'}],activeTaskIds:()=>live,schedulerStopped:()=>stopped,onChanged:()=>changed++})];
   const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),routes,new EventBus(),{port:0,sessions,getHealthStatus:()=>({online:true})});
   await web.start();t.after(()=>web.stop());const origin='http://127.0.0.1:'+web.getPort();
   const call=(p,method='GET',body,auth={})=>fetch(origin+p,{method,headers:{...auth,...(body===undefined?{}:{Origin:origin,'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -101,7 +101,7 @@ test('real paired HTTP worker settings and history are owner-only and expose no 
   const post=(body,auth=owner)=>call('/api/workers','POST',body,auth);
   assert.equal((await post(profile(),bearer)).status,403);assert.equal((await post({...profile(),role:'reader',admin:true})).status,400);
   assert.equal((await post(profile({model:{connectionId:'unknown',model:'mock'}}))).status,400);
-  const created=await post(profile({model:{connectionId:'synthetic',model:'mock'}}));assert.equal(created.status,201);
+  const created=await post(profile({maxConcurrency:1,model:{connectionId:'synthetic',model:'mock'}}));assert.equal(created.status,201);
   const {worker:w}=await created.json(),url='/api/workers/'+w.id;
   assert.equal((await call(url,'PATCH',{expectedRevision:99,enabled:false},owner)).status,409);
   const updated=await call(url,'PATCH',{expectedRevision:w.revision,model:null},owner);assert.equal(updated.status,200);
@@ -110,7 +110,18 @@ test('real paired HTTP worker settings and history are owner-only and expose no 
   const overview=await (await call('/api/workers','GET',undefined,owner)).json();
   assert.doesNotMatch(JSON.stringify(overview),/secret-hidden/);assert.equal(overview.workers.find(p=>p.id===w.id).activeCount,0);
   const worker=s.workers.get(w.id),a=task('live');s.tasks.create(a);assert.ok(acquire(s,a,worker,0));assert.equal(s.tasks.claim(a,assignment(worker,a,0)),true);
-  let result=await(await call('/api/workers','GET',undefined,owner)).json();assert.equal(result.workers.find(p=>p.id===w.id).activeCount,0,'unmounted DB rows not online');
-  live.add(a.id);result=await(await call('/api/workers','GET',undefined,owner)).json();assert.equal(result.workers.find(p=>p.id===w.id).activeCount,1);
-  const history=await(await call(url+'/runs','GET',undefined,owner)).json();assert.equal(history.runs[0].taskId,a.id);
+  stopped=true;
+  let result=await(await call('/api/workers','GET',undefined,owner)).json();
+  const unmounted=result.workers.find(p=>p.id===w.id);
+  assert.equal(result.schedulerState,'stopped');
+  assert.equal(unmounted.activeCount,0,'unmounted DB rows not online');
+  assert.equal(unmounted.occupiedCount,1,'durable slot is still occupied');
+  assert.equal(unmounted.state,'busy','claim would reject another assignment while this durable slot remains occupied');
+  assert.equal(unmounted.unreconciledRuns[0].taskId,a.id);
+  assert.equal(unmounted.recentRuns.length,0,'unfinished attempt is not historical completion');
+  const unresolved=await (await call(url+'/runs','GET',undefined,owner)).json();
+  assert.deepEqual(unresolved.liveRunIds,[]);
+  stopped=false;
+  live.add(a.id);result=await(await call('/api/workers','GET',undefined,owner)).json();assert.equal(result.workers.find(p=>p.id===w.id).activeCount,1);assert.equal(result.workers.find(p=>p.id===w.id).occupiedCount,1);assert.equal(result.workers.find(p=>p.id===w.id).unreconciledRuns.length,0);assert.equal(result.schedulerState,'running');
+  const history=await(await call(url+'/runs','GET',undefined,owner)).json();assert.equal(history.runs[0].taskId,a.id);assert.deepEqual(history.liveRunIds,[history.runs[0].runId]);
 });

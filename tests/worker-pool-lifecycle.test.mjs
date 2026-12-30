@@ -24,7 +24,7 @@ const profile=(name,mode='general',role='general')=>({name,mode,role,enabled:tru
 async function uiFor(h,ws){
   const sessions=new WebSessions(ws,path.join(ws,'worker-test-sessions'));
   const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[
-    createWorkerRoutes({workers:h.env.store.workers,connections:()=>[connection],activeTaskIds:()=>h.env.taskLane.activeTaskIds(),onChanged:()=>h.env.taskLane.kick()}),
+    createWorkerRoutes({workers:h.env.store.workers,connections:()=>[connection],activeTaskIds:()=>h.env.taskLane.activeTaskIds(),schedulerStopped:()=>h.env.taskLane.isStopped(),onChanged:()=>h.env.taskLane.kick()}),
     createGoalRoutes(()=>buildGoalOverview(h.env.workstreams.listWorkstreams(),[],{task:id=>h.env.store.tasks.getById(id),waitingReason:id=>h.env.taskLane.workerWaitReason(id)})),
     createKnowledgeRoutes({memory:{},skills:{},artifacts:{},workstreams:{listWorkstreams:()=>h.env.workstreams.listWorkstreams(),getWorkstreamDetail:s=>h.env.workstreams.getWorkstreamDetail(s),createWorkstream:i=>h.env.workstreams.createWorkstream(i),triggerWorkstream:(s,n,a)=>h.env.runtime.triggerStep(s,{source:'user',actor:'user',summary:n??'',autonomyLimit:a})}}),
   ],h.env.bus,{port:0,sessions,getHealthStatus:()=>({online:true})});

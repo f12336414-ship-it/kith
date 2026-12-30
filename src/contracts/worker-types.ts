@@ -54,8 +54,11 @@ export interface WorkerConnectionSummary {
 }
 export type WorkerOverview = WorkerProfile & {
   state: 'available' | 'busy' | 'disabled' | 'unconfigured';
+  /** Observed live executions, distinct from durable occupied slots. */
   activeCount: number;
+  occupiedCount: number;
   runs: WorkerRun[];
+  unreconciledRuns: WorkerRun[];
   recentRuns: WorkerRun[];
 };
 
