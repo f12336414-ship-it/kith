@@ -707,3 +707,31 @@ test('Zero-usage upstream provider replies are classified and redacted instead o
   }finally{await scheduler.dispose();}
   assert.ok(new GoalUpstreamProviderError('x') instanceof Error);
 });
+
+test('Planner and verifier prompts advertise every evidenceRequirement kind and freshness enum value',async()=>{
+  const seenPrompts=[];
+  const coordinator=new GoalModelCoordinator({
+    model:()=>({
+      pin:testPin,
+      prompt:async(prompt)=>{
+        seenPrompts.push(prompt);
+        if(prompt.includes('You are the Goal planner')){
+          return {text:JSON.stringify({tasks:[{key:'t1',objective:'check',acceptance:['ok'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:2,evidenceRequirements:[{id:'ev1',kind:'text_report',label:'report',required:true,freshness:'same_business_day'}]}]}),stopReason:'end_turn',toolCalls:0,inputTokens:10,outputTokens:10};
+        }
+        return {text:JSON.stringify({verdict:'accepted',summary:'ok',issues:[],criteria:[{index:0,passed:true,refs:['obs:1'],reason:'ok'}]}),stopReason:'end_turn',toolCalls:0,inputTokens:10,outputTokens:10};
+      },
+      stop:async()=>({confirmed:true,evidence:'ok'}),
+    }),
+    candidates:()=>[{capabilities:['goal.compute'],readOnly:true}],
+    evidence:()=>({subject:'task',id:'t1',objective:'check',criteria:['ok'],requiredCapabilities:[],requiresWrite:false,facts:[{ref:'obs:1',kind:'observation',text:'done'}]}),
+  });
+  const def={id:'g-en',kind:'once',title:'Enum check',objective:'check',acceptance:['ok'],constraints:[],authorizationRef:null,requiredCapabilities:['goal.compute'],triggerSpec:null};
+  const plan=await coordinator.plan({occurrence:{goalId:'g-en',goalRevision:1,key:'k1',triggerId:'manual',at:1,state:'planning',reason:null},definition:def,signal:new AbortController().signal});
+  assert.equal(plan?.length,1);
+  await coordinator.verifyDetailed({claim:{subject:'task',id:'t1',runId:'r1',attemptId:'a1',token:'tok',leaseUntil:999},run:{id:'r1',goalId:'g-en',goalRevision:1,triggerKey:'k1',definition:def,state:'active',mode:'running',controlRevision:1,acceptedEvidence:null},signal:new AbortController().signal});
+  assert.equal(seenPrompts.length,2);
+  for(const p of seenPrompts){
+    for(const kind of ['structured_data','screenshot','link_list','text_report','action_receipt','read_receipt','custom'])assert.ok(p.includes(kind),`missing kind ${kind}`);
+    for(const freshness of ['any','same_business_day','current_attempt'])assert.ok(p.includes(freshness),`missing freshness ${freshness}`);
+  }
+});
