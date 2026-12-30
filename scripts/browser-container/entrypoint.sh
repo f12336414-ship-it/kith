@@ -1,17 +1,6 @@
 #!/bin/sh
 set -eu
 
-# Direct docker invocation must not bypass validation or expose a password in argv.
-case "${BROWSER_PROXY_URL:-}" in
-  *'@'*|*'?'*|*'#'*|*' '*|*,*) echo "Invalid browser proxy" >&2; exit 1 ;;
-  ''|http://*|https://*|socks5://*) ;;
-  socks5h://*) BROWSER_PROXY_URL="socks5://${BROWSER_PROXY_URL#socks5h://}" ;;
-  *) echo "Unsupported browser proxy" >&2; exit 1 ;;
-esac
-case "${BROWSER_PROXY_URL:-}" in
-  *://*/*) echo "Invalid browser proxy" >&2; exit 1 ;;
-esac
-
 PROFILE_DIR="${BROWSER_PROFILE_DIR:-/data/browser-profile}"
 mkdir -p "$PROFILE_DIR"
 
@@ -70,8 +59,6 @@ if [ -n "${BROWSER_PROXY_URL:-}" ]; then
   set -- "$@" \
     --proxy-server="$BROWSER_PROXY_URL" \
     --proxy-bypass-list="127.0.0.1;localhost"
-else
-  set -- "$@" --no-proxy-server
 fi
 
 exec "$@" about:blank

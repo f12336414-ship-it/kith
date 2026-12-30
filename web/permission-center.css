@@ -1,0 +1,75 @@
+/* Product-facing goal/decision views. No legacy tool matrix styles. */
+.goal-center {display:grid;gap:20px;min-width:0;container-type:inline-size;color:var(--text-main);font-size:13px;line-height:1.6;overflow-wrap:anywhere;}
+.goal-center p,.goal-center small {margin:0;color:var(--text-muted);font-size:12px;}
+.goal-center h2,.goal-center h3,.goal-center h4 {margin:0;font-weight:650;letter-spacing:-.01em;}
+.goal-center h2 {font-size:20px;}
+.goal-center h3 {font-size:15px;}
+.goal-center h4 {font-size:13px;margin-top:6px;}
+.goal-center form {display:grid;gap:10px;min-width:0;}
+.goal-center [hidden] {display:none!important;}
+.goal-center label {display:grid;gap:4px;color:var(--text-muted);min-width:0;}
+.goal-center :is(select,input:not([type=checkbox]):not([type=hidden]),textarea) {
+  display:block;width:100%;min-width:0;padding:9px 10px;max-width:100%;font:inherit;color:var(--text-main);
+  border:1px solid var(--border);border-radius:8px;background:var(--bg-surface);box-sizing:border-box;
+}
+.goal-center textarea {min-height:70px;resize:vertical;}
+.goal-center :focus-visible {outline:2px solid var(--accent);outline-offset:2px;}
+.goal-center :disabled {opacity:.55;}
+.goal-center form > button {justify-self:start;}
+.goal-center fieldset {display:flex;flex-wrap:wrap;gap:8px 12px;min-width:0;border:1px solid var(--border);border-radius:8px;padding:10px;}
+.goal-center .goal-check {display:flex;align-items:center;gap:4px;}
+.goal-center .goal-check input {height:16px;width:16px;}
+.goal-intro {display:grid;gap:7px;padding:18px;border:1px solid var(--border);border-radius:14px;background:var(--bg-canvas);}
+.goal-intro textarea {font-size:14px;}
+.goal-heading {display:flex;justify-content:space-between;align-items:center;gap:10px;margin:6px 0;}
+.goal-heading strong {font-size:14px;font-weight:650;}
+.goal-card {display:grid;gap:8px;padding:14px;margin:10px 0;border:1px solid var(--border);border-radius:12px;background:var(--bg-surface);min-width:0;}
+.goal-draft {border-color:var(--accent);}
+.goal-draft .goal-heading {margin:0;}
+.goal-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;}
+.goal-actions {display:flex;align-items:center;flex-wrap:wrap;gap:8px;}
+.goal-actions .btn {max-width:100%;white-space:normal;}
+.goal-tag {border:1px solid var(--border);border-radius:20px;color:var(--text-muted);font-size:11px;flex-shrink:0;padding:2px 8px;}
+.goal-empty {padding:14px;border:1px dashed var(--border);border-radius:10px;color:var(--text-muted);}
+.goal-empty strong {color:var(--text-main);}
+.goal-preview {display:grid;gap:10px;border:1px solid var(--accent);border-radius:10px;padding:14px;background:var(--accent-soft);}
+.goal-summary {display:grid;grid-template-columns:minmax(0,128px) minmax(0,1fr);gap:7px 10px;margin:0;}
+.goal-summary dt {color:var(--text-muted);}
+.goal-summary dd {margin:0;word-break:break-word;}
+.goal-summary dd small {display:block;}
+.goal-center details summary {cursor:pointer;color:var(--text-muted);}
+.goal-center details[open] summary {margin-bottom:8px;}
+.goal-center .goal-secondary {border-top:1px solid var(--border);padding:12px 0 0;margin-top:-7px;}
+.goal-secondary > summary {font-weight:600;}
+.goal-secondary > div {display:grid;gap:12px;}
+.goal-center .goal-history {border-bottom:1px solid var(--border);padding:9px 0;}
+.goal-center [role=status] {color:var(--text-muted);font-size:12px;}
+.goal-pending [data-pending] {display:grid;gap:10px;}
+.goal-center .approval-item {border:1px solid var(--border);padding:12px;border-radius:10px;flex-direction:column;min-width:0;}
+.goal-center .approval-main{min-width:0;}
+.goal-center .approval-cmd {max-width:100%;white-space:pre-wrap;word-break:break-word;}
+.goal-center .approval-actions {flex-wrap:wrap;max-width:none;}
+.perm-why {display:grid;gap:4px;font-size:12px;color:var(--text-muted);}
+.approvals-bar {max-height:40vh;overflow:auto;}
+@container (max-width:440px){
+  .goal-fields,.goal-summary {grid-template-columns:minmax(0,1fr);}
+  .goal-intro,.goal-card {padding:12px;}
+  .goal-summary dd {margin-bottom:6px;}
+  .goal-tag {flex-shrink:1;white-space:normal;}
+}
+
+dialog.goal-dialog {width:min(720px,94vw);height:min(780px,90vh);}
+.goal-dialog-body{overflow:auto;min-height:0;flex:1;padding:20px;background:var(--bg-surface);}
+/* Pair foreground/background atomically when user or OS switches theme.
+   No background-only animation with an immediately switched text color. */
+.goal-center .btn {appearance:none;color-scheme:inherit;background-image:none;transition:none;}
+.goal-center .btn:not(.btn-primary):not(.btn-danger){
+  color:var(--text-main);background-color:var(--bg-muted);border-color:var(--border);
+}
+.goal-center .btn:not(.btn-primary):not(.btn-danger):hover{background-color:var(--bg-hover);}
+.goal-center .btn-primary{color:#fff;background-color:var(--action-primary);border-color:var(--action-primary);}
+.goal-center .btn-primary:hover{background-color:var(--action-primary-hover);border-color:var(--action-primary-hover);}
+.goal-center .btn-danger{color:#fff;background-color:var(--action-danger);border-color:var(--action-danger);}
+.goal-center .btn-danger:hover{background-color:#991b1b;border-color:#991b1b;}
+.goal-tag{flex-shrink:0;white-space:nowrap;}
+@media(max-width:560px){dialog.goal-dialog{width:96vw;height:90dvh;}.goal-dialog-body{padding:12px;}}

@@ -1,7 +1,9 @@
 import { assertMcpNamespaces } from '../../../contracts/mcp-names.js';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type {
   AgentEnginePort,
@@ -11,15 +13,36 @@ import type {
 } from '../../../contracts/ports.js';
 import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
-import type { EffortTier } from '../../../contracts/types.js';
+import type { ChatAttachmentInput, EffortTier } from '../../../contracts/types.js';
 import { fileURLToPath } from 'node:url';
-import { bridgeHttpMcpServers, resolveEffortModelId } from './acp-launch.js';
-import {openLegacyAcpProcess} from './acp-process.js';
-import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
-import { AcpToolCallTracker, normalizeAcpPermissionRequest, resolveAcpToolName } from './acp-tool-call.js';
-import {AcpRequiredModeError,assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
-import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
-export {buildAcpPromptBlocks} from './acp-session-protocol.js';
+import { buildMinimalChildEnv, bridgeHttpMcpServers, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
+import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
+
+const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml))/i;
+
+export function buildAcpPromptBlocks(
+  text: string,
+  attachments: readonly ChatAttachmentInput[] | undefined,
+  caps: { image: boolean; audio: boolean; embedded: boolean }
+): acp.ContentBlock[] {
+  const blocks: acp.ContentBlock[] = [{ type: 'text', text }];
+  for (const att of attachments ?? []) {
+    if (att.mimeType.startsWith('image/') && caps.image) {
+      blocks.push({ type: 'image', data: att.dataBase64, mimeType: att.mimeType });
+    } else if (att.mimeType.startsWith('audio/') && caps.audio) {
+      blocks.push({ type: 'audio', data: att.dataBase64, mimeType: att.mimeType });
+    } else if (caps.embedded) {
+      const uri = `kith://upload/${encodeURIComponent(att.name)}`;
+      if (TEXT_MIME_RE.test(att.mimeType)) {
+        const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8').slice(0, 40_000);
+        blocks.push({ type: 'resource', resource: { uri, mimeType: att.mimeType, text: decoded } });
+      } else {
+        blocks.push({ type: 'resource', resource: { uri, mimeType: att.mimeType, blob: att.dataBase64 } });
+      }
+    }
+  }
+  return blocks;
+}
 
 export class AcpEngine implements AgentEnginePort {
   private readonly sessions = new Set<() => Promise<void>>();
@@ -32,7 +55,6 @@ export class AcpEngine implements AgentEnginePort {
     private readonly initTimeoutMs = 12_000,
     private readonly proxyUrl?: string,
     private readonly managedHome?: { workspaceDir?: string; connectionId?: string; sourceHomeDir?: string },
-    private readonly transport?: AcpTransportFactory,
   ) {}
 
   get name(): string {
@@ -44,9 +66,23 @@ export class AcpEngine implements AgentEnginePort {
     assertMcpNamespaces(options.mcpServers, true);
     if (this.disposed) throw new Error('ACP engine is closed.');
     const acpCfg = this.cfg;
-    const child = this.transport ? await this.transport.open(options) : openLegacyAcpProcess(acpCfg,options,this.apiKey,this.profileHome,this.proxyUrl,this.managedHome);
-    if(this.disposed || options.signal?.aborted){await child.stop();throw Error('ACP session cancelled.');}
-    try{assertMcpNamespaces(child.mcpServers,true);}catch(e){await child.stop();throw e;}
+    const { command, args, authMethod } = resolveLaunch(acpCfg);
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl, {
+        ...this.managedHome,
+        extraEnv: options.lane === 'task' ? options.extraEnv : undefined,
+      }),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+
+    let stderrLog = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrLog = `${stderrLog}${chunk.toString('utf8')}`.slice(-2000);
+    });
+
     let closeConnection: ((error: Error) => void) | undefined;
     let closeReason: Error | undefined;
     let cleanup: Promise<void> | undefined;
@@ -56,25 +92,29 @@ export class AcpEngine implements AgentEnginePort {
       clearTimeout(initTimer);
       options.signal?.removeEventListener('abort', onAbort);
       closeConnection?.(reason);
-      cleanup = child.stop().finally(() => { this.sessions.delete(close); });
+      cleanup = killProcessTree(child).finally(() => { this.sessions.delete(close); });
       return cleanup;
     };
-    const onAbort = () => { void close(new Error('ACP session cancelled.')).catch(()=>{}); };
-    const initTimer = setTimeout(() => { void close(new Error('ACP initialization timeout.')).catch(()=>{}); }, this.initTimeoutMs);
+    const onAbort = () => { void close(new Error('ACP session cancelled.')); };
+    const initTimer = setTimeout(() => { void close(new Error('ACP initialization timeout.')); }, this.initTimeoutMs);
     this.sessions.add(close);
     options.signal?.addEventListener('abort', onAbort, { once: true });
-    void child.exited.then(reason=>close(reason)).catch(()=>{});
+    child.on('error', (err) => {
+      void close(new Error('ACP process error (' + (err as NodeJS.ErrnoException).code + ').'));
+    });
+    child.once('exit', (code, signal) => {
+      void close(new Error('ACP process exited (code=' + code + ', signal=' + signal + ').'));
+    });
+
     let activeCallbacks: AgentPromptCallbacks | undefined;
     let activeText = '';
     let activeToolCalls = 0;
     let activeFirstDeltaAt: number | null = null;
     const toolCalls = new AcpToolCallTracker();
-    let boundSessionId:string|undefined,modeVerified=!child.requiredMode;
 
     const clientApp = acp
       .client({ name: 'kith-core' })
       .onRequest(acp.CLIENT_METHODS.session_request_permission, async ({ params, signal }) => {
-        if(child.requiredMode&&(!modeVerified||params.sessionId!==boundSessionId||closeReason))return {outcome:{outcome:'cancelled'}};
         const permReq = normalizeAcpPermissionRequest(
           {
             sessionId: params.sessionId,
@@ -84,24 +124,12 @@ export class AcpEngine implements AgentEnginePort {
           toolCalls
         );
         const decision = await options.onPermission(permReq, signal);
-        return !signal.aborted && (!child.requiredMode||(modeVerified&&!closeReason)) && (!options.isExecutionActive || options.isExecutionActive()) && decision.outcome === 'selected'
+        return !signal.aborted && (!options.isExecutionActive || options.isExecutionActive()) && decision.outcome === 'selected'
           ? { outcome: { outcome: 'selected', optionId: decision.optionId } }
           : { outcome: { outcome: 'cancelled' } };
       })
       .onNotification(acp.CLIENT_METHODS.session_update, ({ params }) => {
         const u = params.update;
-        if(child.requiredMode&&(u.sessionUpdate==='current_mode_update'||u.sessionUpdate==='config_option_update')){
-          try{
-            if(boundSessionId&&boundSessionId!==params.sessionId)throw Error('ACP mode update for a different session');
-            if(u.sessionUpdate==='current_mode_update')assertRequiredMode(child.requiredMode,undefined,u.currentModeId);
-            else assertRequiredMode(child.requiredMode,u.configOptions);
-          }catch(e){
-            modeVerified=false;
-            void close(e instanceof Error?e:Error('ACP mode unverified')).catch(()=>{});
-          }
-          return;
-        }
-        if(!boundSessionId||params.sessionId!==boundSessionId){activeCallbacks?.onForeignSessionUpdate?.();return;}
         if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') {
           if (activeFirstDeltaAt === null) activeFirstDeltaAt = Date.now();
           activeText += u.content.text;
@@ -115,29 +143,18 @@ export class AcpEngine implements AgentEnginePort {
         } else if (u.sessionUpdate === 'tool_call') {
           toolCalls.record(u);
           activeToolCalls += 1;
-          activeCallbacks?.onToolUpdate?.(
-            u.toolCallId,
-            u.title,
-            u.status ?? 'pending',
-            'open',
-            resolveAcpToolName(u),
-          );
+          activeCallbacks?.onToolUpdate?.(u.toolCallId, u.title, u.status ?? 'pending');
         } else if (u.sessionUpdate === 'tool_call_update') {
-          const resolved = toolCalls.resolve(u);
           toolCalls.record(u);
-          activeCallbacks?.onToolUpdate?.(
-            u.toolCallId,
-            resolved.title ?? u.toolCallId,
-            u.status ?? 'in_progress',
-            'update',
-            resolveAcpToolName(resolved),
-          );
+          const resolved = toolCalls.resolve(u);
+          activeCallbacks?.onToolUpdate?.(u.toolCallId, resolved.title ?? u.toolCallId, u.status ?? 'in_progress');
         }
       });
 
     try {
       const stream = acp.ndJsonStream(
-        child.writable,child.readable,
+        Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
       );
       const conn = clientApp.connect(stream);
       closeConnection = (error) => conn.close(error);
@@ -149,20 +166,17 @@ export class AcpEngine implements AgentEnginePort {
         if (pc) {
           promptCaps = { image: Boolean(pc.image), audio: Boolean(pc.audio), embedded: Boolean(pc.embeddedContext) };
         }
-        if (child.authMethod) {
-          await conn.agent.request('authenticate', { methodId: child.authMethod });
+        if (authMethod) {
+          await conn.agent.request('authenticate', { methodId: authMethod });
         }
         supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
         const shimPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'capabilities', 'mcp-stdio-shim.js');
-        if(this.transport&&!supportsHttpMcp&&child.mcpServers.length)throw Error('Isolated ACP requires HTTP MCP support');
-        const mcpServers = supportsHttpMcp || this.transport ? child.mcpServers : bridgeHttpMcpServers(child.mcpServers, shimPath);
-        return conn.agent.request<acp.NewSessionResponse>('session/new', {cwd:child.cwd,mcpServers});
+        return conn.agent.request<acp.NewSessionResponse>('session/new', {
+          cwd: options.cwd,
+          mcpServers: supportsHttpMcp ? options.mcpServers : bridgeHttpMcpServers(options.mcpServers, shimPath),
+        });
       };
       const created = await handshake();
-      boundSessionId=created.sessionId;
-      assertRequiredMode(child.requiredMode,created.configOptions,created.modes?.currentModeId);
-      if(closeReason)throw closeReason;
-      modeVerified=true;
 
       const modelMeta = (created as { models?: { currentModelId?: string; availableModels?: Array<{ modelId: string }> } }).models;
       const option = created.configOptions?.find(o => o.category === 'model' && o.type === 'select');
@@ -174,26 +188,14 @@ export class AcpEngine implements AgentEnginePort {
       const setModel = async (modelId: string) => {
         const sessionId = created.sessionId;
         const timeout = { cancellationSignal: AbortSignal.timeout(5000), stopWaitingOnCancel: true };
-        if(child.requiredMode)modeVerified=false;
-        try {
-          if (select) {
-            const result = await conn.agent.request<acp.SetSessionConfigOptionResponse>('session/set_config_option',
-              { sessionId, configId: select.id, value: modelId }, timeout);
-            if (!result.configOptions.some(o => o.id === select.id && o.currentValue === modelId)) throw new Error('ACP model rejected');
-            // ACP returns the full current configuration here. The old session/new attestation is stale.
-            assertRequiredMode(child.requiredMode,result.configOptions);
-          } else {
-            // Legacy set_model returns no current configuration: do not issue an unverifiable mutation.
-            if(child.requiredMode)throw new AcpRequiredModeError('ACP model switch cannot verify sandbox permission mode');
-            await conn.agent.request('session/set_model', { sessionId, modelId }, timeout);
-          }
-          if(closeReason)throw closeReason;
-          modeVerified=true;
-          activeModel = modelId;
-        } catch(e) {
-          if(child.requiredMode)await close(e instanceof Error?e:Error('ACP mode unverified'));
-          throw e;
+        if (select) {
+          const result = await conn.agent.request<acp.SetSessionConfigOptionResponse>('session/set_config_option',
+            { sessionId, configId: select.id, value: modelId }, timeout);
+          if (!result.configOptions.some(o => o.id === select.id && o.currentValue === modelId)) throw new Error('ACP model rejected');
+        } else {
+          await conn.agent.request('session/set_model', { sessionId, modelId }, timeout);
         }
+        activeModel = modelId;
       };
       const desiredModel = acpCfg.model?.trim();
       if (desiredModel && desiredModel !== activeModel) {
@@ -208,11 +210,10 @@ export class AcpEngine implements AgentEnginePort {
         setEffort: async (tier: EffortTier) => {
           const target = resolveEffortModelId(activeModel, availableModels, tier, acpCfg.model);
           if (!target || target === activeModel) return activeModel;
-          try { await setModel(target); } catch(e) { if(child.requiredMode)throw e; }
+          try { await setModel(target); } catch {}
           return activeModel;
         },
         prompt: async (text, callbacks, attachments) => {
-          if(child.requiredMode&&(!modeVerified||closeReason))throw Error('ACP required sandbox permission mode unverified');
           const startedAt = Date.now();
           activeCallbacks = callbacks;
           activeText = '';
@@ -247,11 +248,7 @@ export class AcpEngine implements AgentEnginePort {
     } catch (err) {
       const detail = closeReason?.message ?? String(err);
       await close();
-      const stderr=child.diagnostic();
-      const nativeCode=child.requiredMode&&nativeFailureCode(stderr);
-      if(nativeCode)throw new NativeProviderUnavailableError(nativeCode);
-      if(child.requiredMode&&(err instanceof AcpRequiredModeError||closeReason instanceof AcpRequiredModeError))throw new NativeProviderUnavailableError('inner_permission_configuration_rejected');
-      const diagnostic = detail + ' ' + stderr;
+      const diagnostic = detail + ' ' + stderrLog;
       if (/no longer supported for Gemini Code Assist|IneligibleTierError/i.test(diagnostic)) {
         throw new Error('ACP authorization failed (IneligibleTierError).');
       }

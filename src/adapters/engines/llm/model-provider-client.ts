@@ -3,7 +3,6 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { APICallError, type LanguageModel, type UserModelMessage } from 'ai';
-import {proxyDriverOptions} from '../../../contracts/configured-proxy.js';
 import { ProxyAgent } from 'undici';
 import type { ModelProviderSettings } from '../../../contracts/model-types.js';
 import type { ChatAttachmentInput } from '../../../contracts/types.js';
@@ -39,7 +38,11 @@ export function buildUserMessage(text: string, attachments?: readonly ChatAttach
 
 export function createProviderProxy(rawUrl?: string): ProxyAgent | undefined {
   if (!rawUrl?.trim()) return undefined;
-  return new ProxyAgent(proxyDriverOptions(rawUrl));
+  try {
+    const url = new URL(rawUrl.trim());
+    if (url.protocol === 'http:' || url.protocol === 'https:') return new ProxyAgent(url.href);
+  } catch {}
+  throw new ModelProviderError('Invalid model provider proxy URL. Use an HTTP or HTTPS proxy.');
 }
 
 export function createLanguageModel(cfg: ModelProviderSettings, apiKey: string, proxy?: ProxyAgent): LanguageModel {

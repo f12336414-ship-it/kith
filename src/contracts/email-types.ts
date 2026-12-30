@@ -110,8 +110,6 @@ export interface EmailSendInput {
   text: string;
   html?: string;
   replyTo?: string;
-  /** Host-generated stable Message-ID for durable effect verification. */
-  messageId?:string;
 }
 
 export interface EmailSendResult {
@@ -152,28 +150,22 @@ export interface EmailInboxPollResult {
   cursor: EmailInboxCursor;
   messages: EmailMessageSummary[];
 }
-/** Host-issued execution guard; never comes from model or user tool arguments. */
-export interface EmailReadGuard {
-  signal:AbortSignal;
-  confirm:()=>boolean;
-}
 
 export interface EmailPort {
   listAccounts(): EmailAccountSummary[];
-  pollInbox(accountId: string, cursor?: EmailInboxCursor,guard?:EmailReadGuard): Promise<EmailInboxPollResult>;
-  listMessages(input: EmailListInput,guard?:EmailReadGuard): Promise<{
+  pollInbox(accountId: string, cursor?: EmailInboxCursor): Promise<EmailInboxPollResult>;
+  listMessages(input: EmailListInput): Promise<{
     account: EmailAccountSummary;
     folder: string;
     total: number;
     messages: EmailMessageSummary[];
   }>;
-  readMessage(input: EmailReadInput,guard?:EmailReadGuard): Promise<{
+  readMessage(input: EmailReadInput): Promise<{
     account: EmailAccountSummary;
     message: EmailMessageDetail;
   }>;
   senderIdentity(selector?: string): { id: string; email: string };
-  sendEmail(input: EmailSendInput, guard?:EmailReadGuard): Promise<EmailSendResult>;
-  findSentMessage?(account:string,messageId:string,guard?:EmailReadGuard):Promise<{messageId:string;from:string;to:string[];subject:string;text:string}|null>;
+  sendEmail(input: EmailSendInput): Promise<EmailSendResult>;
   testAccount(input: EmailTestInput): Promise<EmailTestResult>;
 }
 

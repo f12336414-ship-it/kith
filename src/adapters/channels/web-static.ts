@@ -29,10 +29,8 @@ export function serveStatic(webRootDir: string, reqPath: string, res: ServerResp
   res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-cache');
-  if (ext === '.html' || ext === '.js' || ext === '.css') {
-    res.setHeader('Cache-Control', 'no-store');
-  }
   if (ext === '.html') {
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Frame-Options', 'DENY');
   }
   fs.createReadStream(target).pipe(res);

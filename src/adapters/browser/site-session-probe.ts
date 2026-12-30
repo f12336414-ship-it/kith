@@ -148,23 +148,9 @@ async function fetchBrowserCookieMeta(cdpUrl: string): Promise<CdpCookieMeta[] |
   }
 }
 
-interface CookieObservation{browserRunning:boolean;cookies:CdpCookieMeta[]|null}
-async function verifiedCookies(launcher:BrowserLauncherPort):Promise<CookieObservation>{
-  if(launcher.verifiedBrowserWs){
-    const ws=await launcher.verifiedBrowserWs();
-    if(!ws)return {browserRunning:false,cookies:null};
-    let cookies:CdpCookieMeta[]|null=null;
-    try{cookies=await queryCookiesOnSocket(ws,'Storage.getCookies');}catch{}
-    const browserRunning=await launcher.verifiedBrowserWs()===ws;
-    return {browserRunning,cookies:browserRunning?cookies:null};
-  }
-  if(!await launcher.isRunning())return {browserRunning:false,cookies:null};
-  const cookies=await fetchBrowserCookieMeta(launcher.cdpUrl),browserRunning=await launcher.isRunning();
-  return {browserRunning,cookies:browserRunning?cookies:null};
-}
-export async function probeSingleSiteCookie(launcher: BrowserLauncherPort, siteUrl: string): Promise<string | null> {
-  const {cookies}=await verifiedCookies(launcher);
-  return cookies?matchSiteAuthCookie(siteUrl,cookies):null;
+export async function probeSingleSiteCookie(cdpUrl: string, siteUrl: string): Promise<string | null> {
+  const cookies = await fetchBrowserCookieMeta(cdpUrl);
+  return cookies ? matchSiteAuthCookie(siteUrl, cookies) : null;
 }
 
 /** Probe configured sites against live browser cookies and update stale lastVerifiedAt badges. */
@@ -177,7 +163,7 @@ export async function probeBrowserSiteSessions(deps: {
   if (deps.ensureBrowser !== false && !(await deps.launcher.isRunning())) {
     await deps.launcher.ensureRunning?.();
   }
-  const {cookies,browserRunning}=await verifiedCookies(deps.launcher);
+  const cookies = await fetchBrowserCookieMeta(deps.launcher.cdpUrl);
   const checkedAt = new Date().toISOString();
   const sites = deps.settings.get().sites ?? [];
   const needsLogin: string[] = [];
@@ -192,7 +178,7 @@ export async function probeBrowserSiteSessions(deps: {
       return site;
     }
     if (cookies === null) {
-      items.push({ id: site.id, name: site.name, url: site.url, authMode: site.authMode, status: browserRunning?'login_unverified':'browser_offline', loggedIn: false });
+      items.push({ id: site.id, name: site.name, url: site.url, authMode: site.authMode, status: 'browser_offline', loggedIn: false });
       return site;
     }
     const matched = matchSiteAuthCookie(site.url, cookies);
@@ -209,5 +195,5 @@ export async function probeBrowserSiteSessions(deps: {
   if (cookies !== null && !isDeepStrictEqual(sites, updatedSites)) {
     deps.settings.update({ sites: updatedSites });
   }
-  return {browserRunning,loginStateVerified:cookies!==null,checkedAt,items,needsLogin};
+  return { browserRunning: cookies !== null, checkedAt, items, needsLogin };
 }

@@ -78,7 +78,6 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
       extraHeaders?: Record<string, string>;
     }
   ): Promise<T> {
-    opts?.signal?.throwIfAborted();
     const token = this.resolveToken(auth, Boolean(opts?.viaGateway));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(50, opts?.timeoutMs ?? this.timeoutMs));
@@ -90,7 +89,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     const targetUrl = opts?.fullUrl ? urlOrPath : `${this.baseUrl}${urlOrPath}`;
     let res: Response;
     try {
-      res = await this.fetchImpl(targetUrl, { method, headers, body: opts?.body, signal, redirect:'error' });
+      res = await this.fetchImpl(targetUrl, { method, headers, body: opts?.body, signal });
     } catch (err) {
       throw new MemoryHttpError(`Memory service request failed: ${err instanceof Error ? err.message : String(err)}`, 0, 'NETWORK_ERROR');
     } finally {
@@ -186,7 +185,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
   async syncEvents(
     req: { sourceId: string; artifacts?: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; events: MemoryEventBatchItem[]; ingestMode?: MemoryIngestMode },
     auth: MemoryServiceClientAuth = { role: 'sync' },
-    opts?: { expectedGenerationId?: string;signal?:AbortSignal }
+    opts?: { expectedGenerationId?: string }
   ): Promise<MemorySyncEventsResponse> {
     try {
       const normalizedReq = { ...req, events: req.events.map(sanitizeSyncEventForWire) };
@@ -195,7 +194,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
         ? { 'X-Memory-Expected-Generation': opts.expectedGenerationId.trim() }
         : undefined;
       const res = await this.requestJson<MemorySyncEventsResponse>('POST', '/v1/sync/events', auth, {
-        contentType: 'application/json', body: JSON.stringify(payload), extraHeaders, signal:opts?.signal,
+        contentType: 'application/json', body: JSON.stringify(payload), extraHeaders,
       });
       this.telemetry.recordSyncSuccess();
       return attachParsedLineage(res);
@@ -255,8 +254,8 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     return this.callMcpTool<MemoryTimelineResultDto>('memory_timeline', buildTimelineArgs(input), auth, opts?.signal);
   }
 
-  source(input: Parameters<MemoryServiceClientPort['source']>[0], auth: MemoryServiceClientAuth = { role: 'supervisor' },opts?:{signal?:AbortSignal}) {
-    return this.callMcpTool<MemorySourceResultDto>('memory_source', buildSourceArgs(input), auth,opts?.signal);
+  source(input: Parameters<MemoryServiceClientPort['source']>[0], auth: MemoryServiceClientAuth = { role: 'supervisor' }) {
+    return this.callMcpTool<MemorySourceResultDto>('memory_source', buildSourceArgs(input), auth);
   }
 
   reflect(input: { query: string; workHint?: string; maxChars?: number }, auth: MemoryServiceClientAuth = { role: 'supervisor' }) {
@@ -267,17 +266,17 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     }, auth);
   }
 
-  correct(input: Parameters<MemoryServiceClientPort['correct']>[0], auth: MemoryServiceClientAuth = { role: 'mutator' },opts?:{signal?:AbortSignal}) {
-    return this.callMcpTool<unknown>('memory_correct', buildCorrectArgs(input), auth,opts?.signal);
+  correct(input: Parameters<MemoryServiceClientPort['correct']>[0], auth: MemoryServiceClientAuth = { role: 'mutator' }) {
+    return this.callMcpTool<unknown>('memory_correct', buildCorrectArgs(input), auth);
   }
 
-  forget(input: Parameters<MemoryServiceClientPort['forget']>[0], auth: MemoryServiceClientAuth = { role: 'mutator' },opts?:{signal?:AbortSignal}) {
-    return this.callMcpTool<unknown>('memory_forget', buildForgetArgs(input), auth,opts?.signal);
+  forget(input: Parameters<MemoryServiceClientPort['forget']>[0], auth: MemoryServiceClientAuth = { role: 'mutator' }) {
+    return this.callMcpTool<unknown>('memory_forget', buildForgetArgs(input), auth);
   }
 
-  async health(auth: MemoryServiceClientAuth = { role: 'sync' },opts?:{signal?:AbortSignal}): Promise<MemoryDaemonHealthDto> {
+  async health(auth: MemoryServiceClientAuth = { role: 'sync' }): Promise<MemoryDaemonHealthDto> {
     try {
-      const res = attachParsedLineage(await this.requestJson<MemoryDaemonHealthDto>('GET', '/v1/health', auth,{signal:opts?.signal}));
+      const res = attachParsedLineage(await this.requestJson<MemoryDaemonHealthDto>('GET', '/v1/health', auth));
       this.telemetry.recordHealth(res);
       return res;
     } catch (err) {

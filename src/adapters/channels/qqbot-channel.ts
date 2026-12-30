@@ -1,6 +1,6 @@
 import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
 import { handleQqWebhook } from './qqbot-webhook.js';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
 import { QqBotClient, type QqTarget, extractQqInbound, splitQqText } from './qqbot-client.js';
@@ -9,7 +9,7 @@ export type { QqSocketLike };
 export interface QqBotChannelDeps {
   settings: SettingsPort;
   secrets: SecretsPort;
-  sendMessage: (text: string, requestId?: string) => Promise<{ messageId: string; reply: string }>;
+  sendMessage: (text: string) => Promise<{ messageId: string; reply: string }>;
   stopActive: () => Promise<{ stopped: boolean }>;
   tryHandleApproval?: (text: string) => Promise<string | null>;
   tokenUrl?: string;
@@ -251,20 +251,14 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       return;
     }
 
-    const requestId = 'qqbot:' + createHash('sha256').update(msgId).digest('hex').slice(0, 32);
     const job = this.replyQueue.then(async () => {
       if (!current()) return;
       try {
-        const { reply } = await this.deps.sendMessage(promptText, requestId);
+        const { reply } = await this.deps.sendMessage(promptText);
         await this.replySafely(target, reply, msgId, current);
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
-        const reply = this.lastError.includes('still in progress')
-          ? '处理超时，该请求仍在执行中；请先查看 Kith 确认结果，避免重复发送。'
-          : this.lastError.includes('request cancelled')
-            ? '处理超时，本次请求已取消且未执行。请稍后重试。'
-            : '处理失败，请在 Kith 检查连接或稍后重试。';
-        await this.replySafely(target, reply, msgId, current);
+        await this.replySafely(target, '处理失败，请在 Kith 检查连接或稍后重试。', msgId, current);
       }
     }).finally(() => { if (privateChat) privateChat.replying = false; });
     this.replyQueue = job.catch(() => undefined);

@@ -43,24 +43,6 @@ elif data.get("SOCKSEnable") == "1":
   fi
 }
 
-
-# Share the local browser validator; never pass embedded credentials to Docker/Chromium.
-normalize_container_proxy() {
-  node --input-type=module -e '
-    import {readFileSync} from "node:fs";
-    import {pathToFileURL} from "node:url";
-    try {
-      const raw=readFileSync(0,"utf8").trim();
-      if(raw){
-        const {proxyDriverOptions}=await import(pathToFileURL(process.argv[1]).href);
-        const u=new URL(proxyDriverOptions(raw).uri);
-        if(u.username||u.password)throw Error();
-        process.stdout.write(u.protocol+"//"+u.host);
-      }
-    }catch{console.error("Invalid or authenticated browser proxy; no container started");process.exitCode=1;}
-  ' "$ROOT_REAL/src/contracts/configured-proxy.ts"
-}
-
 resolve_workspace_real() {
   local raw="${KITH_WORKSPACE_DIR:-$ROOT_REAL/workspace}"
   mkdir -p "$raw"
@@ -136,7 +118,6 @@ case "$cmd" in
       esac
     done
 
-    ACTIVE_PROXY="$(resolve_proxy_url | normalize_container_proxy)"
     docker info >/dev/null 2>&1 || { echo "Docker/OrbStack is not running." >&2; exit 1; }
 
     if [ "$FORCE_BUILD" -eq 1 ] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
@@ -145,6 +126,7 @@ case "$cmd" in
     fi
 
     WORKSPACE_REAL="$(resolve_workspace_real)"
+    ACTIVE_PROXY="$(resolve_proxy_url)"
     PROFILE_DIR="${WORKSPACE_REAL}/browser-profiles/container"
     ARTIFACTS_DIR="${WORKSPACE_REAL}/artifacts"
     SANDBOX_DIR="${WORKSPACE_REAL}/sandbox"
@@ -179,7 +161,7 @@ case "$cmd" in
     docker run "${run_args[@]}" "$IMAGE_NAME" >/dev/null
 
     if wait_for_ready; then
-      echo "Browser container ready on http://127.0.0.1:${CDP_PORT} (configured proxy: $(if [ -n "$ACTIVE_PROXY" ]; then echo yes; else echo no; fi))"
+      echo "Browser container ready on http://127.0.0.1:${CDP_PORT} (proxy: ${ACTIVE_PROXY:-direct})"
       print_status
     else
       echo "Browser container failed to expose CDP/noVNC on 127.0.0.1:${CDP_PORT}/${NOVNC_PORT}" >&2

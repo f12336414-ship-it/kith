@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getCliProvider } from '../contracts/cli-providers.js';
-import { isLocalModelUrl, isGoalAcpApiProvider, type ModelCatalog, type ModelConnection } from '../contracts/model-types.js';
+import { isLocalModelUrl, type ModelCatalog, type ModelConnection } from '../contracts/model-types.js';
 import type { OAuthPort, SecretsPort } from '../contracts/ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
@@ -22,7 +22,7 @@ export const probeRequest = z.union([
   z.strictObject({ revision, id, model, key, apiKeyEnv, profileId: profileId.optional() }),
   z.strictObject({
     ...common, kind: z.literal('api'), provider: z.enum(['google', 'openai', 'anthropic', 'openai-compatible']),
-    baseUrl: clean(512).optional(), temperature: z.number().min(0).max(2).optional(), requiredTransport:z.literal('acp-api').optional(),
+    baseUrl: clean(512).optional(), temperature: z.number().min(0).max(2).optional(),
   }),
   z.strictObject({
     ...common, kind: z.literal('acp'), preset: clean(32), apiKeyEnv, profileId: profileId.optional(),
@@ -30,29 +30,14 @@ export const probeRequest = z.union([
   }),
 ]);
 export const saveRequest = z.strictObject({ token: z.uuid() });
-export const nativeConnectionRequest = z.strictObject({
-  revision,
-  preset: z.literal('agy'),
-  name,
-  maxTasks,
-  models: z.array(clean(160)).min(1).max(32),
-});
-export const editRequest = z.strictObject({ revision, id, name, maxTasks, models: z.array(clean(160)).min(1).max(32).optional() });
+export const editRequest = z.strictObject({ revision, id, name, maxTasks });
 export const deleteRequest = z.strictObject({ revision, id });
 const fallbacks = z.array(choice).max(5).optional();
 export const routeRequest = z.strictObject({
   revision,
-  defaults: z.strictObject({ chat: choice, task: choice, chatFallbacks: fallbacks, taskFallbacks: fallbacks, autoFallbackOnQuota: z.boolean().optional() }),
+  defaults: z.strictObject({ chat: choice, task: choice, chatFallbacks: fallbacks, taskFallbacks: fallbacks }),
   workstreams: z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
     z.strictObject({ chat: choice.optional(), task: choice.optional(), chatFallbacks: fallbacks, taskFallbacks: fallbacks })),
-});
-
-// Goal retains historical assignments even when their old choice no longer resolves.
-// Only a newly changed choice enters the strict shared choice schema; an omitted lane is untouched.
-export const goalRouteRequest=z.strictObject({
-  revision:routeRequest.shape.revision,
-  defaults:z.strictObject({chat:z.unknown().optional(),task:z.unknown().optional(),chatFallbacks:z.unknown().optional(),taskFallbacks:z.unknown().optional(),autoFallbackOnQuota:z.boolean().optional()}),
-  workstreams:z.record(z.string(),z.unknown()),
 });
 
 export function parse<T>(schema: z.ZodType<T>, body: unknown): T {
@@ -102,10 +87,6 @@ export function buildCandidate(input: Candidate, catalog: ModelCatalog, oauth: O
     item = { ...base, kind: 'api', name, maxTasks, provider };
     if (baseUrl) item.baseUrl = baseUrl;
     if (temperature !== undefined) item.temperature = temperature;
-    if(input.requiredTransport){
-      if(!isGoalAcpApiProvider(provider))throw Error('ACP API 中继仅支持 OpenAI 兼容接口');
-      item.requiredTransport=input.requiredTransport;
-    }
   } else {
     const { preset, customCommand, customArgs, name, maxTasks } = input;
     const provider = getCliProvider(preset);

@@ -1,0 +1,156 @@
+import type { ExternalActionRecord, TaskVerificationRecord } from '../../contracts/external-action-types.js';
+import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
+import { isTrustedVerificationEvidence } from '../tasks/external-action-guard.js';
+import { assessWorkstreamSafety, needsReadOnlyReconcileForTask, resolveRootHumanCheckTarget } from './workstream-human-check.js';
+import { transitionWorkstreamWait } from './workstream-state-machine.js';
+
+export type RootVerificationStatus = 'not_required' | 'pending' | 'confirmed' | 'failed_safe' | 'mixed_settled';
+
+export interface RootVerificationSnapshot {
+  requiresVerification: boolean;
+  status: RootVerificationStatus;
+  canSettleRoot: boolean;
+  confirmedActionIds: string[];
+  failedSafeActionIds: string[];
+  pendingActionIds: string[];
+  pendingOperationKeys: string[];
+  missingReason?: string;
+}
+
+const isTrustedTaskVer = (v: TaskVerificationRecord): boolean =>
+  (v.status === 'confirmed' || v.status === 'failed_safe')
+  && (v.evidenceSource === 'adapter' || v.evidenceSource === 'verified_readonly' || v.evidenceSource === 'user_reconcile');
+
+export function collectRootActions(
+  rootTask: import('../../contracts/types.js').TaskRecord | null | undefined,
+  actionRepo?: Pick<import('../../contracts/ports.js').ExternalActionRepo, 'listByTask'> & { getById?: (id: string) => ExternalActionRecord | null },
+): ExternalActionRecord[] {
+  if (!rootTask || !actionRepo) return [];
+  const byTask = actionRepo.listByTask ? actionRepo.listByTask(rootTask.id) : [];
+  if (byTask.length > 0 || !actionRepo.getById) return byTask;
+  try {
+    const raw = JSON.parse(rootTask.payloadJson) as { actionId?: unknown };
+    if (typeof raw.actionId === 'string' && raw.actionId.trim()) {
+      const bound = actionRepo.getById(raw.actionId.trim());
+      if (bound) return [bound];
+    }
+  } catch {}
+  return [];
+}
+
+export function evaluateRootVerification(input: {
+  rootTask?: import('../../contracts/types.js').TaskRecord | null;
+  rootActions?: readonly ExternalActionRecord[];
+  scopePendingActions?: readonly ExternalActionRecord[];
+  taskVerifications?: readonly TaskVerificationRecord[];
+  circuit?: { taskId?: string; reason?: string } | null;
+}): RootVerificationSnapshot {
+  const rootTask = input.rootTask ?? null;
+  const rootActions = [...(input.rootActions ?? [])];
+  const scopePending = [...(input.scopePendingActions ?? [])];
+  const verifications = [...(input.taskVerifications ?? [])];
+  const requiresVerification = Boolean(rootTask && needsReadOnlyReconcileForTask(rootTask))
+    || rootActions.length > 0 || scopePending.length > 0 || input.circuit?.reason === 'effect_started';
+
+  if (!requiresVerification) {
+    return { requiresVerification: false, status: 'not_required', canSettleRoot: true, confirmedActionIds: [], failedSafeActionIds: [], pendingActionIds: [], pendingOperationKeys: [] };
+  }
+
+  const confirmedActionIds: string[] = [];
+  const failedSafeActionIds: string[] = [];
+  const pendingActionIds: string[] = [];
+  const seenActionIds = new Set<string>();
+  for (const a of rootActions) {
+    seenActionIds.add(a.id);
+    if (isTrustedVerificationEvidence(a)) (a.status === 'confirmed' ? confirmedActionIds : failedSafeActionIds).push(a.id);
+    else pendingActionIds.push(a.id);
+  }
+  for (const a of scopePending) {
+    if (!seenActionIds.has(a.id)) pendingActionIds.push(a.id);
+  }
+  if (pendingActionIds.length > 0) {
+    return {
+      requiresVerification: true, status: 'pending', canSettleRoot: false,
+      confirmedActionIds, failedSafeActionIds, pendingActionIds, pendingOperationKeys: [],
+      missingReason: `存在未核实外部操作：${pendingActionIds.join('、')}（需要 adapter/verified_readonly/user_reconcile 可信证据）`,
+    };
+  }
+  if (rootActions.length > 0) {
+    const status: RootVerificationStatus =
+      confirmedActionIds.length > 0 && failedSafeActionIds.length > 0 ? 'mixed_settled'
+        : confirmedActionIds.length > 0 ? 'confirmed' : 'failed_safe';
+    return { requiresVerification: true, status, canSettleRoot: true, confirmedActionIds, failedSafeActionIds, pendingActionIds: [], pendingOperationKeys: [] };
+  }
+
+  const pendingVers = verifications.filter((v) => !isTrustedTaskVer(v));
+  const settledVers = verifications.filter(isTrustedTaskVer);
+  if (pendingVers.length > 0 || settledVers.length === 0) {
+    return {
+      requiresVerification: true, status: 'pending', canSettleRoot: false,
+      confirmedActionIds: [], failedSafeActionIds: [], pendingActionIds: [],
+      pendingOperationKeys: pendingVers.map((v) => v.operationKey),
+      missingReason: rootTask
+        ? `任务 ${rootTask.id} 已产生潜在副作用但缺少可信核验结论（请由适配器只读核验或人工确认已生效/未生效）`
+        : '工位处于 effect_started 风险状态，缺少可信核验结论',
+    };
+  }
+  const hasConf = settledVers.some((v) => v.status === 'confirmed');
+  const hasFail = settledVers.some((v) => v.status === 'failed_safe');
+  const status: RootVerificationStatus = hasConf && hasFail ? 'mixed_settled' : hasConf ? 'confirmed' : 'failed_safe';
+  return { requiresVerification: true, status, canSettleRoot: true, confirmedActionIds: [], failedSafeActionIds: [], pendingActionIds: [], pendingOperationKeys: [] };
+}
+
+export function confirmWorkstreamVerification(
+  deps: Pick<WorkstreamRuntimeDeps, 'workstreams' | 'schedule' | 'taskRepo' | 'actionRepo' | 'verifications' | 'events'>,
+  slug: string,
+  input: { taskId?: string; operationKey?: string; actionId?: string; outcome: 'confirmed' | 'failed_safe'; actor?: string; note?: string },
+) {
+  const ws = deps.workstreams.getWorkstream(slug);
+  if (!ws) return { ok: false, reason: 'not_found' as const };
+  const scopeId = `ws:${ws.slug}`;
+  if (input.actionId && deps.actionRepo?.finish) {
+    const act = deps.actionRepo.getById?.(input.actionId);
+    // Mail is reconciled only by the paired-owner management path, not a generic workstream resolution.
+    if (act?.platform === 'email' && act.actionType === 'send') return { ok: false, reason: 'mail_owner_review_required' as const };
+    deps.actionRepo.finish(
+      { actionId: input.actionId, status: input.outcome, note: input.note || `人工确认：${input.outcome}` },
+      { taskId: act?.taskId ?? input.taskId ?? 'manual_verify', scopeId },
+      'uncertain',
+      'user_reconcile',
+    );
+  }
+  const safety = deps.taskRepo
+    ? assessWorkstreamSafety(ws.slug, { activeTasks: deps.taskRepo.listActive(), actionRepo: deps.actionRepo, circuit: deps.schedule.getCircuit(ws.slug) })
+    : null;
+  const targetId = input.taskId?.trim() || (safety ? resolveRootHumanCheckTarget(safety.loopHumanChecks, safety.allHumanChecks)?.id : undefined);
+  if (targetId && deps.verifications && !input.actionId) {
+    deps.verifications.upsert({
+      taskId: targetId, operationKey: input.operationKey?.trim() || '__task__', scopeId,
+      status: input.outcome, evidenceSource: 'user_reconcile', verifiedBy: input.actor || 'user',
+      note: input.note, verifiedAt: new Date().toISOString(),
+    });
+  }
+  const activeTasks = deps.taskRepo?.listActive() ?? [];
+  const circuit = deps.schedule.getCircuit(ws.slug);
+  const targetTask = targetId ? (deps.taskRepo?.getById?.(targetId) ?? activeTasks.find((t) => t.id === targetId) ?? null) : null;
+  const scopePending = deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }).filter((a) => a.scopeId === scopeId) ?? [];
+  const ver = evaluateRootVerification({
+    rootTask: targetTask,
+    rootActions: collectRootActions(targetTask, deps.actionRepo),
+    scopePendingActions: scopePending,
+    taskVerifications: targetId && deps.verifications ? deps.verifications.listByTask(targetId) : [],
+    circuit,
+  });
+  if (ver.canSettleRoot && targetId && deps.taskRepo) {
+    deps.taskRepo.updateStatus(targetId, 'cancelled', JSON.stringify({ taskId: targetId, status: 'cancelled', summary: `人工核验确认：${input.outcome}`, finishedAt: new Date().toISOString() }));
+    if (ver.status === 'failed_safe') deps.events?.resolveByTask(targetId, 'queued', '人工确认未生效，释放事件占用');
+  }
+  if (ver.canSettleRoot && circuit?.reason === 'effect_started') deps.schedule.clearCircuit(ws.slug);
+  const remaining = deps.taskRepo
+    ? assessWorkstreamSafety(ws.slug, { activeTasks: deps.taskRepo.listActive(), actionRepo: deps.actionRepo, circuit: deps.schedule.getCircuit(ws.slug) }).allHumanChecks.length
+    : 0;
+  if (ver.canSettleRoot && remaining === 0 && (ws.waitFor === 'circuit_open' || ws.waitFor === 'user')) {
+    transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws });
+  }
+  return { ok: true, settled: ver.canSettleRoot, verification: ver };
+}

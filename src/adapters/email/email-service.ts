@@ -1,5 +1,3 @@
-import {findExactSentMessage} from './email-sent-reconcile.js';
-import {guardImapRead,guardSmtpDispatch} from './email-read-guard.js';
 import { mailAddress } from '../../contracts/mail-mandates.js';
 import type { FetchMessageObject } from 'imapflow';
 import { getEmailProviderPreset } from '../../contracts/email-presets.js';
@@ -11,7 +9,6 @@ import type {
   EmailMessageDetail,
   EmailPort,
   EmailReadInput,
-  EmailReadGuard,
   EmailSendInput,
   EmailSendResult,
   EmailTestInput,
@@ -29,36 +26,37 @@ import {
   summarizeFetchedMessage,
   toAccountSummary,
 } from './email-helpers.js';
+
 export class EmailService implements EmailPort {
   constructor(
     private readonly settings: SettingsPort,
     private readonly secrets: SecretsPort,
     private readonly factory: EmailClientFactory = defaultEmailClientFactory
   ) {}
+
   listAccounts(): EmailAccountSummary[] {
     const accounts = this.settings.get().emails ?? [];
     return accounts.map((acc) => toAccountSummary(acc, this.secrets));
   }
-  pollInbox(accountId: string, cursor?: EmailInboxCursor,guard?:EmailReadGuard) {
+
+  pollInbox(accountId: string, cursor?: EmailInboxCursor) {
     const { account, password } = this.resolveAccountWithPassword(accountId);
     const client = this.factory.createImapClient(account, password, this.resolveProxy(account));
-    return pollInbox(client, account, cursor,guard);
+    return pollInbox(client, account, cursor);
   }
-  async listMessages(input: EmailListInput,guard?:EmailReadGuard) {
+
+  async listMessages(input: EmailListInput) {
     const { account, password } = this.resolveAccountWithPassword(input.account);
     const folder = input.folder?.trim() || 'INBOX';
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 15), 1), 50);
     const query = input.query?.trim();
     const unseenOnly = Boolean(input.unseenOnly);
     const client = this.factory.createImapClient(account, password, this.resolveProxy(account));
-    const fence=guardImapRead(client,guard);
+
+    await client.connect();
     try {
-      fence.check();
-      await client.connect();
-      fence.check();
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
-        fence.check();
         const exists = client.mailbox ? client.mailbox.exists : 0;
         let fetched: FetchMessageObject[] = [];
         let total = exists;
@@ -68,7 +66,6 @@ export class EmailService implements EmailPort {
           if (unseenOnly) searchObj.seen = false;
           if (query) searchObj.or = [{ subject: query }, { from: query }, { body: query }];
           const matchedUids = await client.search(searchObj, { uid: true });
-          fence.check();
           const uids = Array.isArray(matchedUids) ? matchedUids : [];
           total = uids.length;
           if (uids.length > 0) {
@@ -79,7 +76,6 @@ export class EmailService implements EmailPort {
             );
           }
         } else if (exists > 0) {
-          fence.check();
           const start = Math.max(1, exists - limit + 1);
           fetched = await client.fetchAll(`${start}:${exists}`, {
             uid: true,
@@ -89,40 +85,35 @@ export class EmailService implements EmailPort {
           });
         }
 
-        fence.check();
         const messages = fetched.map((m) => summarizeFetchedMessage(folder, m)).sort((a, b) => b.uid - a.uid);
         return { account: toAccountSummary(account, this.secrets), folder, total, messages };
       } finally {
         lock.release();
       }
     } finally {
-      await fence.close();
+      await closeImapQuietly(client);
     }
   }
-  async readMessage(input: EmailReadInput,guard?:EmailReadGuard) {
+
+  async readMessage(input: EmailReadInput) {
     const uid = Math.trunc(input.uid);
     if (!Number.isInteger(uid) || uid <= 0) throw new Error('Email UID must be a positive integer.');
     const { account, password } = this.resolveAccountWithPassword(input.account);
     const folder = input.folder?.trim() || 'INBOX';
     const maxChars = Math.min(Math.max(Math.trunc(input.maxChars ?? 12_000), 500), 40_000);
     const client = this.factory.createImapClient(account, password, this.resolveProxy(account));
-    const fence=guardImapRead(client,guard);
+
+    await client.connect();
     try {
-      fence.check();
-      await client.connect();
-      fence.check();
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
-        fence.check();
         const msg = await client.fetchOne(
           String(uid),
           { uid: true, envelope: true, flags: true, source: true },
           { uid: true }
         );
-        fence.check();
         if (!msg || !msg.source) throw new Error(`Email UID ${uid} not found in folder '${folder}'.`);
         const parsed = await this.factory.parseRawEmail(msg.source);
-        fence.check();
         const truncated = parsed.text.length > maxChars;
         const detail: EmailMessageDetail = {
           uid: msg.uid,
@@ -144,15 +135,16 @@ export class EmailService implements EmailPort {
         lock.release();
       }
     } finally {
-      await fence.close();
+      await closeImapQuietly(client);
     }
   }
+
   senderIdentity(selector?: string) {
     const { id, email } = this.resolveAccount(selector);
     return { id, email: mailAddress(email) };
   }
 
-  async sendEmail(input: EmailSendInput,guard?:EmailReadGuard): Promise<EmailSendResult> {
+  async sendEmail(input: EmailSendInput): Promise<EmailSendResult> {
     const { account, password } = this.resolveAccountWithPassword(input.account);
     const to = sanitizeRecipients(input.to, 'to');
     if (to.length === 0) throw new Error('At least one valid recipient email address is required.');
@@ -165,10 +157,8 @@ export class EmailService implements EmailPort {
       ? `"${account.label.replace(/["\r\n]/g, '')}" <${account.email}>`
       : account.email;
 
-    if(input.messageId!==undefined&&!/^<kith-goal-[a-f0-9-]{36}@[a-zA-Z0-9.-]+>$/.test(input.messageId))throw Error('Invalid host-generated Message-ID');
-    const transport = this.factory.createSmtpTransport(account, password, this.resolveProxy(account)),fence=guardSmtpDispatch(transport,guard);
+    const transport = this.factory.createSmtpTransport(account, password, this.resolveProxy(account));
     try {
-      fence.check();
       const info = await transport.sendMail({
         from: fromHeader,
         to,
@@ -176,7 +166,6 @@ export class EmailService implements EmailPort {
         ...(bcc.length ? { bcc } : {}),
         ...(replyTo ? { replyTo } : {}),
         subject,
-        ...(input.messageId?{messageId:input.messageId}:{}),
         text: input.text,
         ...(input.html ? { html: input.html } : {}),
       });
@@ -190,12 +179,8 @@ export class EmailService implements EmailPort {
         rejected: info.rejected.map((a) => (typeof a === 'string' ? a : a.address)),
       };
     } finally {
-      fence.close();
+      transport.close();
     }
-  }
-  async findSentMessage(accountId:string,messageId:string,guard?:EmailReadGuard){
-    const {account,password}=this.resolveAccountWithPassword(accountId);
-    return findExactSentMessage(this.factory.createImapClient(account,password,this.resolveProxy(account)),account.provider,messageId,raw=>this.factory.parseRawEmail(raw),guard);
   }
 
   async testAccount(input: EmailTestInput): Promise<EmailTestResult> {

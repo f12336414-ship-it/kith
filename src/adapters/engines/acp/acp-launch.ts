@@ -1,4 +1,3 @@
-import {configuredProxyUrl} from '../../../contracts/configured-proxy.js';
 import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +20,7 @@ const ALLOWED_TASK_CREDENTIAL_ENV_KEYS = new Set(['GH_TOKEN']);
 const BASE_ENV_KEYS = [
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'ComSpec', 'COMSPEC',
   'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
-  'NO_PROXY',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
 ];
 
 const TIER_SUFFIX_RE = /-(low|medium|high|xhigh)$/;
@@ -34,9 +33,6 @@ export function buildMinimalChildEnv(
   opts?: AcpChildEnvOptions,
 ): NodeJS.ProcessEnv {
   const sourceEnv = opts?.baseEnv ?? process.env;
-  const rawProxy=proxyUrl===undefined?(sourceEnv.HTTPS_PROXY??sourceEnv.HTTP_PROXY??sourceEnv.ALL_PROXY):proxyUrl;
-  const proxy=rawProxy?.trim()?configuredProxyUrl(rawProxy.trim()):undefined;
-  if(proxy&&!['http:','https:'].includes(proxy.protocol))throw Error('此旧版 ACP CLI 未核实 SOCKS 支持；不会启动或改为直连');
   const env: NodeJS.ProcessEnv = {};
   const allowed = getCliProvider(cfg.preset)?.apiKeySecrets;
   const keyName = cfg.apiKeyEnv ?? allowed?.[0];
@@ -67,14 +63,12 @@ export function buildMinimalChildEnv(
       if (ALLOWED_TASK_CREDENTIAL_ENV_KEYS.has(key) && typeof val === 'string' && val.trim()) env[key] = val.trim();
     }
   }
-  if (proxy) {
-    env.NO_PROXY='127.0.0.1,localhost,::1';
-    env.no_proxy=env.NO_PROXY;
-    env.HTTP_PROXY = proxy.href;
-    env.HTTPS_PROXY = proxy.href;
-    env.http_proxy = proxy.href;
-    env.https_proxy = proxy.href;
-    env.ALL_PROXY = proxy.href;
+  if (proxyUrl) {
+    env.HTTP_PROXY = proxyUrl;
+    env.HTTPS_PROXY = proxyUrl;
+    env.http_proxy = proxyUrl;
+    env.https_proxy = proxyUrl;
+    env.ALL_PROXY = proxyUrl;
   }
   return env;
 }

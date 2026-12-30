@@ -1,198 +1,147 @@
 # Kith
 
-**一个围绕人的目标持续工作的个人 AI 伙伴运行时（Goal-centered Personal AI Harness）。**
+Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时（Single Continuous AI Partner Runtime）。所有搜索、浏览器操作、代码任务、后台流水线与 IM 通知都作为底层能力运行在同一伙伴人格之后，采用 **Chat Lane（快响应只读对话）+ Task Lanes（异步并发后台执行）** 的双轨架构，并严格分离源码（`src/`）与工作区数据（`workspace/`）。
 
-从一个连续对话入口接收需求，在后台规划、装配能力、调度 Worker、协作执行、核实结果，并沉淀可追溯的记忆。Kith 不只是大模型或 ACP 客户端的聊天界面，也不要求用户亲自编排每个工具调用和执行步骤。
+## 核心特性
 
-新版以 **目标、执行、工位和授权各自独立** 为核心。用户关心目标能否真正完成，Harness 负责管理执行过程；不以减少审批为代价放弃安全边界，也不把模型说“完成了”当作外部世界已经完成。
-
-## 核心机制
-
-### 1. 以目标驱动执行，而不是以 Worker 驱动任务
-
-```mermaid
-flowchart TD
-    U[用户 · 连续对话] --> G[Goal · 目标 / 约束 / 验收标准]
-    G --> O[手动 / 定时 / 事件触发]
-    O --> P[规划器 · 生成有依赖关系的任务计划]
-    P --> R[Run · 一次目标执行]
-    R --> T1[Task A]
-    R --> T2[Task B]
-    T1 --> S[确定性调度器]
-    T2 --> S
-    S --> W[Worker 能力注册中心]
-    K[Skill 池] --> W
-    M[MCP 网关与受控工具] --> W
-    W --> A[Attempt · 固定版本与执行环境]
-    A --> E[产物 / 回执 / 停止证据]
-    E --> V[独立验收]
-    V --> R
-    V --> U
-```
-
-| 对象 | 职责 |
-| --- | --- |
-| **Goal** | 保存目标、验收标准、约束、授权引用以及触发规则；分为一次性和长期目标 |
-| **Run** | 目标的一次执行，冻结对应目标版本、触发范围和任务计划，并记录整体结果 |
-| **Task** | 最小独立调度单元，描述所需能力、依赖、验收条件和声明的输入/输出 |
-| **Attempt** | Worker 的一次尝试，记录模型与能力版本、执行租约、检查点、产物和实际停止证据 |
-| **Worker** | 独立可复用的执行资源，注册具体可用能力，不拥有目标权限或最终验收权 |
-
-- **临时任务**：一次性委托，可由一个或多个 Worker 协作完成。
-- **长期任务**：支持手动、间隔、每日触发，以及已实现的受控新邮件事件触发。触发实例持久化、去重，并按各自范围执行。
-- **确定性调度**：规划和独立验收使用受预算约束的模型调用，调度器按依赖关系、能力注册、可用资源和当前授权派工。Worker 可提出有边界的只读协作请求，由调度器安排接力，而不是自行扩展权限或任意改写任务图。
-- **共享工作数据**：同一次 Run 的下游只读取已声明、已验收的上游产物，并保留来源和版本；不是让所有 Worker 任意共享本地文件。
-
-### 2. Worker 注册中心与能力池
-
-Skills 和 MCP 是独立的全局能力资产，Worker 根据角色和任务需要绑定经过核实的能力版本，再向注册中心登记实际可用能力。
-
-- 长期 Worker 可复用；临时协作者按 Run 的需要装配，有数量、租约和生命周期约束。工位退役后停止接单，安全收尾和回收；共享 Skill 文件、MCP 服务与历史不随工位删除。
-- 发现能力缺口时首先检查已注册能力、服务健康、依赖和绑定版本；可装配最小临时 Worker，或进入持久化等待与有限发现/复评流程，不因服务离线反复创建 Worker，也不自动安装未经审核的外部工具。
-- 工作区能力配置入口包括 `skills/<id>/SKILL.md`、`config/goal-skills.json`、`config/mcp.json` 和 `config/goal-mcp.json`。Skill 本身不授予外部操作权限；MCP 工具必须核实服务版本、声明、输入和目标范围。
-- Skill 随模型、Harness、依赖和任务变化复评。固定样例对照结果、成本与边界证据决定候选启用、保留或淘汰；适用于某一模型的冗余判断不直接删除全局 Skill。现有自动评估使用受控样例，并不代替真实业务连接器的审核。
-
-### 3. 目标授权、状态机与可靠执行
-
-授权在 Goal 层建立，向 Run、Task 和实际工具操作逐层收窄。程序独立检查 Worker 能力、目标/对象/参数、授权有效期、风险及执行边界。
-
-- 明确低风险、已授权范围内的读操作无需逐次审批。针对具体授权规则可选择自动执行、提醒、逐次审批或禁止；关键风险仍须明确确认。越界请求只能申请具体范围扩展，不能由模型自行获得权限。
-- 审批是正常等待条件，不是任务故障。依赖未满足、能力缺失、授权/审批等待、预算耗尽、执行环境恢复和外部回执待核实等原因有独立记录。
-- Run 的运行控制与结果状态分离；Task 采用确定性状态机，区分等待、就绪、执行、验证、成功、失败和取消。Attempt 有独立租约及停止证据；旧执行未确认停止时，不把其资源当成空闲。
-- 外部写入先登记持久化操作意图。确认丢失时进入待核实而不是盲目重试，使用可信的只读回执查询核实是否已发生。任务验收和整体目标验收均需引用实际证据。
-- 目标预算对模型步数、生成 Token、时限设定上限，并在调用前预留；未知用量保守计算。暂停、取消、撤销权限及持久化急停各有明确语义。
-- 故障诊断记录疑似层（模型、Skill、MCP、执行环境、Harness）与脱敏证据、影响范围和恢复状态。独立复现后才确认归因，可生成本地 Issue 草稿；不会擅自向外提交 Issue。
-
-### 4. 短期上下文与独立长期记忆
-
-- Main Session 的近期原文按时间顺序恢复，保留最近连续上下文，包括中途插入的话题；并按预算读取更早的 SQLite FTS 资料，不把全部历史塞进模型上下文。
-- 原始对话、目标与执行记录是 Kith 的持久化事实；可选的独立记忆服务负责长期检索、提炼与同步，而不是替代原始数据和业务状态库。
-- [kith-memory-service](https://github.com/f12336414-ship-it/kith-memory-service) 是独立部署的长期记忆服务，可按其配置使用 SQLite/FTS、内容存储及 Hindsight 等召回能力。在「模型与设置 → 沙箱与观测 → 长期记忆引擎」配置服务地址、数据源、所有者及可选 MCP 网关。Goal 使用持久化 outbox 和来源/代次核实同步 Main 消息与已验收 Run 证据；服务未启用或数据集待核实时不会盲目写入。已有数据源绑定的变更需单独迁移。
-- 「共同记忆」支持原始对话和长期记忆查询，以及对具备可核实版本的提炼记忆进行更正或撤回；不会因此删掉原始对话。旧历史与附件的恢复仍需按迁移审核处理。
-
-### 5. 模型与执行隔离是两个不同的层
-
-模型连接描述用哪个模型，执行后端描述实际如何隔离、限制和恢复执行。运行时以经过核实的后端/配置指纹进行选择，不能用不可用的弱隔离后端偷偷代替已要求的强隔离。
-
-| 执行路径 | 当前边界 |
-| --- | --- |
-| 直连模型 API | Google、OpenAI、Anthropic 与 OpenAI 兼容接口；仅提供 Host 管控的工具，不启动任意宿主机命令。受控 API 并不等于操作系统容器隔离 |
-| Docker + OpenCode ACP | 可选的固定 OpenCode 2.6.7 镜像，适用于 OpenAI 兼容后台 API 路径及使用任务模型的规划/验收；限制网络、文件系统、进程、工具和凭据，模型 API 由受控中继转发 |
-| 原生 Codex ACP | 独立的订阅登录适配器与专属凭据卷，要求通过目标机器的内外层隔离自检与授权登录；未核实就停，不借用宿主机登录态或自动改用付费 API |
-| Microsoft MXC | **资格评估候选，尚未启用**；当前不作为执行后端，不会在 Kith 启动时安装或加载 MXC |
-
-实际后端、配置、实例以及执行停止证据持久化。重启恢复时按原后端和资源身份对账；无法确认停止或原后端缺失时保留执行隔离栅栏。已建立的最低隔离要求不会因为环境变量、镜像或配置消失而自动降低。
-
-### 6. 正式 Web 工作台
-
-- **对话**：持续的个人伙伴入口，可直接表达目标，让 Kith 理解、登记并推进。
-- **Task 任务**：临时任务、长期任务、执行记录三类入口，查看目标授权、计划、进度、阻塞原因、验收及实际回执。
-- **Work**：拟人工作站，每个工位对应实际注册的 Worker，查看能力、执行槽、任务及尝试历史；可安全退役并进入回收。
-- **共同记忆 / 动态与成长**：记忆查询、Skill 评估、故障及恢复证据。
-- **模型与设置**：模型/API 分配、人设、网站配置、邮箱绑定、密钥、MCP、网络、长期记忆服务、主题与基本体检。支持明暗主题和移动端布局。未接入新运行时的旧栏目明确显示限制，保留配置而不伪造成功。
+- **多账号连接与工位分配**
+  - 「模型与设置 → 模型与连接 → 我的连接」可同时保存多个 ACP 档案和多个 API 接口。支持本机 CLI、独立 OAuth 档案、Google、OpenAI、Anthropic 和 OpenAI 兼容接口。一个连接可添加多个模型。
+  - 「工位分配」分别控制对话和后台执行。主对话与普通任务各有一项全局默认。工位可以按列跟随全局或指定连接与模型。切换在下轮对话和新任务生效，保留原工位的历史与发布账号。
+- **双轨并发与资源级细粒度锁**
+  - **Chat Lane（L0 只读隔离）**：总对话和各项工作分别保存上下文，按预算轮换热会话，隔离任务专用工具。
+  - **Task Lanes（`fast` / `workspace` / `heavy`）**：默认 `heavy=1` 并发、字典序资源锁与 TTL 续期、人工审批暂停自动释放锁、启动崩溃对账（`needs_human_check`）。
+- **可追溯记忆与独立长期记忆服务**
+  - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理工作文档、`projects/*.md` 等本地资料，支持历史查看、Diff 与回滚。
+  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移（当前 `v22`，已移除旧 `memory_fts`/`memory_docs` 并新增 Kith 本地执行约束与同步代次元数据）+ 会话 `messages_fts` + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
+  - 独立长期记忆守护进程（已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service) / `../kith-memory-service`，`127.0.0.1:3195`）独占 SQLite WAL + 零扩展中文 FTS5 与内容寻址附件库，支持三级敏感度（`public`/`private`/`sensitive`）+ 隔离舱、`generationId` 代次恢复与短时委派凭据（`MemoryContext`/`MemoryGrant`/`CaptureOwner`），旁挂 **Hindsight v1.4.1 + `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b` 向量模型** 提供异步混合召回，并通过 Web `/api/memory/v2/*` 暴露健康、时间线、原文与同步管理；启用独立记忆服务（`memoryService.enabled === true`）后，本地 `core.md` 个人记忆读写、Prompt 注入与 Git 跟踪自动退役。
+- **MCP 网关与多引擎工具桥接**
+  - 支持通过 `agentgateway` Hub（`127.0.0.1:3000`）+ 原生 macOS Spoke Edge（`127.0.0.1:3101`）+ `lock-wrapper` 统一收敛外部 MCP、按角色/按工位隔离的记忆 MCP 路由（`/supervisor`、`/mutator`、`/work/<slug>`）以及短时委派透明代理（`/mcp/memory/delegated`）；REST 同步、委派与管理接口保留在 `127.0.0.1:3195`。ACP 引擎在隔离的 Managed Home 下运行（仅软链白名单认证文件，防配置与凭据误继承）。
+  - 非 HTTP ACP 客户端自动经由 [`mcp-stdio-shim.ts`](src/adapters/capabilities/mcp-stdio-shim.ts) 桥接回环 HTTP；直连 API 引擎（`ModelProviderEngine`）通过 [`mcp-tool-bridge.ts`](src/adapters/engines/llm/mcp-tool-bridge.ts) 接入 `stdio` / Streamable HTTP 外部 MCP 工具并统一受 `onPermission` 审批约束。
+- **长期工作流（Workstreams）与 0-Token 监听**
+  - `workstreams` 与 `workstream_runs` 落表持久化，摘要与 60s 监听轮询直接读取 SQLite 索引，避免全量扫描产物目录。
+  - 编辑工位时，正文和配置一次保存。若后台任务已更新进度，刷新后核对最新内容再提交。任务只可保存所属工位正文。
+  - 浏览器档案留空会共用登录并串行使用。填写独立名称（如 `writer`）后，通过已配置的 browser-use 连接单独的 Chrome 数据目录，首次需要自行登录。填 `none` 禁用工位浏览器。
+  - 在工位编辑中设置下一次唤醒，按浏览器本地时间显示，清空可取消。工位只维护一个时间，工作会话的 `kith_schedule_wakeup` 会更新它。总对话的提醒不会按关键词启动工位。
+  - 巡检通知区分仅本地、待送达、通道已受理与送达待确认。明确失败的通道单独重试，受理不代表用户已读。
+  - `workstream_actions` 持久化后续步骤、重试与匹配的外部信号。任务入队、关联工作和消费待办在同一事务内完成。重启后按工作恢复，暂停期间保留待办，恢复时取入队授权与当前授权中更严格的限制。
+  - `workstream_circuits` 记录触发熔断的任务与原因。尚未开始外部操作的临时连接故障最多重试两次，随后可由新 Webhook 唤醒。已开始外部操作的失败或达到连续推进上限时，需要人工确认后重新触发。
+  - 支持多步连续推进熔断（`maxTurnsPerBurst`）、事件去重、定时唤醒（`wake_when`）、以及在受限容器内运行的 0-Token 监听脚本（默认断网，按需显式开启 `monitorNetwork`）。
+- **多通道与一站式 Web 控制台**
+  - 本地 Web UI（仅监听 `127.0.0.1`），支持实时 SSE 事件流、工作流看板、审批确认条、记忆时光机、诊断体检（Doctor）、备份导出及可选 Langfuse 可观测性对接。
+  - 支持官方 QQ Bot（WebSocket / Ed25519 Webhook + 扫码绑定）与微信扫码长轮询通道。
+- **三层自演化与 Watchdog 守护**
+  - **L1**：`workspace/skills/*.md` 与经验库沉淀（不改 `src/`）。
+  - **L2**：`workspace/config/mcp.json` 与 `workspace/tools/` 独立工具脚本（不改 `src/`）。
+  - **L3**：隔离 Git Worktree 修改源码 → 自动运行架构/类型/测试门禁 → 人工批准后合并 → `src/watchdog/` 10 秒健康检查异常自动回滚至 `.kith-stable-commit`。
 
 ## 快速开始
 
-**环境要求**
+### 环境要求
 
-- Node.js：22.16 及以上的 22.x，或 24 及以上版本；内置 `node:sqlite` 需要 FTS5。建议使用 Node 24，与 CI 一致。
-- macOS（Apple Silicon / Intel）、Linux；Windows 建议在 WSL2 内运行。需要隔离执行时，还需目标机器上可用且通过核实的 Docker 环境（macOS 可使用 Docker Desktop / OrbStack / Colima 等实际满足条件的本地 daemon）。
-- 受控浏览器能力需独立浏览器配置和可用的 Chrome/Chromium；不会将个人浏览器直接当作工作浏览器。
+- **操作系统**：支持 **macOS**（Apple Silicon / Intel）、Linux 与 Windows（WSL2）。
+- **Node.js**：使用 22.16 及以上的 22.x 或 24 及以上版本，内置 `node:sqlite` 需支持 FTS5 全文检索。
+- **可选 L2 沙箱**：Windows 需 WSL2 + Ubuntu + Docker（默认镜像 `local/debian:13`，可通过 `KITH_SANDBOX_IMAGE` 覆盖）；Linux 直接调用本机 `docker`；macOS 需 Docker Desktop / OrbStack / Colima（首次可运行 `docker pull debian:13-slim && docker tag debian:13-slim local/debian:13` 或设置 `KITH_SANDBOX_IMAGE`）。
+- **macOS 专项能力**：自动发现 `/Applications` 与 Playwright 缓存目录中的 Chrome/Chromium，也会在已挂载卷的 Applications 目录中查找并验证 Google Chrome 的签名（也可选配 `KITH_BROWSER_BIN` 或 `KITH_BROWSER_MODE=desktop` 打开独立桌面登录窗口）；通过 `python3` PTY 桥接支持 `agy` 网页 OAuth 授权、Homebrew `rclone` 支持 Google Drive 授权，以及系统通知中心弹窗（`osascript`，可设 `KITH_DISABLE_TOAST=1` 关闭）。
+- **零打扰容器浏览器（macOS 推荐）**：执行 `bash scripts/browser-container.sh up` 可在 OrbStack/Docker 内运行独立的 `Xvfb + openbox + Chromium + noVNC` 容器（配合 `KITH_BROWSER_MODE=xvfb`），仅将 CDP（`127.0.0.1:9222`）和可视化图形桌面（`http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale`）暴露在本机回环；Kith 自动接入且不弹窗口、不占 Dock、不抢焦点，登录态持久化于 `workspace/browser-profiles/container`（可通过 `KITH_CONTAINER_BROWSER_PROXY` 指定代理、`KITH_BROWSER_VNC_PASSWORD` 可选设置 VNC 密码）。
 
-### 使用新的 Goal 运行时
-
-以下 Bash 命令使用一个**全新工作区**，不会覆盖既有 `workspace/`。代码仓库根目录执行：
+### 安装与启动
 
 ```bash
-npm ci
+npm install
 npm run build
-
-export KITH_WORKSPACE_DIR="$PWD/workspace-goal"
 npm start
 ```
 
-另开一个本机交互终端，在相同代码目录和同一运行用户下：
+使用 Watchdog 守护启动（生产/自演化推荐）：
 
 ```bash
-export KITH_WORKSPACE_DIR="$PWD/workspace-goal"
-npm run pair
+npm run build
+npm run start:supervised
 ```
 
-打开 **http://127.0.0.1:3190**，输入一次性配对码（5 分钟有效）。Web 服务只监听回环地址；浏览器配对会话默认有效 30 天。进入「模型与设置 → 模型与连接」，添加并验证 API 连接，再分别分配主对话和后台任务模型。验证远程 API 会发出一次短请求，可能计费；本机回环 OpenAI 兼容接口可免密。
-
-> 当前 `src/main.ts` 仅启动 Goal 运行时；旧版 legacy 运行时入口已移除。已有合法 Goal 数据库可直接打开；不要将旧数据库或混合库强行当作 Goal 数据库运行。
-
-可选守护启动：在相同工作区、运行时与环境变量配置下运行 `npm run start:supervised`。Watchdog 提供进程健康核实、重启与有条件源码回滚；**源码回滚不是数据迁移回滚**。旧版 macOS 部署脚本 `bash scripts/setup-macos.sh` 仍可用于已有部署的依赖和 launchd 管理，请检查实际启动环境。
-
-### 启用可选 Docker 执行
-
-构建后，从仓库根目录：
+macOS 可直接使用一键部署与自检脚本（自动校验 Node、构建、配置 OrbStack 沙箱并注册 `launchd` 开机自启；支持 `--no-sandbox` / `--no-launchd`）：
 
 ```bash
-node scripts/build-goal-acp-image.mjs
+bash scripts/setup-macos.sh
 ```
 
-脚本检查固定 OpenCode 包的完整性，并返回本地镜像的 `sha256:…` ID。运行隔离验收、核实目标 Docker 环境后，将该**精确镜像 ID**配置为 `KITH_GOAL_ACP_IMAGE_ID` 再启动。只有该路径兼容的后台 API 连接会使用 OpenCode ACP；不要把可变镜像标签、宿主机 CLI 或订阅凭据当作已验证配置。
+启动后在浏览器访问：
 
-如果使用原生 Codex，先执行 `node scripts/build-goal-native-codex-image.mjs`，并用返回的实际 ID 执行 `node scripts/setup-goal-native-codex.mjs --selftest --require-ready IMAGE_ID`。只有通过目标主机真实隔离检查后，才可由本人按 [原生 Codex 配置与隔离说明](docs/GOAL-RUNTIME-REFORM.md) 完成官方登录流程。不应为了运行订阅客户端而关闭隔离。
+```text
+http://127.0.0.1:3190
+```
 
-| 环境变量 | 用途 |
-| --- | --- |
-| `KITH_WORKSPACE_DIR` | 数据工作区；默认项目下的 `workspace/`，建议使用独立路径 |
-| `KITH_PORT` | Web 回环监听端口，默认 `3190` |
-| `KITH_GOAL_ACP_IMAGE_ID` | 经审核的 OpenCode ACP 精确 Docker 镜像 ID |
-| `KITH_GOAL_NATIVE_CODEX_IMAGE_ID` | 经审核的原生 Codex 精确 Docker 镜像 ID |
-| `KITH_BROWSER_BIN` / `KITH_BROWSER_MODE` | 工作浏览器可执行路径、运行模式（仍需实际核实） |
+首次使用请在运行服务的同一用户和代码目录下执行 `npm run pair`，在个人浏览器中输入一次性配对码。配对码 5 分钟有效，生成新码会取消旧码。浏览器记住登录 30 天，重启无需重新配对。建议用个人浏览器管理 Kith，与工位使用的浏览器分开。
 
-已有 macOS 独立工作浏览器还可参考 `bash scripts/browser-container.sh up` 的容器浏览器部署方式（本机 CDP/noVNC，需独立配置登录、代理与实际连接核实）。浏览器启动或登录成功不代表新的 Goal 写操作已经获得授权。
+### 会话与首次连接
 
-## 现有工作区与历史数据
+- 总对话使用 `main`，每项工作使用独立的 `ws:<slug>`。切换工作时，当前页面分别保留草稿和附件。后台任务的回执会回到派发时确定的会话。
+- `/new` 在当前会话开启新话题，旧消息仍可查看。`/compact` 整理较早的对话，保留近期原文、结构化约束条款和工作状态。普通停止只影响当前回复；持久化急停（`/api/emergency-stop` / `/api/emergency-resume`）会阻止新入队并在显式恢复前保持只读。
+- QQ 与微信的普通消息默认进入总对话。QQ 扫码后，如果还没有授权用户，请在本地设置页点击“生成私聊配对码”，在 5 分钟内向机器人私聊发送 `/pair 配对码`。
+- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v22`，已移除旧 `memory_fts`/`memory_docs` 并新增本地执行约束与代次同步元数据），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
 
-**更新代码不会自动转换旧版工作区数据，也不会自动重放历史任务。** 旧版 legacy 迁移演练与切换脚本已从仓库移除；升级前请先停止运行中进程并完整备份工作区（数据库、原始消息与冷库、附件、配置、技能、凭据和浏览器档案）。已有 Goal 数据库可直接启动，如涉及旧版归档库审计，请参阅历史记录及 [Goal 运行时改造记录](docs/GOAL-RUNTIME-REFORM.md)。
+### 后端配置与会话
 
-## 当前支持范围与限制
+- 沙箱参数在保存前校验，下一次执行使用新配置。启动时发现无效沙箱参数会禁用执行并保留其他设置。
+- 邮箱绑定统一通过 `/api/emails` 管理。变更已配置凭据的账号或收发服务器时需重新提供密码或授权码。重启后按已发布的账号配置回收未引用的凭据版本。
+- 添加连接时先验证再保存。ACP 只建立测试会话，直连 API 会做一次短推理，可能计费。使用本地免密接口时选择 OpenAI 兼容服务并填写回环地址。网络代理放在「我的连接」底部。
+- 后台浏览器任务需选择可挂载浏览器 MCP 的 ACP 连接。直连 API 可使用 Kith 内置工具。已入队任务固定连接、版本和所选模型，等待审批期间仍占用连接的并发名额。系统不会自动换账号或改用付费接口。
+- 在「设置 → 目标与授权」用你要交给 Kith 的事作为授权入口，管理持续目标、待确认操作、暂停和真实回执。受控邮件是首个可自动执行的业务能力；经过验证的读取和工作区日常产物可安全执行，其它高风险动作只支持逐次确认。旧通用权限矩阵、全部放行和任务/范围泛授权已退役，旧限制安全迁移，系统硬边界始终生效。
+- 已验证只读命令、受控公开查询和一般工作区写入默认自动执行。无法验证的脚本默认拦截并尝试换方案。保存技能默认确认。全授权工位的发布和回复在明确平台与账号后默认放行，用户可以单独收紧。核实已发布默认放行，解除未决防重锁必须确认。
+- 在「决策记录」查看命中规则、来源和原因。调整草稿时会回放历史决定并估算影响，不执行工具。保存后从下一次操作生效。可撤销草稿、恢复继承，或在本次设置页中恢复上次保存前的规则后重新保存。
+- 受控发邮件仅在已签发的业务委托和当次任务范围内可自动执行；未覆盖的可审批发信仍需逐封确认。真实登录、沙箱执行、越界写入和高风险操作仍受各自审批与隔离策略约束。禁止直接访问受保护凭据。全授权工位同样遵守这些边界。
+- 工作会话只加载当前工作的目标、进展与最近回执。上下文超出预算时保留消息首尾和原文引用。核心记忆变化后，下一轮会重新载入。直连模型任务在同一会话中固定模型和地址，凭据变更时停止使用该会话。
+- 「共同记忆」展示本地文档、经验与技能，并接入 `/api/memory/v2/*` 查看独立长期记忆状态、时间线、原文与手动同步。按 `/` 搜索文档、经验或技能，可按范围筛选经验，展开后阅读详情。点击「修改历史」查看最近 30 次变更，撤销会对所选提交生成反向修改。
+- 编辑时可按 `Ctrl+S` 或 `⌘+S` 保存。切换文档会保留当前页面内的草稿，刷新或关闭页面会丢失草稿。项目笔记按版本保存，核心共识在提交前会重新读取原文进行比对。
+- 「动态与成长」展示累计用量和近 7 个自然日的趋势，可切换 Token、调用次数和工具调用次数，按通道或模型查看分布。点击「查看明细」对照计费来源、通道和用量最高的 8 个模型。
+- 「最近动态」优先显示待处理的提醒和升级申请，可按类型筛选。反馈只确认选中的提醒，「减少提醒」会降低该主题后续提醒的优先级。点击「新增技能」可编辑并保存技能。
 
-| 能力 | 现状 |
-| --- | --- |
-| 外部网站 | 针对受审核的来源进行受控浏览和截图，记录目标、回执与产物；默认包含 X/CSDN 公开浏览来源，用户也可配置合规公开站点。真实站点登录状态及页面稳定性必须单独核实 |
-| 对外写入 | 已实现受控 SMTP 发信与具备精确目标、持久操作 ID、独立 read-back 契约的已审核 HTTP MCP 写入；未知结果只核实不重发。任意网页点击、填表、发布、任意 shell / stdio MCP 不自动获得执行权限 |
-| 邮件 | 账号独立配置和连接核实；已授权、身份匹配的邮箱可只读监控并触发长期目标。真实邮箱收发取决于账号配置、核实和授权 |
-| 旧设置 | 历史 ACP/OAuth 连接、IM（QQ/微信/飞书/Telegram）、Langfuse、旧工位模型覆盖、余额、备份导出等配置保留；部分功能仍未接入 Goal 控制面，不代表已恢复旧功能或故障自动解决 |
-| 自动验证 | 真实 Docker、Chromium、合成模型 API、MCP、外部回执与恢复路径有测试门禁。没有以真实个人账号登录、发布、发信或迁移个人数据作为 CI 的测试手段；订阅登录、具体平台连接器和实际部署环境仍需各自核实 |
-
-## 开发与验证
+### 常用命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm run check:arch` | 分层、依赖方向与架构约束 |
-| `npm run typecheck` | 服务端与前端类型检查 |
-| `npm run build` | 编译到 `dist/` |
-| `npm test` | 构建并运行自动化测试（`node --test tests/*.test.mjs`）；真实容器/浏览器门禁按对应环境变量启用 |
-| `npm run pair` | 本机生成一次性浏览器配对码 |
-| `npm run start:supervised` | Watchdog 守护运行 |
+| `npm run check:arch` | 检查 `src/` 分层、依赖方向、循环依赖（含类型导入）和行数预算 |
+| `npm run typecheck` | TypeScript 严格类型检查（`tsc --noEmit`） |
+| `npm run build` | 编译输出至 `dist/` |
+| `npm test` | 编译并执行全部自动化测试套件（含架构门禁、安全回归、真实 WSL2 容器测试） |
+| `npm run start` | 直接启动主服务 `dist/main.js` |
+| `npm run pair` | 在交互式终端生成一次性配对码 |
+| `npm run start:supervised` | 通过 `dist/watchdog/supervisor.js` 托管启动并启用崩溃自动回滚 |
 
-真实 Docker 验证流程定义于 [GitHub Actions](.github/workflows/goal-refactor-docker-ci.yml)，另设原生 Codex 隔离防降级自检。没有隔离能力的机器通过“安全拒绝”用例，不等于该机器具备真实订阅执行能力。
+### 关键环境变量
 
-### 代码分层
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `KITH_PORT` | `3190` | Web UI 监听端口（强制绑定 `127.0.0.1`） |
+| `KITH_WORKSPACE_DIR` | `./workspace` | 数据工作区路径（与源码目录完全分离） |
+| `KITH_MAX_WARM_SESSIONS` | `1` | 可同时驻留的聊天会话数，范围 1 至 4，空闲约 15 分钟后释放 |
+| `KITH_WSL_DISTRO` | `Ubuntu` | Windows 下 L2 沙箱使用的 WSL2 发行版 |
+| `KITH_SANDBOX_IMAGE` | `local/debian:13` | L2 沙箱默认容器镜像 |
+| `KITH_MONITOR_NODE_IMAGE` | `node:24.13.0-bookworm-slim` | Node 监听脚本沙箱镜像 |
+| `KITH_MONITOR_PYTHON_IMAGE` | `python:3.12-slim` | Python 监听脚本沙箱镜像 |
+
+## 分层架构速览
+
+所有依赖严格向内指向 `src/contracts/`，由 `src/main.ts` 作为唯一组合根装配，并由 `scripts/check-architecture.mjs` 在 `npm run check:arch` 和 `npm test` 中校验：
 
 ```text
 src/
-├── contracts/      类型、Ports、目标/权限/能力/沙箱协议
-├── kernel/         预算、脱敏、通用基础能力
-├── domain/goals/   目标、计划、触发、状态机、验收与领域策略
-├── runtime/        Main、Goal 调度/执行、恢复、授权、诊断和复评
-├── adapters/       SQLite、模型、ACP、浏览器、MCP、沙箱及记忆服务适配
-├── wiring/         Goal 运行时与 Web 控制面的组合装配
-├── main.ts         Goal 运行时唯一启动入口
-└── watchdog/       独立进程守护
-web/                正式工作台与设置界面（Goal: goal-app.html）
+├── contracts/   零外部依赖：纯类型、Port 接口、事件 Schema、CLI_PROVIDERS 注册表
+├── kernel/      核心微内核（<= 800 行）：四槽位预算、双向 DLP 脱敏、熔断器、EventBus
+├── domain/      高内聚领域层（禁止跨领域互引）：memory/、billing/、evolution/
+├── runtime/     调度与策略层（仅依赖 Ports）：chat-lane、task-lane、permission-policy、workstream、proactive、auth-service
+├── adapters/    外设与 SDK 适配层（唯一允许第三方 SDK / node:sqlite）：channels/、engines/、capabilities/、sandbox/、storage/、config/、signals/、observability/
+├── main.ts      唯一依赖注入组合根
+└── watchdog/    独立极简守护进程（<= 80 行，禁止 Kith 自修改）
 ```
-
-源码与运行数据分离，工作区内的数据库、配置、成果、日志和凭据不应提交到 Git。
 
 ## 延伸文档
 
-- [Goal Runtime 改造与验收记录](docs/GOAL-RUNTIME-REFORM.md)：目标模型、实时能力注册、权限、回执核实、隔离、迁移和各阶段变更（含早期候选阶段，旧 checkpoint 不代表当前状态）
-- [工程与架构约束](AGENTS.md) · [架构与扩展指南](docs/ARCHITECTURE.md)
-- [独立长期记忆系统](docs/MEMORY.md) · [kith-memory-service 源码](https://github.com/f12336414-ship-it/kith-memory-service)
-- 既有设计资料：[目标与授权](docs/GOAL-PERMISSIONS.md)、[Goal / Plan / Task 的原始设计](docs/GOAL-PLAN-TASK.md)、[Worker 工位](docs/WORKER-POOL.md)、[安全与隔离](docs/SECURITY.md)、[邮件委托](docs/MAIL-MANDATES.md)、[执行时间线](docs/TASK-TIMELINE.md)、[前端工作台](docs/FRONTEND-WORKSPACE.md)。部分内容描述 legacy 运行时或早期设计，具体功能支持以当前实现、实际门禁和本 README 为准。
+- [架构与扩展指南 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 分层约束、存储拆分、路由/引擎/信号/CLI 扩展点说明
+- [独立长期记忆系统 (docs/MEMORY.md)](docs/MEMORY.md) — 共享时间线、SQLite v21 移除旧表、独立 Daemon + 零扩展中文 FTS5、Hindsight v1.4.1 + `pgvector:pg17` + `harrier-oss-v1-0.6b` 实机混合召回、`mcp-gateway` 路由与离线可移植验收
+- [邮件委托：签发、派单、撤销与人工核验](docs/MAIL-MANDATES.md)
+- [安全与隔离模型 (docs/SECURITY.md)](docs/SECURITY.md) — Web 鉴权与 CSRF 防护、Chat/Task 物理工具隔离、L0/L1/L2 权限边界与 WSL2 Docker 沙箱加固
+- [工程与自演化规范 (AGENTS.md)](AGENTS.md) — 面向人类与编码 Agent 的硬性架构约束与预算规范
+
+目标、计划和执行任务的边界：见 [Goal → Plan → Task](docs/GOAL-PLAN-TASK.md)。
+- [独立 Worker 执行资源与长期目标](docs/WORKER-POOL.md)

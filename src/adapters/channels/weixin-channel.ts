@@ -276,10 +276,7 @@ export class WeixinChannel implements ChannelPort, NotifierPort {
       if (approvalReply !== null) return approvalReply;
       const key = createHash('sha256').update(botKey + job.id).digest('hex');
       return (await this.deps.sendMessage(job.message.text, `wx-${key}`)).reply;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('still in progress')) return '处理超时，该请求仍在执行中；请先查看 Kith 确认结果，避免重复发送。';
-      if (msg.includes('request cancelled')) return '处理超时，本次请求已取消且未执行。请稍后重试。';
+    } catch {
       return '处理失败，请在 Kith 检查连接或稍后重试。';
     }
   }

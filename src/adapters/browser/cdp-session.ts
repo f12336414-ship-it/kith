@@ -65,7 +65,6 @@ function resolveKeySpec(rawKey: string): { key: string; code: string; vk: number
 export class CdpSessionClient {
   private ws: WebSocket;
   private nextId = 1;
-  private readonly listeners=new Map<string,Set<(params:Record<string,unknown>)=>void>>();
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
   private constructor(ws: WebSocket) {
@@ -93,7 +92,7 @@ export class CdpSessionClient {
     });
   }
 
-  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 4000,sessionId?:string): Promise<unknown> {
+  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 4000): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error('CDP WebSocket not open.'));
@@ -108,19 +107,8 @@ export class CdpSessionClient {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      this.ws.send(JSON.stringify({ id, method, params,...(sessionId?{sessionId}:{}) }));
+      this.ws.send(JSON.stringify({ id, method, params }));
     });
-  }
-
-  onEvent(method:string,fn:(params:Record<string,unknown>)=>void,sessionId?:string){
-    const key=(sessionId??'')+':'+method,listeners=this.listeners.get(key)??new Set();
-    listeners.add(fn);this.listeners.set(key,listeners);
-    return ()=>listeners.delete(fn);
-  }
-
-  session(sessionId:string):Pick<CdpSessionClient,'send'|'onEvent'>{
-    if(!sessionId)throw Error('Missing attached CDP session');
-    return {send:(method,params,timeout)=>this.send(method,params,timeout,sessionId),onEvent:(method,fn)=>this.onEvent(method,fn,sessionId)};
   }
 
   close(): void {
@@ -129,14 +117,14 @@ export class CdpSessionClient {
 
   private onMessage(raw: unknown): void {
     try {
-      const msg = JSON.parse(String(raw)) as { id?: number; result?: unknown; error?: { message?: string };method?:string;params?:Record<string,unknown>;sessionId?:string };
+      const msg = JSON.parse(String(raw)) as { id?: number; result?: unknown; error?: { message?: string } };
       if (typeof msg.id === 'number') {
         const waiter = this.pending.get(msg.id);
         if (!waiter) return;
         this.pending.delete(msg.id);
         if (msg.error) waiter.reject(new Error(msg.error.message || 'CDP command failed'));
         else waiter.resolve(msg.result);
-      }else if(msg.method)for(const fn of this.listeners.get((msg.sessionId??'')+':'+msg.method)??[])fn(msg.params??{});
+      }
     } catch {}
   }
 

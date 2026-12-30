@@ -1,1 +1,0 @@
-{"name":"kith-native-codex","private":true,"type":"module","dependencies":{"@agentclientprotocol/codex-acp":"2.18.0","@openai/codex":"0.180.0"}}

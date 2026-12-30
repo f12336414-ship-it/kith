@@ -60,18 +60,6 @@ export class AcpToolCallTracker {
   }
 }
 
-export function resolveAcpToolName(call: { name?: string | null; rawInput?: unknown }): string | undefined {
-  const programmaticName = typeof call.name === 'string' ? call.name.trim() : '';
-  if (programmaticName === 'call_mcp_tool' && isPlainRecord(call.rawInput)) {
-    const server = typeof call.rawInput.ServerName === 'string' ? call.rawInput.ServerName.trim() : '';
-    const tool = typeof call.rawInput.ToolName === 'string' ? call.rawInput.ToolName.trim() : '';
-    if (isSafeMcpSegment(server) && isSafeMcpSegment(tool)) {
-      return `mcp__${server}__${tool}`;
-    }
-  }
-  return programmaticName || undefined;
-}
-
 export function normalizeAcpPermissionRequest(
   params: {
     sessionId: string;
@@ -82,21 +70,25 @@ export function normalizeAcpPermissionRequest(
 ): PermissionRequest {
   const merged = tracker ? tracker.resolve(params.toolCall) : params.toolCall;
   const programmaticName = typeof merged.name === 'string' ? merged.name.trim() : '';
-  const resolvedName = resolveAcpToolName(merged);
 
-  if (programmaticName === 'call_mcp_tool' && resolvedName && resolvedName !== 'call_mcp_tool' && isPlainRecord(merged.rawInput)) {
-    return {
-      toolCallId: params.toolCall.toolCallId,
-      sessionId: params.sessionId,
-      toolName: resolvedName,
-      title: merged.title ?? resolvedName,
-      kind: 'other',
-      rawInput: isPlainRecord(merged.rawInput.Arguments) ? merged.rawInput.Arguments : {},
-      options: params.options,
-    };
+  if (programmaticName === 'call_mcp_tool' && isPlainRecord(merged.rawInput)) {
+    const server = typeof merged.rawInput.ServerName === 'string' ? merged.rawInput.ServerName.trim() : '';
+    const tool = typeof merged.rawInput.ToolName === 'string' ? merged.rawInput.ToolName.trim() : '';
+    if (isSafeMcpSegment(server) && isSafeMcpSegment(tool)) {
+      const mcpToolName = `mcp__${server}__${tool}`;
+      return {
+        toolCallId: params.toolCall.toolCallId,
+        sessionId: params.sessionId,
+        toolName: mcpToolName,
+        title: merged.title ?? mcpToolName,
+        kind: 'other',
+        rawInput: isPlainRecord(merged.rawInput.Arguments) ? merged.rawInput.Arguments : {},
+        options: params.options,
+      };
+    }
   }
 
-  const fallbackName = resolvedName || params.toolCall.toolCallId;
+  const fallbackName = programmaticName || params.toolCall.toolCallId;
   return {
     toolCallId: params.toolCall.toolCallId,
     sessionId: params.sessionId,

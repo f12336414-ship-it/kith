@@ -1,5 +1,0 @@
-# The only allowed profile is defined by the immutable image's managed requirements.
-default_permissions = "kith_native"
-approval_policy = "on-request"
-cli_auth_credentials_store = "file"
-web_search = "disabled"

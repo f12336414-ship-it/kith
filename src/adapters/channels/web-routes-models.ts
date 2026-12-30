@@ -5,8 +5,6 @@ interface ModelRoutes {
   inspectQuotas?(ids?: string[], force?: boolean): Promise<unknown>;
   probe(input: unknown): Promise<unknown>;
   save(input: unknown): unknown;
-  createNative?(input: unknown): unknown;
-  clearCooldown?(input: unknown): unknown;
   edit(input: unknown): unknown;
   remove(input: unknown): unknown;
   assign(input: unknown): unknown;
@@ -30,8 +28,6 @@ export function createModelRoutes(models: ModelRoutes): WebRouteModule {
       const actions = new Map<string, (body: unknown) => unknown>([
         ['POST /api/models/probe', body => models.probe(body)],
         ['POST /api/models/connections', body => models.save(body)],
-        ...(models.createNative ? [['POST /api/models/native-connections', (body: unknown) => models.createNative!(body)] as const] : []),
-        ...(models.clearCooldown ? [['POST /api/models/cooldowns/clear', (body: unknown) => models.clearCooldown!(body)] as const] : []),
         ['PATCH /api/models/connections', body => models.edit(body)],
         ['DELETE /api/models/connections', body => models.remove(body)],
         ['PUT /api/models/routes', body => models.assign(body)],

@@ -1,10 +1,32 @@
-# Kith 项目规范
+# Kith Engineering Rules
 
-- **分层与存储边界**：严格遵守架构分层与依赖方向（由 `scripts/check-architecture.mjs` 守门）；SQL 与数据库结构变更只允许放在 `src/adapters/storage/`，不得在 `runtime/` 或 `wiring/` 直接执行 SQL。
-- **契约对齐与通用设计**：提示词、工具契约与运行时硬门禁必须全局对齐；禁止用单一平台特例硬编码绕过通用能力与授权模型。
-- **执行真实性与运行态边界**：外部副作用操作必须走确定性授权边界、幂等键、限额与写后回读核验，不得以模型输出或无报错替代真实结果证明；排查运行态问题时对 `workspace/kith.db` 仅限只读查询，不得手工篡改运行态记录。
-- **凭据与隐私安全**：严禁在代码、日志、测试输出或提交中暴露真实 Token、OAuth 凭据，或 `workspace/config/secrets.env`、`workspace/auth-profiles/`、`workspace/browser-profile/` 中的敏感内容。
-- **验收与安全提交**：
-  - 修改代码后依次运行 `npm run check:arch`、`npm run typecheck`、`npm test` 验证通过；纯文档或规则修改核对 diff 即可。
-  - 验证通过后及时执行 `git commit` 并 `git push` 到远端 GitHub（用户明确说明暂不提交或仅本地实验时除外）。
-  - 仅 `git add` 本次任务明确修改的文件，严禁 `git add -A` / `git add .` 带入未跟踪草稿或敏感文件；严禁 `--force` 或 `--no-verify`。
+Kith is a single, continuous personal AI partner. These rules bind humans, coding agents, and Kith self-evolution runs.
+
+## 1. First Principle
+- **高内聚、低耦合、代码整洁干净永远是第一要素**：职责单一、边界清晰、接口最小化；严禁冗余包装层、无用导出、历史迁移/兼容残留和并存重复路径；重构替换后立即清理旧代码、旧配置与旧依赖。
+- **Code / Data Separation**: `src/` (root Git + watchdog) and `workspace/` (dedicated memory Git repo, skills, tools, artifacts, archive, SQLite DB) stay strictly separated; code rollback must never erase `workspace/`.
+- **3-Tier Triage**: Prefer L1 (`workspace/skills/`, lessons) and L2 (`workspace/config/mcp.json`, `workspace/tools/`) over editing `src/`; touch `src/` (L3) only for general runtime/core capabilities. Keep `package.json` minimal.
+
+## 2. Layered Architecture & Size Budgets (Enforced by `npm run check:arch`)
+Dependencies flow strictly inward toward `src/contracts/`; cross-layer wiring lives solely in `src/main.ts`.
+- **`src/contracts/`**: Zero external deps (no `node:*`, third-party packages, or other `src/*`). Pure types, Ports, EventBus schemas, and `CLI_PROVIDERS`.
+- **`src/kernel/`** (**<= 800 lines total**): Only `contracts/`, itself, and `node:*`. Owns context budgeting, DLP redaction, circuit breakers, effort router, and EventBus.
+- **`src/domain/`**: Only `contracts/`, `kernel/`, own submodule, `node:*`, and `zod`. No cross-domain imports (`memory/`, `billing/`, `evolution/`).
+- **`src/runtime/`**: Only `contracts/`, `kernel/`, `domain/`, itself, `node:*`, and `zod`. No `adapters/`, `watchdog/`, `node:child_process`, or `node:fs` (except `doctor.ts`).
+- **`src/adapters/`**: Sole layer for third-party SDKs. No `domain/`, `runtime/`, or `watchdog/`.
+  - Only `adapters/storage/` may import `node:sqlite` and execute SQL.
+  - `adapters/engines/acp/` must never import `adapters/sandbox/`.
+  - `adapters/capabilities/internal-tools.ts` stays thin schema/forwarding wrappers only.
+- **`src/watchdog/`** (**<= 80 lines total**): Only `node:*`; strictly off-limits to Kith self-modification.
+- **File Limit**: Single file under `src/` **<= 300 lines**; max 2 sibling statements per line.
+
+## 3. Runtime & Security Invariants
+- **Single Partner & Dual Lanes**: Present one continuous partner. Chat Lane is L0 read-only (non-blocking, `/mcp/chat` physically excludes task-only tools, read whitelist inside `chatRoDir` / non-sensitive workspace). Heavy/side-effecting work runs in Task Lanes (`fast`/`workspace`/`heavy`, `heavy=1`) with lexicographical resource locks, approval pause/lock-release, and startup reconciliation (`needs_human_check` for interrupted side effects).
+- **Mandatory Approvals & L2 Sandbox**: Task writes outside workspace/worktree, sensitive credential paths, dangerous shell ops, and all sandbox executions (`payload.sandboxCommand` or per-task-token MCP `kith_sandbox_exec`) must pass `TaskApprovalGate`. L2 `WslDockerSandbox` passes scripts via `stdin` using `wsl --exec` (`--read-only`, `--cap-drop=ALL`, `no-new-privileges`, default `--network=none`).
+- **Local Web & Secret Isolation**: Bind Web UI to `127.0.0.1` with session token/cookie (`HttpOnly; SameSite=Strict`), loopback `Host` allowlist, `Origin`/`Sec-Fetch-Site` checks, and JSON `Content-Type` validation. Never commit or leak `.env`/tokens/credentials; inject secrets by least privilege.
+- **Durable Storage & Memory**: SQLite WAL (`auto_vacuum = INCREMENTAL`) with `PRAGMA user_version` migrations, `>4KB` artifact offload, 90-day cold archive, and atomic Markdown + dedicated `workspace/` Git history.
+
+## 4. Verification, Self-Evolution & Git Sync
+- **L3 Self-Evolution**: Never edit live `src/` directly; modify in an isolated Git Worktree, pass all gates, require explicit human approval before merge/restart, and rely on `watchdog` 10s auto-rollback.
+- **Verification & Honesty**: After edits, run `npm run check:arch`, `npm run typecheck`, and `npm test`; report exact verified results vs. unverified items.
+- **Dual-Remote Git Sync**: 每次代码或文档修改并在本地验证通过后，必须及时提交并同步推送至 `gitee`（`git push gitee master`）与 GitHub `origin`（`git push origin master`），保持双端一致且工作区干净。

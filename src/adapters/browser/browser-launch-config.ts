@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import {configuredProxyUrl,proxyDriverOptions} from '../../contracts/configured-proxy.js';
+const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
 
 const WINDOWS_HOST_BINARIES = [
   '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
@@ -38,8 +38,12 @@ export function resolveBrowserProxyUrl(configured?: string, env: NodeJS.ProcessE
   const raw = configured?.trim() || env.HTTPS_PROXY?.trim() || env.HTTP_PROXY?.trim()
     || env.ALL_PROXY?.trim() || env.https_proxy?.trim() || env.http_proxy?.trim() || env.all_proxy?.trim();
   if (!raw) return undefined;
-  configuredProxyUrl(raw);
-  return raw;
+  try {
+    const parsed = new URL(raw);
+    return ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol) ? raw : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Build deterministic Chromium launch flags for desktop, Xvfb, or headless modes. */
@@ -69,11 +73,8 @@ export function buildBrowserLaunchArgs(opts: {
   }
   if (opts.userAgent) args.push(`--user-agent=${opts.userAgent}`);
   if (opts.proxyUrl) {
-    const proxy=new URL(proxyDriverOptions(opts.proxyUrl).uri);
-    if(proxy.username||proxy.password)throw Error('Chromium 不支持此代理的内嵌认证，未启动浏览器');
-    args.push(`--proxy-server=${proxy.protocol}//${proxy.host}`, '--proxy-bypass-list=127.0.0.1;localhost');
-    if(proxy.protocol==='socks5:')args.push(`--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE ${proxy.hostname}, EXCLUDE localhost`);
-  }else args.push('--no-proxy-server');
+    args.push(`--proxy-server=${opts.proxyUrl}`, '--proxy-bypass-list=127.0.0.1;localhost');
+  }
   args.push(opts.url);
   return args;
 }
@@ -112,7 +113,7 @@ export function resolveWindowsHostConfig(env: NodeJS.ProcessEnv = process.env): 
   const rawPort = Number(env.KITH_BROWSER_WIN_CDP_PORT);
   const cdpPort = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 9223;
   const profileDir = env.KITH_BROWSER_WIN_PROFILE_DIR?.trim() || resolveWindowsDefaultProfileDir();
-  // Never pass WSL's 127.0.0.1:17897 bridge to Windows Chrome; require an explicit Windows proxy; otherwise use direct.
+  // Never pass WSL's 127.0.0.1:17897 bridge to Windows Chrome; inherit Windows proxy unless explicitly set.
   const proxyUrl = resolveBrowserProxyUrl(env.KITH_BROWSER_WIN_PROXY, {});
   const bgFlag = (env.KITH_BROWSER_WIN_BACKGROUND || '').trim().toLowerCase();
   const background = bgFlag !== '0' && bgFlag !== 'false';

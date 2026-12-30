@@ -94,7 +94,7 @@ function detectPresetByEmail(email, presets) {
   return presets.find((p) => Array.isArray(p.domains) && p.domains.includes(domain)) || null;
 }
 
-export function renderEmailsPane(pane, accounts, presets, settings, { api, showToast, refresh, features }) {
+export function renderEmailsPane(pane, accounts, presets, settings, { api, showToast, refresh }) {
   const list = Array.isArray(accounts) ? accounts : [];
   const presetList = Array.isArray(presets) ? presets : [];
   const presetMap = Object.fromEntries(presetList.map((p) => [p.id, p]));
@@ -424,10 +424,6 @@ export function renderEmailsPane(pane, accounts, presets, settings, { api, showT
   });
 
   pane.querySelectorAll('.email-edit-form').forEach((form) => {
-    if (features) {
-      const note=document.createElement('p');note.className='field-hint';note.textContent='旧目标的邮箱身份与授权不会转移；更换账号服务器或代理模式需要新增独立绑定。当前账号可更新名称、授权码及默认项。';form.prepend(note);
-      for(const field of ['imapHost','imapPort','imapSecure','smtpHost','smtpPort','smtpSecure','useProxy']){const control=form.querySelector(`[name="${field}"]`);if(control)control.disabled=true;}
-    }
     const id = form.dataset.accountId;
     const orig = list.find((a) => a.id === id);
     if (!orig) return;

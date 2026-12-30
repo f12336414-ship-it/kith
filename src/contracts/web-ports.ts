@@ -73,8 +73,6 @@ export interface BrowserLauncherPort {
   readonly mode?: BrowserLaunchMode;
   readonly profileName?: string;
   isRunning(): Promise<boolean>;
-  /** Exact current profile/route/browser proof, where managed browser launches are used. */
-  verifiedBrowserWs?():Promise<string|null>;
   ensureRunning?(): Promise<boolean>;
   openUrl(url: string): Promise<BrowserLaunchResult>;
   dispose?(): void;
@@ -114,14 +112,13 @@ export interface SiteBrowserVerifyItem {
   name: string;
   url: string;
   authMode: 'browser' | 'token';
-  status: 'logged_in' | 'needs_login' | 'token_configured' | 'browser_offline' | 'login_unverified';
+  status: 'logged_in' | 'needs_login' | 'token_configured' | 'browser_offline';
   loggedIn: boolean;
   matchedCookie?: string;
 }
 
 export interface SiteBrowserVerifyReport {
   browserRunning: boolean;
-  loginStateVerified: boolean;
   checkedAt: string;
   items: SiteBrowserVerifyItem[];
   needsLogin: string[];
