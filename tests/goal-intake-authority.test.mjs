@@ -52,7 +52,7 @@ test('get_goal_result exposes run verifications and blocked per-task verificatio
   store.settlePlan(planClaim,tasks,'planned',1000);
   const run=port.startRun(goal.id,'initial',tasks,1000);
   const task=port.listTasks(run.id)[0];
-  db.prepare("INSERT INTO goal_verifications VALUES('task',?,?,?,?,NULL,NULL,NULL,'acceptance_not_verified')").run(task.id,run.id,null,'blocked');
+  db.prepare("INSERT INTO goal_verifications(subject,subject_id,run_id,attempt_id,state,token,lease_until,next_at,reason) VALUES('task',?,?,?,?,NULL,NULL,NULL,'acceptance_not_verified')").run(task.id,run.id,null,'blocked');
   let toolResult;
   const main=new GoalMainChat({
     chat,
