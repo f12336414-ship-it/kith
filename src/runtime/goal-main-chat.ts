@@ -197,7 +197,7 @@ export class GoalMainChat{
           const vers=this.d.verifications?.(latest.id)??[];
           const taskVers=new Map(vers.filter(v=>v.subject==='task').map(v=>[v.id,toDisplayVerification(v)]));
           const runVer=toDisplayVerification(vers.find(v=>v.subject==='run'&&v.id===latest.id));
-          const display=evaluateRunDisplayStatus(latest,this.d.port.listTasks(latest.id),taskVers,runVer);
+          const display=evaluateRunDisplayStatus(latest,this.d.port?.listTasks?.(latest.id)??[],taskVers,runVer);
           latestRun={
             id:latest.id,
             state:latest.state,

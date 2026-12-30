@@ -15,7 +15,7 @@ test('actual Runtime managed collaboration tool suspends and delivers the accept
       if(text.includes('Independently verify')){
         const data=JSON.parse(text.slice(text.lastIndexOf('\n')+1));
         answer=JSON.stringify({criteria:data.criteria.map((_,index)=>({index,passed:true,refs:[data.facts[0].ref],reason:'fixture evidence'}))});
-      }else if(text.startsWith('Main fixture work')){
+      }else if(text.includes('\nMain fixture work\n')){
         if(!text.includes('Declared upstream evidence')){
           calls.push('request');
           const tool=tools.find(t=>t.name==='request_collaboration');assert.ok(tool);
@@ -30,7 +30,7 @@ test('actual Runtime managed collaboration tool suspends and delivers the accept
           assert.equal(result.content,'synthetic verified data');
           answer='parent final verified proof';
         }
-      }else if(text.startsWith('Child fixture check')){
+      }else if(text.includes('\nChild fixture check\n')){
         calls.push('child');assert.equal(tools.some(t=>t.name==='request_collaboration'),false);
         answer=JSON.stringify({answer:'child verified',artifacts:{collaboration_result:'synthetic verified data'}});
       }else{calls.push('independent');answer='independent proof';}

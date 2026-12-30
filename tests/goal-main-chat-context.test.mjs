@@ -172,6 +172,20 @@ test('GoalMainChat injects bounded non-archived goal status summary without raw 
     state: 'active',
     mode: 'paused',
     accepted: false,
+    displayStatus: 'paused',
+    displayLabel: '已暂停',
+    needsUserAction: true,
+    displayReason: 'Run is paused by user',
+    counts: {
+      total: 0,
+      activeRunning: 0,
+      autoRecovering: 0,
+      verifying: 0,
+      pendingAction: 0,
+      accepted: 0,
+      failed: 0,
+      cancelled: 0,
+    },
     blockedVerifications: ['acceptance_not_verified'],
   });
 });
