@@ -25,14 +25,26 @@ function clampCap(raw:number|undefined,fallback:number,max:number):number{
   return Math.min(raw,max);
 }
 
-function parseArticle(args:Readonly<Record<string,unknown>>,requireSummary:boolean,allowArticleId:boolean):CsdnArticleInput|null{
+function parseArticle(args:Readonly<Record<string,unknown>>,requireSummary:boolean,allowArticleId:boolean,allowOmitBodyWithArticleId=false):CsdnArticleInput|null{
   const allowed=new Set(['articleKey','title','markdownContent','summary','tags','column',...(allowArticleId?['articleId']:[])]);
   if(Object.keys(args).some(k=>!allowed.has(k)))return null;
   if(typeof args.articleKey!=='string'||!ARTICLE_KEY_RE.test(args.articleKey))return null;
-  if(typeof args.title!=='string'||typeof args.markdownContent!=='string')return null;
-  const title=args.title.trim(),body=args.markdownContent.trim();
+  if(typeof args.title!=='string')return null;
+  const title=args.title.trim();
   if(title.length<2||title.length>100||BAD_TITLE_RE.test(title))return null;
-  if(body.length<50||body.length>120_000||BAD_BODY_RE.test(body))return null;
+  let articleId:string|undefined;
+  if(args.articleId!==undefined){
+    if(!allowArticleId||typeof args.articleId!=='string'||!ARTICLE_ID_RE.test(args.articleId))return null;
+    articleId=args.articleId;
+  }
+  let body:string|undefined;
+  if(args.markdownContent!==undefined){
+    if(typeof args.markdownContent!=='string')return null;
+    body=args.markdownContent.trim();
+    if(body.length<50||body.length>120_000||BAD_BODY_RE.test(body))return null;
+  }else if(!(allowOmitBodyWithArticleId&&articleId)){
+    return null;
+  }
   let summary:string|undefined;
   if(args.summary!==undefined){
     if(typeof args.summary!=='string')return null;
@@ -48,12 +60,7 @@ function parseArticle(args:Readonly<Record<string,unknown>>,requireSummary:boole
     column=args.column.trim();
     if(column.length<1||column.length>80)return null;
   }
-  let articleId:string|undefined;
-  if(args.articleId!==undefined){
-    if(!allowArticleId||typeof args.articleId!=='string'||!ARTICLE_ID_RE.test(args.articleId))return null;
-    articleId=args.articleId;
-  }
-  return {articleKey:args.articleKey,title,markdownContent:body,summary,tags,column,articleId};
+  return {articleKey:args.articleKey,title,...(body!==undefined?{markdownContent:body}:{}),summary,tags,column,articleId};
 }
 
 function parseReply(args:Readonly<Record<string,unknown>>):CsdnReplyInput|null{
@@ -105,7 +112,7 @@ export class GoalCsdnWriter{
         const key='csdn:draft:'+v.articleKey+':'+digest(v).slice(0,12),prior=this.journal.findCsdnWrite(key);
         if(prior&&prior.state!=='failed_safe')throw Error('CSDN draft already recorded for this articleKey');
         if(this.journal.countCsdnWritesSince('csdn.save_draft',account,dayStart())>=draftCap)throw Error('CSDN daily draft cap reached');
-        const meta=JSON.stringify({title:v.title,bodySnippet:extractCsdnBodySnippet(v.markdownContent),bodyProof:buildCsdnBodyProof(v.markdownContent)});
+        const meta=JSON.stringify({title:v.title,bodySnippet:extractCsdnBodySnippet(v.markdownContent!),bodyProof:buildCsdnBodyProof(v.markdownContent!)});
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.save_draft',account,state:'reserved',externalId:v.articleId??null,actionId:ctx.actionId??null,meta,at:this.now()});
         let saved:{articleId:string;url:string};
         try{
@@ -122,7 +129,7 @@ export class GoalCsdnWriter{
       verifyEffect:async(args,result,signal):Promise<GoalEffectProof>=>{
         const v=parseArticle(args,false,true),r=result as {articleId?:string;logicalKey?:string};
         if(!v||!r?.articleId||!ARTICLE_ID_RE.test(r.articleId))return {state:'unknown',evidenceRef:'csdn_draft_id_missing'};
-        const proof=await transport.verifyArticle(account,r.articleId,v.title,false,signal,buildCsdnBodyProof(v.markdownContent));
+        const proof=await transport.verifyArticle(account,r.articleId,v.title,false,signal,buildCsdnBodyProof(v.markdownContent!));
         if(r.logicalKey)this.journal.recordCsdnWrite({logicalKey:r.logicalKey,capability:'csdn.save_draft',account,state:proof.confirmed?'confirmed':'unknown',externalId:r.articleId,at:this.now()});
         return proof.confirmed?{state:'confirmed',evidenceRef:'csdn_draft:'+r.articleId}:{state:'unknown',evidenceRef:'csdn_draft_unverified'};
       },
@@ -141,21 +148,32 @@ export class GoalCsdnWriter{
 
     const publishTool:GoalManagedAdapterTool={
       name:'csdn_publish',
-      description:'Publish a QA-validated article to CSDN with cross-run idempotency and daily cap '+publishCap+' · '+account,
-      inputSchema:{type:'object',properties:{articleKey:{type:'string',maxLength:97},title:{type:'string',maxLength:100},markdownContent:{type:'string',maxLength:120000},summary:{type:'string',maxLength:256},tags:{type:'array',items:{type:'string',maxLength:30},minItems:1,maxItems:5},column:{type:'string',maxLength:80},articleId:{type:'string',maxLength:20}},required:['articleKey','title','markdownContent','summary','tags'],additionalProperties:false},
+      description:'Publish a QA-validated article to CSDN with cross-run idempotency and daily cap '+publishCap+' · '+account+' (pass articleId of a Kith-saved confirmed draft to publish directly without re-sending markdownContent, or supply markdownContent)',
+      inputSchema:{type:'object',properties:{articleKey:{type:'string',maxLength:97},title:{type:'string',maxLength:100},markdownContent:{type:'string',maxLength:120000},summary:{type:'string',maxLength:256},tags:{type:'array',items:{type:'string',maxLength:30},minItems:1,maxItems:5},column:{type:'string',maxLength:80},articleId:{type:'string',maxLength:20}},required:['articleKey','title','summary','tags'],additionalProperties:false},
       binding,acceptsTarget:acceptsTarget('csdn.publish'),
       classify:args=>{
-        const v=parseArticle(args,true,true);if(!v)return null;
+        const v=parseArticle(args,true,true,true);if(!v)return null;
         const draftRef=v.articleId?` (草稿 ${v.articleId})`:'';
         return {logicalActionKey:'csdn:publish:'+v.articleKey,operation:{adapterId:binding.id,capability:'csdn.publish',target,argumentDigest:digest(v),risk:'high',effect:'write',verified:true,systemBoundary:'permitted',reviewPreview:'CSDN 发布 '+v.title+draftRef+' | 摘要 '+v.summary+' | 标签 '+v.tags.join(',')}};
       },
       call:async(args,signal,confirm,ctx)=>{
-        const v=parseArticle(args,true,true);
+        const v=parseArticle(args,true,true,true);
         if(!v||!ctx||!confirm())throw Error('CSDN publish scope denied');
         const key='csdn:publish:'+v.articleKey,prior=this.journal.findCsdnWrite(key);
         if(prior&&prior.state!=='failed_safe')throw Error('CSDN publish already recorded for this articleKey');
         if(this.journal.countCsdnWritesSince('csdn.publish',account,dayStart())>=publishCap)throw Error('CSDN daily publish cap reached');
-        const meta=JSON.stringify({title:v.title,bodySnippet:extractCsdnBodySnippet(v.markdownContent),bodyProof:buildCsdnBodyProof(v.markdownContent)});
+        let bodySnippet:string|undefined,bodyProof:CsdnBodyProof|undefined;
+        if(v.markdownContent){
+          bodySnippet=extractCsdnBodySnippet(v.markdownContent);
+          bodyProof=buildCsdnBodyProof(v.markdownContent);
+        }else{
+          const draftRec=v.articleId?this.journal.findCsdnDraftByExternalId?.(account,v.articleId)??null:null;
+          if(!draftRec)throw new CsdnPreSubmitError('CSDN publish without markdownContent requires a confirmed draft articleId saved by Kith');
+          const dm=draftRec.meta?JSON.parse(draftRec.meta) as {bodySnippet?:string;bodyProof?:CsdnBodyProof}:{};
+          bodySnippet=dm.bodySnippet;
+          bodyProof=dm.bodyProof;
+        }
+        const meta=JSON.stringify({title:v.title,...(bodySnippet?{bodySnippet}:{}),...(bodyProof?{bodyProof}:{})});
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.publish',account,state:'reserved',externalId:v.articleId??null,actionId:ctx.actionId??null,meta,at:this.now()});
         let pub:{articleId:string;url:string};
         try{
@@ -170,9 +188,15 @@ export class GoalCsdnWriter{
         return {...pub,logicalKey:key};
       },
       verifyEffect:async(args,result,signal):Promise<GoalEffectProof>=>{
-        const v=parseArticle(args,true,true),r=result as {articleId?:string;logicalKey?:string};
+        const v=parseArticle(args,true,true,true),r=result as {articleId?:string;logicalKey?:string};
         if(!v||!r?.articleId||!ARTICLE_ID_RE.test(r.articleId))return {state:'unknown',evidenceRef:'csdn_publish_id_missing'};
-        const proof=await transport.verifyArticle(account,r.articleId,v.title,true,signal,buildCsdnBodyProof(v.markdownContent));
+        let expectedBody:string|CsdnBodyProof|undefined=v.markdownContent?buildCsdnBodyProof(v.markdownContent):undefined;
+        if(!expectedBody&&r.logicalKey){
+          const rec=this.journal.findCsdnWrite(r.logicalKey);
+          const dm=rec?.meta?JSON.parse(rec.meta) as {bodySnippet?:string;bodyProof?:CsdnBodyProof}:{};
+          expectedBody=dm.bodyProof??dm.bodySnippet;
+        }
+        const proof=await transport.verifyArticle(account,r.articleId,v.title,true,signal,expectedBody);
         if(r.logicalKey)this.journal.recordCsdnWrite({logicalKey:r.logicalKey,capability:'csdn.publish',account,state:proof.confirmed?'confirmed':'unknown',externalId:r.articleId,at:this.now()});
         return proof.confirmed?{state:'confirmed',evidenceRef:'csdn_published:'+r.articleId}:{state:'unknown',evidenceRef:'csdn_publish_unverified'};
       },

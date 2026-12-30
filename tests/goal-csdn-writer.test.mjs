@@ -507,3 +507,44 @@ test('CSDN publish reconciles missing externalId via findPublishedArticle and ac
   assert.equal(saved?.state,'confirmed');
   assert.equal(saved?.externalId,'173299999');
 });
+
+test('CSDN publish can publish a Kith-confirmed draft by articleId without re-uploading markdownContent and rejects unconfirmed draft IDs',async t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const clock=Date.parse('2026-12-30T07:00:00.000Z');
+  const journal=new SqliteGoalBrowserResources(db,()=>true);
+  let publishInput=null,verifiedBodyProof=null;
+  const transport={
+    async saveDraft(){return {articleId:'173295178',url:'https://blog.csdn.net/'+ACCOUNT+'/article/details/173295178'};},
+    async publishArticle(input){publishInput=input;return {articleId:input.articleId??'173295178',url:'https://blog.csdn.net/'+ACCOUNT+'/article/details/'+(input.articleId??'173295178')};},
+    async replyComment(){throw Error('unused');},
+    async verifyArticle(_acct,_id,_title,expectPublished,_sig,expectedBody){
+      if(expectPublished)verifiedBodyProof=expectedBody;
+      return {confirmed:true};
+    },
+    async verifyCommentReply(){return {confirmed:false};},
+  };
+  const writer=new GoalCsdnWriter(journal,()=>clock,()=>transport);
+  const tools=writer.tools({account:ACCOUNT,profile:'',connect:async()=>({endpoint:'http://127.0.0.1:9222',verifiedWs:'ws://127.0.0.1:9222/devtools/browser/x'})});
+  const draftTool=tools.find(x=>x.name==='csdn_save_draft');
+  const pubTool=tools.find(x=>x.name==='csdn_publish');
+
+  // Unconfirmed draft ID without markdownContent must fail safe and never burn daily cap.
+  const badArgs={articleKey:'pub-unconfirmed',title:'未确认草稿标题',summary:VALID_SUMMARY,tags:['Kith'],articleId:'999999999'};
+  assert.ok(pubTool.classify(badArgs));
+  await assert.rejects(()=>pubTool.call(badArgs,new AbortController().signal,()=>true,{attemptId:'a1',leaseToken:'l1',actionId:'act-bad'}),/confirmed draft articleId/);
+  assert.equal(journal.countCsdnWritesSince('csdn.publish',ACCOUNT,0),0);
+
+  // Confirmed Kith draft can be published by articleId alone and carries over multi-anchor bodyProof.
+  const draftArgs={articleKey:'draft-for-pub',title:'已确认草稿标题',markdownContent:VALID_BODY,tags:['Kith']};
+  const draftRes=await draftTool.call(draftArgs,new AbortController().signal,()=>true,{attemptId:'a2',leaseToken:'l2',actionId:'act-draft'});
+  const draftProof=await draftTool.verifyEffect(draftArgs,draftRes,new AbortController().signal);
+  assert.equal(draftProof.state,'confirmed');
+
+  const okArgs={articleKey:'pub-confirmed-draft',title:'已确认草稿标题',summary:VALID_SUMMARY,tags:['Kith'],articleId:'173295178'};
+  const pubRes=await pubTool.call(okArgs,new AbortController().signal,()=>true,{attemptId:'a3',leaseToken:'l3',actionId:'act-pub'});
+  assert.equal(publishInput.markdownContent,undefined);
+  assert.equal(publishInput.articleId,'173295178');
+  const pubProof=await pubTool.verifyEffect(okArgs,pubRes,new AbortController().signal);
+  assert.deepEqual(pubProof,{state:'confirmed',evidenceRef:'csdn_published:173295178'});
+  assert.ok(verifiedBodyProof&&typeof verifiedBodyProof==='object'&&verifiedBodyProof.segments.length>=1);
+});

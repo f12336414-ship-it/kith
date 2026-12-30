@@ -349,6 +349,10 @@ document.addEventListener('click',async e=>{
       const rawReason=value?.reason??value?.error??'';
       if(response.ok&&value?.accepted){
         showFeedback(rawReason==='duplicate_request'?'已提交过相同操作，未重复执行。':'已提交处理请求，正在刷新状态…');
+        setTimeout(()=>{
+          if(recoverFeedback.get(taskId)==='已提交处理请求，正在刷新状态…')recoverFeedback.delete(taskId);
+          if(!settingsDialog.open&&$('notice').textContent==='已提交处理请求，正在刷新状态…')message('');
+        },4000);
       }else{
         const text=rawReason==='duplicate_request'?'操作已提交过，请勿重复点击。':rawReason==='stale_attempt'?'任务状态已更新，请刷新后重试。':rawReason==='use_run_cancel_endpoint'?'请使用「取消执行」停止整个运行。':goalReasonText(rawReason)||'当前无法执行该操作，请刷新后重试。';
         showFeedback(text);

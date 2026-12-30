@@ -10,7 +10,7 @@ import {resolveBrowserWsUrl} from './cdp-profile.js';
 import {evalCdpValue,readCdpMeta,sleep,waitForCdpReady} from './cdp-browser-guards.js';
 
 export interface CsdnArticleInput{
-  articleKey:string;title:string;markdownContent:string;summary?:string;
+  articleKey:string;title:string;markdownContent?:string;summary?:string;
   tags:string[];column?:string;articleId?:string;
 }
 export interface CsdnReplyInput{articleId:string;commentId:string;content:string}
@@ -405,7 +405,19 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
           writeReqs.set(reqId,{url,status:0,ok:false,error:errText,articleId:null});
         }
       });
-      await importMarkdown(cdp,input.markdownContent,input.title);
+      if(input.markdownContent){
+        await importMarkdown(cdp,input.markdownContent,input.title);
+      }else if(publish&&input.articleId){
+        let draftReady=false;
+        for(let i=0;i<20;i++){
+          draftReady=await evalCdpValue<boolean>(cdp,`(()=>{const t=document.querySelector('input.article-bar__title--input, input.article-bar__title, input[placeholder*="标题"]');const ed=document.querySelector('.editor__inner, .cledit-section, pre.editor__inner, textarea');const bodyLen=ed?String(ed.innerText||ed.textContent||ed.value||'').trim().length:0;return !!t&&String(t.value||'').trim().length>=2&&bodyLen>=50;})()`).catch(()=>false);
+          if(draftReady)break;
+          await sleep(300);
+        }
+        if(!draftReady)throw new CsdnPreSubmitError('CSDN saved draft content did not load in editor');
+      }else{
+        throw new CsdnPreSubmitError('CSDN markdownContent is required');
+      }
       if(!confirm()||signal.aborted)throw new CsdnPreSubmitError('CSDN write cancelled before submit');
       const setTitle=`(()=>{${SET_VAL_HELPER}const el=document.querySelector('input.article-bar__title--input, input.article-bar__title, input[placeholder*="标题"]');if(!el)return false;setNativeVal(el,${JSON.stringify(input.title)});return true;})()`;
       if(!await evalCdpValue<boolean>(cdp,setTitle))throw new CsdnPreSubmitError('CSDN title input not found');

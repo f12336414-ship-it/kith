@@ -738,3 +738,28 @@ test('Planner and verifier prompts advertise every evidenceRequirement kind and 
   assert.match(seenPrompts[0],/Do NOT demand unobservable remote-server fields/);
   assert.match(seenPrompts[1],/do NOT reject solely for lacking a separate remote platform server-side write timestamp/);
 });
+
+test('GoalModelCoordinator.plan auto-wires all declared outputs of dependsOn upstream tasks into downstream inputs',async()=>{
+  const coordinator=new GoalModelCoordinator({
+    model:()=>({
+      pin:testPin,
+      prompt:async()=>({
+        text:JSON.stringify({tasks:[
+          {key:'compose',objective:'write',acceptance:['ok'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:2,outputs:['article_package','article_markdown']},
+          {key:'publish',objective:'pub',acceptance:['ok'],capabilities:['goal.compute'],dependsOn:['compose'],effectRisk:'read_only',maxAttempts:2,inputs:[{taskKey:'compose',artifactKey:'article_package'}],outputs:['publish_receipt']},
+        ]}),
+        stopReason:'end_turn',toolCalls:0,inputTokens:10,outputTokens:10,
+      }),
+      stop:async()=>({confirmed:true,evidence:'ok'}),
+    }),
+    candidates:()=>[{capabilities:['goal.compute'],readOnly:true}],
+    evidence:()=>null,
+  });
+  const def={id:'g-wire',kind:'once',title:'Auto-wire',objective:'compose and publish',acceptance:['ok'],constraints:[],authorizationRef:null,requiredCapabilities:['goal.compute'],triggerSpec:null};
+  const plan=await coordinator.plan({occurrence:{goalId:'g-wire',goalRevision:1,key:'k1',triggerId:'manual',at:1,state:'planning',reason:null},definition:def,signal:new AbortController().signal});
+  assert.equal(plan?.length,2);
+  assert.deepEqual(plan[1].inputs,[
+    {taskKey:'compose',artifactKey:'article_package'},
+    {taskKey:'compose',artifactKey:'article_markdown'},
+  ]);
+});

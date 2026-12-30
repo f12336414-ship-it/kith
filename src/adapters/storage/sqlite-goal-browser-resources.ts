@@ -67,6 +67,11 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWr
     const r=this.db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE capability=? AND account=? AND at>=? AND status!='failed_safe'").get(capability,account,sinceMs);
     return Number(r?.n??0);
   }
+  findCsdnDraftByExternalId(account:string,externalId:string):GoalCsdnWriteRecord|null{
+    const r=this.db.prepare("SELECT logical_key,capability,account,state,external_id,action_id,meta,at FROM goal_csdn_writes WHERE capability='csdn.save_draft' AND account=? AND external_id=? AND state='confirmed' ORDER BY at DESC LIMIT 1").get(account,externalId);
+    if(!r)return null;
+    return {logicalKey:String(r.logical_key),capability:String(r.capability),account:String(r.account),state:String(r.state) as GoalCsdnWriteRecord['state'],externalId:r.external_id===null?null:String(r.external_id),actionId:r.action_id===null?null:String(r.action_id),meta:r.meta===null?null:String(r.meta),at:Number(r.at)};
+  }
   recordCsdnWrite(record:GoalCsdnWriteRecord):void{
     this.db.exec('BEGIN IMMEDIATE');
     try{

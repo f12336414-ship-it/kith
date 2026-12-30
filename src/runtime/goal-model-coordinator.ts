@@ -164,7 +164,7 @@ export class GoalModelCoordinator{
       'Each task must use capabilities provided by a single candidate worker in workers; if a goal needs capabilities from multiple workers, split into sequential dependent tasks using dependsOn, and set effectRisk:"possible_write" only for tasks using non-readOnly write capabilities.',
       'Set maxAttempts:2 for read_only tasks so transient read or output issues retry cleanly; keep maxAttempts:1 for possible_write tasks to enforce strict write-once idempotency.',
       'Emit optional maxRecoveryRounds:2 (0..2) and evidenceRequirements:[{id,kind,label,required,capability?,freshness?,minItems?,hint?}] to make required evidence explicit and aligned with verification gates: kind MUST be one of "structured_data"|"screenshot"|"link_list"|"text_report"|"action_receipt"|"read_receipt"|"custom", optional freshness MUST be one of "any"|"same_business_day"|"current_attempt", id must be ASCII alphanumeric/._:-, and omit any unlisted keys.',
-      'Pass required upstream inputs:{taskKey,artifactKey}[] when a downstream task needs upstream content packages or receipts.',
+      'Pass required upstream inputs:{taskKey,artifactKey}[] when a downstream task needs upstream content packages or receipts; prefer one cohesive artifact per deliverable so downstream steps do not miss split body/metadata artifacts.',
       'If the matched trigger has an explicit objective, execute that narrower trigger objective within the Goal constraints.',
       'Never select Worker IDs or invent permissions.',
       'Write observable output acceptance criteria and avoid unobservable process-only criteria.',
@@ -196,11 +196,25 @@ export class GoalModelCoordinator{
       (t.effectRisk==='possible_write'&&!this.d.writeAllowed?.(input,t))
     );
     if(invalidTask)return null;
-    return tasks.map(t=>({
-      ...t,
-      maxAttempts:t.effectRisk==='possible_write'?1:Math.max(t.maxAttempts,2),
-      maxRecoveryRounds:t.maxRecoveryRounds??MAX_AUTO_RECOVERY_ROUNDS,
-    }));
+    const outputsByTask=new Map(tasks.map(t=>[t.key,t.outputs??[]]));
+    return tasks.map(t=>{
+      const merged=[...(t.inputs??[])];
+      const seen=new Set(merged.map(i=>`${i.taskKey}\0${i.artifactKey}`));
+      for(const depKey of t.dependsOn){
+        for(const artifactKey of outputsByTask.get(depKey)??[]){
+          const k=`${depKey}\0${artifactKey}`;
+          if(seen.has(k)||merged.length>=16)continue;
+          seen.add(k);
+          merged.push({taskKey:depKey,artifactKey});
+        }
+      }
+      return {
+        ...t,
+        ...(merged.length?{inputs:merged}:{}),
+        maxAttempts:t.effectRisk==='possible_write'?1:Math.max(t.maxAttempts,2),
+        maxRecoveryRounds:t.maxRecoveryRounds??MAX_AUTO_RECOVERY_ROUNDS,
+      };
+    });
   }
   async verify(input:GoalVerificationInput):Promise<string|null>{
     return (await this.verifyDetailed(input)).evidence;

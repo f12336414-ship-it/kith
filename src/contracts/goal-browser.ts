@@ -79,6 +79,7 @@ export interface GoalCsdnWriteRecord{
 export interface GoalCsdnWriteLedger{
   findCsdnWrite(logicalKey:string):GoalCsdnWriteRecord|null;
   findCsdnWriteByActionId?(actionId:string):GoalCsdnWriteRecord|null;
+  findCsdnDraftByExternalId?(account:string,externalId:string):GoalCsdnWriteRecord|null;
   countCsdnWritesSince(capability:string,account:string,sinceMs:number):number;
   recordCsdnWrite(record:GoalCsdnWriteRecord):void;
 }
