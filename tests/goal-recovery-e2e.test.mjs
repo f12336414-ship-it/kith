@@ -733,5 +733,8 @@ test('Planner and verifier prompts advertise every evidenceRequirement kind and 
   for(const p of seenPrompts){
     for(const kind of ['structured_data','screenshot','link_list','text_report','action_receipt','read_receipt','custom'])assert.ok(p.includes(kind),`missing kind ${kind}`);
     for(const freshness of ['any','same_business_day','current_attempt'])assert.ok(p.includes(freshness),`missing freshness ${freshness}`);
+    assert.ok(p.includes('observedAt'),`prompt missing host observedAt contract`);
   }
+  assert.match(seenPrompts[0],/Do NOT demand unobservable remote-server fields/);
+  assert.match(seenPrompts[1],/do NOT reject solely for lacking a separate remote platform server-side write timestamp/);
 });

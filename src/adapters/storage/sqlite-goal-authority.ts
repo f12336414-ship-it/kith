@@ -99,9 +99,9 @@ export class SqliteGoalAuthority{
       const prior=priorAction;
       actionId=prior?String(prior.id):randomUUID();
       if(prior&&this.db.prepare('SELECT 1 FROM goal_action_attempts WHERE action_id=? AND attempt_id=?').get(actionId,a.id))return deny('effect_attempt_already_used');
-      if(prior)this.db.prepare("UPDATE goal_action_intents SET state='reserved',evidence=NULL WHERE id=? AND state='failed_safe'").run(actionId);
-      else this.db.prepare("INSERT INTO goal_action_intents(id,task_id,action_key,operation_digest,state,evidence,operation_json) VALUES(?,?,?,?,'reserved',NULL,?)").run(actionId,task.id,req.logicalActionKey,operationKey,JSON.stringify(op));
-      this.db.prepare("INSERT INTO goal_action_attempts VALUES(?,?,'reserved',NULL)").run(actionId,a.id);
+      if(prior)this.db.prepare("UPDATE goal_action_intents SET state='reserved',evidence=NULL,settled_at=NULL WHERE id=? AND state='failed_safe'").run(actionId);
+      else this.db.prepare("INSERT INTO goal_action_intents(id,task_id,action_key,operation_digest,state,evidence,operation_json,settled_at) VALUES(?,?,?,?,'reserved',NULL,?,NULL)").run(actionId,task.id,req.logicalActionKey,operationKey,JSON.stringify(op));
+      this.db.prepare("INSERT INTO goal_action_attempts(action_id,attempt_id,state,evidence,settled_at) VALUES(?,?,'reserved',NULL,NULL)").run(actionId,a.id);
     }
     if(approvalId)this.db.prepare('UPDATE goal_approvals SET used_at=? WHERE id=? AND used_at IS NULL').run(req.now,approvalId);
     const notice=permitted.some(r=>r.mode==='notify');
@@ -187,8 +187,8 @@ export class SqliteGoalAuthority{
     if(!row||!['reserved','unknown'].includes(String(row.state)))return false;
     const latest=this.db.prepare('SELECT attempt_id FROM goal_action_attempts WHERE action_id=? ORDER BY rowid DESC LIMIT 1').get(actionId);
     if(latest?.attempt_id!==attemptId)return false;
-    this.db.prepare('UPDATE goal_action_attempts SET state=?,evidence=? WHERE action_id=? AND attempt_id=?').run(proof.state,proof.evidenceRef,actionId,attemptId);
-    this.db.prepare('UPDATE goal_action_intents SET state=?,evidence=? WHERE id=?').run(proof.state,proof.evidenceRef,actionId);
+    this.db.prepare('UPDATE goal_action_attempts SET state=?,evidence=?,settled_at=? WHERE action_id=? AND attempt_id=?').run(proof.state,proof.evidenceRef,now,actionId,attemptId);
+    this.db.prepare('UPDATE goal_action_intents SET state=?,evidence=?,settled_at=? WHERE id=?').run(proof.state,proof.evidenceRef,now,actionId);
     return true;
   }
 }

@@ -87,8 +87,9 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
       const text=truncated?rawText.slice(0,MAX_READ_RESULT_CHARS):rawText;
       if(admission.actionId){
         const proof=await tool.verifyEffect!(args,result,signal);
-        if(!h.settle(admission.actionId,attempt.id,proof,h.now()))return {status:'uncertain',reason:'receipt_fenced'};
-        return {status:proof.state,result:text,receipt:proof.evidenceRef};
+        const settledAt=h.now();
+        if(!h.settle(admission.actionId,attempt.id,proof,settledAt))return {status:'uncertain',reason:'receipt_fenced'};
+        return {status:proof.state,result:text,receipt:proof.evidenceRef,settledAt,settledAtIso:new Date(settledAt).toISOString()};
       }
       if(!active())return {status:'denied',reason:'scope_ended'};
       const meta=extractBrowserReadMeta(result,text,truncated);

@@ -146,7 +146,8 @@ export class GoalCsdnWriter{
       binding,acceptsTarget:acceptsTarget('csdn.publish'),
       classify:args=>{
         const v=parseArticle(args,true,true);if(!v)return null;
-        return {logicalActionKey:'csdn:publish:'+v.articleKey,operation:{adapterId:binding.id,capability:'csdn.publish',target,argumentDigest:digest(v),risk:'high',effect:'write',verified:true,systemBoundary:'permitted',reviewPreview:'CSDN 发布 '+v.title+' | 摘要 '+v.summary+' | 标签 '+v.tags.join(',')}};
+        const draftRef=v.articleId?` (草稿 ${v.articleId})`:'';
+        return {logicalActionKey:'csdn:publish:'+v.articleKey,operation:{adapterId:binding.id,capability:'csdn.publish',target,argumentDigest:digest(v),risk:'high',effect:'write',verified:true,systemBoundary:'permitted',reviewPreview:'CSDN 发布 '+v.title+draftRef+' | 摘要 '+v.summary+' | 标签 '+v.tags.join(',')}};
       },
       call:async(args,signal,confirm,ctx)=>{
         const v=parseArticle(args,true,true);

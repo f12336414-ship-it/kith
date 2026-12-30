@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS goal_checkpoints(id TEXT PRIMARY KEY,attempt_id TEXT 
 CREATE TABLE IF NOT EXISTS goal_artifacts(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),artifact_key TEXT NOT NULL,
  content TEXT NOT NULL,digest TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('staged','accepted','discarded')),UNIQUE(attempt_id,artifact_key));
 CREATE TABLE IF NOT EXISTS goal_action_intents(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),action_key TEXT NOT NULL,operation_digest TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,operation_json TEXT,UNIQUE(task_id,action_key));
-CREATE TABLE IF NOT EXISTS goal_action_attempts(action_id TEXT NOT NULL REFERENCES goal_action_intents(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,PRIMARY KEY(action_id,attempt_id));
+ state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,operation_json TEXT,settled_at INTEGER,UNIQUE(task_id,action_key));
+CREATE TABLE IF NOT EXISTS goal_action_attempts(action_id TEXT NOT NULL REFERENCES goal_action_intents(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,settled_at INTEGER,PRIMARY KEY(action_id,attempt_id));
 CREATE TABLE IF NOT EXISTS goal_recovery_requests(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),from_attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),to_attempt_id TEXT,
  mode TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('auto','manual')),request_key TEXT NOT NULL,issues_json TEXT NOT NULL,reason TEXT NOT NULL,
  progress_fingerprint TEXT,state TEXT NOT NULL CHECK(state IN ('pending','dispatched','stopped_no_progress','rejected')),created_at INTEGER NOT NULL,UNIQUE(task_id,request_key));
@@ -60,6 +60,8 @@ export function ensureGoalTaskColumns(db:DatabaseSync):void{
   ];
   for(const [name,def] of taskColumns)ensureColumn(db,'goal_tasks',name,def);
   ensureColumn(db,'goal_action_intents','operation_json','TEXT');
+  ensureColumn(db,'goal_action_intents','settled_at','INTEGER');
+  ensureColumn(db,'goal_action_attempts','settled_at','INTEGER');
   db.exec(`CREATE TABLE IF NOT EXISTS goal_recovery_requests(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),from_attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),to_attempt_id TEXT,
     mode TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('auto','manual')),request_key TEXT NOT NULL,issues_json TEXT NOT NULL,reason TEXT NOT NULL,
     progress_fingerprint TEXT,state TEXT NOT NULL CHECK(state IN ('pending','dispatched','stopped_no_progress','rejected')),created_at INTEGER NOT NULL,UNIQUE(task_id,request_key));`);

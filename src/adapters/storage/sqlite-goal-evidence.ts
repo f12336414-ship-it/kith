@@ -5,7 +5,7 @@ import type {EvidenceRequirement,GoalBrowserReadStatus,GoalEvidence,GoalEvidence
 import {goalRuleMatches,type GoalAuthorization,type OperationRisk,type VerifiedGoalOperation} from '../../contracts/goal-authority-types.js';
 import {operationInGoalScope,ruleInGoalScope,type GoalRunSnapshot,type GoalTaskSnapshot,type GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
 import {getAttempt,getRun,getTask,listTasks} from './sqlite-goal-rows.js';
-import {ensureGoalReadReceiptColumns,tableExists} from './sqlite-goal-schema.js';
+import {ensureColumn,ensureGoalReadReceiptColumns,tableExists} from './sqlite-goal-schema.js';
 const DEFAULT_TIME_ZONE='Asia/Shanghai';
 const HISTORICAL_READ_CHAR_LIMIT=16000;
 const READ_ONLY_CAPABILITY=/(^|\.)(read|get|list|search|fetch|screenshot|inspect|view|query|check|compute)$/;
@@ -47,10 +47,18 @@ function parseRequirementIds(v:unknown):readonly string[]|undefined{
     return Array.isArray(parsed)?parsed.map(String):undefined;
   }catch{return undefined;}
 }
-function readReceiptMeta(row:Record<string,unknown>,fallbackAt:number|null,forceTruncated=false):Pick<GoalEvidenceFact,'observedAt'|'browserStatus'|'contentDigest'|'truncated'|'requirementIds'>{
-  const meta:Pick<GoalEvidenceFact,'observedAt'|'browserStatus'|'contentDigest'|'truncated'|'requirementIds'>={};
+function formatIsoSafe(ms:number|null):string|undefined{
+  if(ms===null||!Number.isFinite(ms))return undefined;
+  try{return new Date(ms).toISOString();}catch{return undefined;}
+}
+function readReceiptMeta(row:Record<string,unknown>,fallbackAt:number|null,forceTruncated=false):Pick<GoalEvidenceFact,'observedAt'|'observedAtIso'|'browserStatus'|'contentDigest'|'truncated'|'requirementIds'>{
+  const meta:Pick<GoalEvidenceFact,'observedAt'|'observedAtIso'|'browserStatus'|'contentDigest'|'truncated'|'requirementIds'>={};
   const observedAt=row.observed_at==null?fallbackAt:Number(row.observed_at);
-  if(observedAt!=null)meta.observedAt=observedAt;
+  if(observedAt!=null){
+    meta.observedAt=observedAt;
+    const iso=formatIsoSafe(observedAt);
+    if(iso)meta.observedAtIso=iso;
+  }
   if(row.browser_status!=null)meta.browserStatus=String(row.browser_status) as GoalBrowserReadStatus;
   if(row.content_digest!=null)meta.contentDigest=String(row.content_digest);
   if(forceTruncated||row.truncated===1)meta.truncated=true;
@@ -64,6 +72,8 @@ export class SqliteGoalEvidence{
     db.exec(`CREATE TABLE IF NOT EXISTS goal_read_receipts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),capability TEXT NOT NULL,binding_id TEXT NOT NULL,binding_version TEXT NOT NULL,target TEXT NOT NULL,result_text TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS goal_session_turns(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),user_text TEXT NOT NULL,answer_text TEXT NOT NULL,model_json TEXT NOT NULL,created_at INTEGER NOT NULL);`);
     ensureGoalReadReceiptColumns(db);
+    if(tableExists(db,'goal_action_intents'))ensureColumn(db,'goal_action_intents','settled_at','INTEGER');
+    if(tableExists(db,'goal_action_attempts'))ensureColumn(db,'goal_action_attempts','settled_at','INTEGER');
   }
   recordRead(r:GoalReadReceipt){
     const a=getAttempt(this.db,r.attemptId),t=a?getTask(this.db,a.taskId):null;
@@ -162,7 +172,7 @@ export class SqliteGoalEvidence{
     return [...first.values(),...eligible.filter(f=>!selected.has(f.ref))].slice(0,64);
   }
   private actionFacts(task:GoalTaskSnapshot,run:GoalRunSnapshot|null,currentNumber:number):GoalEvidenceFact[]{
-    const rows=this.db.prepare(`SELECT i.id,i.evidence,i.operation_json,a.number,a.started_at FROM goal_action_intents i
+    const rows=this.db.prepare(`SELECT i.id,i.evidence,i.operation_json,i.settled_at,x.settled_at AS attempt_settled_at,a.number,a.started_at FROM goal_action_intents i
       JOIN goal_action_attempts x ON x.action_id=i.id AND x.state='confirmed' JOIN goal_attempts a ON a.id=x.attempt_id
       WHERE i.task_id=? AND a.task_id=i.task_id AND i.state='confirmed' AND i.evidence IS NOT NULL
       AND a.number<=? AND a.stop_evidence IS NOT NULL ORDER BY a.number DESC,x.rowid DESC LIMIT 384`).all(task.id,currentNumber);
@@ -172,9 +182,12 @@ export class SqliteGoalEvidence{
       const capability=op?.capability;
       const past=Number(row.number)<currentNumber;
       if(past&&(!op||op.effect!=='write'||!task.capabilities.includes(op.capability)||!run||!operationInGoalScope(run.definition,op)))continue;
-      // The ledger does not store historical action confirmation time. Attempt start is explicitly
-      // labelled, never substituted for a remote send/commit timestamp.
-      const prefix=past?'Historical independently confirmed action (Attempt '+row.number+' started '+row.started_at+'; actual effect timestamp not recorded): ':'';
+      const settledAt=row.settled_at!=null?Number(row.settled_at):(row.attempt_settled_at!=null?Number(row.attempt_settled_at):null);
+      const observedAt=settledAt??(!past?Number(row.started_at):null);
+      const observedAtIso=formatIsoSafe(observedAt);
+      const prefix=past
+        ?'Historical independently confirmed action (Attempt '+row.number+(settledAt!==null?' confirmed at '+settledAt:' started '+row.started_at+'; actual effect timestamp not recorded')+'): '
+        :'';
       facts.push({
         ref:'action:'+String(row.id),
         kind:'action_receipt',
@@ -183,6 +196,8 @@ export class SqliteGoalEvidence{
         ...(op?.target?{target:this.sanitize(op.target)}:{}) ,
         ...(op?.reviewPreview?{actionPreview:this.sanitize(op.reviewPreview).slice(0,500)}:{}),
         effectState:'confirmed',
+        ...(observedAt!==null?{observedAt}:{}),
+        ...(observedAtIso?{observedAtIso}:{}),
       });
     }
     // Stable refs are one per logical effect, never re-counted as multiple writes.
@@ -231,6 +246,8 @@ export class SqliteGoalEvidence{
     const isolatedContainer=tableExists(this.db,'goal_acp_resources')
       ? !!this.db.prepare('SELECT 1 FROM goal_acp_resources WHERE attempt_id=? AND start_admitted=1 LIMIT 1').get(a.id)
       : false;
+    const startedAtRow=this.db.prepare('SELECT started_at FROM goal_attempts WHERE id=?').get(a.id);
+    const attemptStartedAt=startedAtRow?.started_at!=null?Number(startedAtRow.started_at):null;
     facts.push({
       ref:'host-execution:'+a.id,
       kind:'execution_attestation',
@@ -240,6 +257,9 @@ export class SqliteGoalEvidence{
         effectRisk:t.effectRisk,
         hostReadReceipts:readReceiptsCount,
         hostActionAttempts:actionAttemptsCount,
+        ...(attemptStartedAt!==null?{startedAt:attemptStartedAt,startedAtIso:formatIsoSafe(attemptStartedAt)}:{}),
+        verifiedAt:nowMs,
+        verifiedAtIso:formatIsoSafe(nowMs),
         stopEvidence:a.stopEvidence,
       }),
     });

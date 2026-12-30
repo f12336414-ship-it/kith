@@ -43,7 +43,7 @@ export interface GoalReadReceipt{
 export interface GoalEvidenceFact{
   ref:string;kind:'observation'|'artifact'|'read_receipt'|'action_receipt'|'task_acceptance'|'execution_attestation';
   text:string;capability?:string;target?:string;actionPreview?:string;effectState?:'confirmed';
-  observedAt?:number;browserStatus?:GoalBrowserReadStatus;contentDigest?:string;truncated?:boolean;requirementIds?:readonly string[];
+  observedAt?:number;observedAtIso?:string;browserStatus?:GoalBrowserReadStatus;contentDigest?:string;truncated?:boolean;requirementIds?:readonly string[];
 }
 export interface GoalEvidence{
   criteria:readonly string[];facts:readonly GoalEvidenceFact[];requiredCapabilities:readonly string[];requiresWrite:boolean;

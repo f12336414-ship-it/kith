@@ -198,7 +198,21 @@ test('task evidence includes host-verified action metadata and declared accepted
   assert.equal(actionFact.target,'svc:acct-1');
   assert.equal(actionFact.actionPreview,'Save Hello Kith');
   assert.equal(actionFact.effectState,'confirmed');
+  assert.equal(actionFact.observedAt,10);
+  assert.equal(actionFact.observedAtIso,new Date(10).toISOString());
   assert.equal(actionFact.text,'remote:42');
+  const attestationFact=ev.facts.find(f=>f.kind==='execution_attestation');
+  assert.ok(attestationFact);
+  const attJson=JSON.parse(attestationFact.text);
+  assert.equal(attJson.startedAt,8);
+  assert.equal(attJson.startedAtIso,new Date(8).toISOString());
+  assert.equal(attJson.verifiedAt,50);
+  // Pre-migration legacy rows with NULL settled_at still expose truthful current-attempt host timestamp.
+  db.prepare('UPDATE goal_action_intents SET settled_at=NULL WHERE id=?').run(auth.actionId);
+  db.prepare('UPDATE goal_action_attempts SET settled_at=NULL WHERE action_id=?').run(auth.actionId);
+  const legacyActionFact=evidence.task(saveTask.id,c2.attempt.id).facts.find(f=>f.kind==='action_receipt');
+  assert.equal(legacyActionFact.observedAt,8);
+  assert.equal(legacyActionFact.observedAtIso,new Date(8).toISOString());
   const upstreamFact=ev.facts.find(f=>f.ref==='input:draft:pkg');
   assert.ok(upstreamFact);
   assert.match(upstreamFact.text,/Hello Kith/);
