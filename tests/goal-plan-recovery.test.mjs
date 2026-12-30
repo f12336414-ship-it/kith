@@ -709,3 +709,82 @@ test('GoalModelCoordinator deterministically normalizes read_only maxAttempts>=2
   assert.equal(tasks.find((t) => t.key === 'r1')?.maxAttempts, 2);
   assert.equal(tasks.find((t) => t.key === 'w1')?.maxAttempts, 1);
 });
+
+test('native ACP enforces idle timeout (not flat wall cap) and injects tool boundary notice', async () => {
+  assert.ok(goalReasonText('goal_worker_idle_timeout').includes('长时间无任何输出'));
+
+  const runIdleCase = async (keepAlive, tools = []) => {
+    const enc = new TextEncoder(), dec = new TextDecoder(), mode = 'permission-profile:kith_native';
+    let out, buffer = '', stopped = false, seenPrompt = '';
+    const readable = new ReadableStream({ start(c) { out = c; } });
+    const send = (o) => { if (!stopped) try { out.enqueue(enc.encode(JSON.stringify(o) + '\n')); } catch {} };
+    const timers = [];
+    const writable = new WritableStream({
+      write(bytes) {
+        buffer += dec.decode(bytes, { stream: true });
+        for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+          const m = JSON.parse(buffer.slice(0, end));
+          buffer = buffer.slice(end + 1);
+          if (m.id === undefined) continue;
+          if (m.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === 'session/new') {
+            send({
+              jsonrpc: '2.0', id: m.id,
+              result: {
+                sessionId: 's',
+                configOptions: [
+                  { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: mode, options: [{ value: mode, name: mode }] },
+                  { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'test', options: [{ value: 'test', name: 'test' }] },
+                ],
+              },
+            });
+          } else if (m.method === 'session/prompt') {
+            seenPrompt = m.params.prompt.map((b) => b.text ?? '').join('\n');
+            if (keepAlive) {
+              // Emit thought/text activity every 50ms for 220ms (> 120ms idleTimeoutMs).
+              for (const delay of [50, 100, 150, 200]) {
+                timers.push(setTimeout(() => send({
+                  jsonrpc: '2.0', method: 'session/update',
+                  params: { sessionId: 's', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '.' } } },
+                }), delay));
+              }
+              timers.push(setTimeout(() => {
+                send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'alive-done' } } } });
+                send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+              }, 230));
+            }
+          }
+        }
+      },
+    });
+    const provider = new GoalNativeAcpProvider(testPin, 't-idle', () => ({
+      open: async () => ({
+        readable, writable, exited: new Promise(() => {}), requiredMode: mode, cwd: '/work',
+        mcpServers: [], authMethod: '', diagnostic: () => '',
+        stop: async () => { if (!stopped) { stopped = true; timers.forEach(clearTimeout); try { out.close(); } catch {} } },
+      }),
+    }), () => true, undefined, 120);
+    try {
+      const res = await provider.prompt('do work', tools, { steps: 1, outputTokens: 100, toolCalls: 4 }, new AbortController().signal);
+      return { res, seenPrompt };
+    } finally {
+      timers.forEach(clearTimeout);
+      await provider.stop();
+    }
+  };
+
+  // Active streaming past idleTimeoutMs completes cleanly and receives tool boundary notice.
+  const alive = await runIdleCase(true, [{ name: 'browser_read_x', description: 'read', inputSchema: { type: 'object', properties: {} }, invoke: async () => ({}) }]);
+  assert.equal(alive.res.stopReason, 'stop');
+  assert.equal(alive.res.text, 'alive-done');
+  assert.ok(alive.seenPrompt.includes('[Kith Runtime Tool Boundary]'));
+  assert.ok(alive.seenPrompt.includes('browser_read_x'));
+  assert.ok(alive.seenPrompt.includes('search_web'));
+
+  // Silent stalled session aborts with explicit goal_worker_idle_timeout.
+  await assert.rejects(
+    runIdleCase(false),
+    (e) => e instanceof GoalModelOutputError && e.message === 'goal_worker_idle_timeout',
+  );
+});

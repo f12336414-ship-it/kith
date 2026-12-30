@@ -240,7 +240,7 @@ export function createGoalRuntimeHost(o:Options){
       const wrapped:GoalProviderSession={pin:provider.pin,stop,prompt:async(text,tools,limits,signal)=>{
         const budget=port.budgets.usage(scope);
         if(!budget)throw Error('Worker budget reservation missing');
-        const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(300000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))] )).catch(e=>{if(worker.executionKind&&worker.executionKind!=='api'&&goalProviderBlocker(e))port.budgets.releaseUnstarted(attempt.id);throw e;});
+        const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(2147483647,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))] )).catch(e=>{if(worker.executionKind&&worker.executionKind!=='api'&&goalProviderBlocker(e))port.budgets.releaseUnstarted(attempt.id);throw e;});
         if(worker.executionKind&&worker.executionKind!=='api'&&isValidPromptOutput(result)){
           markAttemptAcpPromptSucceeded(db!,attempt.id);
           providerHealth.clear({pin:worker.modelPin!,executionKind:worker.executionKind,executionImageId:worker.executionImageId,sandboxProfile:worker.sandboxProfile});

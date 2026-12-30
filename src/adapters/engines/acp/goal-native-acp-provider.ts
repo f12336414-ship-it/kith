@@ -20,8 +20,9 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
   private running?:Promise<GoalModelResult>;
   private closed=false;
   private readonly abort=new AbortController();
+  private idleTimer?:NodeJS.Timeout;
   private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
-  constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean,private readonly policy?:GoalNativeProtocolPolicy){}
+  constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean,private readonly policy?:GoalNativeProtocolPolicy,private readonly idleTimeoutMs=180000){}
   prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
     if(this.closed||this.running||!this.live())throw Error('Native ACP scope inactive');
     this.running=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
@@ -33,6 +34,17 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
     let abortReason:string|undefined;
     const hardCallLimit=limits.toolCalls+SOFT_BUDGET_GRACE;
     const started=Date.now(),active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
+    const clearIdle=()=>{if(this.idleTimer){clearTimeout(this.idleTimer);this.idleTimer=undefined;}};
+    const touch=()=>{
+      clearIdle();
+      if(prompting&&active()&&this.idleTimeoutMs>0){
+        this.idleTimer=setTimeout(()=>{
+          abortReason='goal_worker_idle_timeout';
+          this.abort.abort();
+        },this.idleTimeoutMs);
+        this.idleTimer.unref?.();
+      }
+    };
     const final=limits.outputFormat==='json-object'?new GoalAcpFinalOutput(hardCallLimit):undefined;
     const budgetExhaustedReply={
       status:'budget_exhausted',
@@ -41,17 +53,20 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
       message:'Tool call budget reached. Do not call more tools; return your final answer now using the evidence already collected.',
     };
     const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{
-      if(calls>=limits.toolCalls){
-        calls++;
-        if(calls>hardCallLimit){
-          abortReason='goal_worker_tool_limit';
-          this.abort.abort();
-          throw new GoalModelOutputError('goal_worker_tool_limit: Worker exceeded tool call budget');
+      touch();
+      try{
+        if(calls>=limits.toolCalls){
+          calls++;
+          if(calls>hardCallLimit){
+            abortReason='goal_worker_tool_limit';
+            this.abort.abort();
+            throw new GoalModelOutputError('goal_worker_tool_limit: Worker exceeded tool call budget');
+          }
+          return final?final.invoke({...t,invoke:async()=>budgetExhaustedReply},args,s):budgetExhaustedReply;
         }
-        return final?final.invoke({...t,invoke:async()=>budgetExhaustedReply},args,s):budgetExhaustedReply;
-      }
-      calls++;
-      return final?final.invoke(t,args,s):t.invoke(args,s);
+        calls++;
+        return final?await final.invoke(t,args,s):await t.invoke(args,s);
+      }finally{touch();}
     }}));
     const mcp=new GoalAcpMcpService(managed,promptActive,hardCallLimit+1);
     this.mcp=mcp;
@@ -79,18 +94,25 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
     const isGatewayTool = (name: string) =>
       name === 'call_mcp_tool' ||
       tools.some((t) => encodings.some((e) => name === nativeGatewayToolName(e, t.name)));
+    const boundaryNotice=tools.length
+      ?`[Kith Runtime Tool Boundary] You MUST ONLY use the managed kith_goal_gateway MCP tools (${tools.map(t=>t.name).join(', ')}) via call_mcp_tool (and read_file/list_resources/read_resource solely to inspect their schemas). NEVER invoke built-in tools such as search_web, run_command, write_file, or edit_file — calling any disallowed built-in tool immediately aborts the task.`
+      :'[Kith Runtime Tool Boundary] No external tools are available for this step. NEVER invoke any built-in tools such as search_web, run_command, write_file, or edit_file — answer directly from the provided context.';
     prompting=true;
+    touch();
     try{
-      const result = await session.prompt(text, {
+      const result = await session.prompt(`${boundaryNotice}\n\n${text}`, {
         onTextDelta: (s) => {
+          touch();
           chars += s.length;
           if (chars > Math.min(120000, limits.outputTokens * 8)) {
             abortReason = 'goal_worker_output_limit';
             this.abort.abort();
           } else final?.text(s);
         },
+        onThoughtDelta: () => touch(),
         onForeignSessionUpdate: () => final?.foreign(),
         onToolUpdate: (id, _, status, origin, toolName) => {
+          touch();
           if (toolName && !isGatewayTool(toolName)) {
             if (SAFE_BUILTIN_READONLY_TOOLS.has(toolName)) return;
             if (status === 'completed') {
@@ -122,10 +144,11 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
         throw new GoalModelOutputError(abortReason);
       }
       throw err;
-    } finally { prompting = false; }
+    } finally { clearIdle(); prompting = false; }
   }
   stop(){return this.stopWork??=(async()=>{
     this.closed=true;
+    if(this.idleTimer){clearTimeout(this.idleTimer);this.idleTimer=undefined;}
     this.abort.abort();
     const work=Promise.allSettled([this.engine?.dispose(),this.mcp?.stop(),this.running]);
     const result=await Promise.race([work,new Promise<null>(r=>setTimeout(()=>r(null),15000).unref())]);

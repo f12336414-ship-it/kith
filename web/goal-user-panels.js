@@ -10,6 +10,7 @@ const outputReasons={
   goal_worker_output_invalid:'执行模型已回复，但成果格式无效，本次结果未登记。',
   goal_worker_tool_limit:'执行步骤超出工具调用上限（未能按时收敛），建议缩小单次巡检范围或重试。',
   goal_worker_output_limit:'执行输出超过长度上限，结果被截断。',
+  goal_worker_idle_timeout:'执行过程长时间无任何输出或工具活动（疑似卡死），系统已自动中止保护。',
   execution_prompt_failed:'执行阶段模型调用中断或失败（未登记成果）。',
   execution_prepare_failed:'执行环境准备失败（尚未开始执行）。',
   execution_validate_failed:'执行结果校验未通过（未登记成果）。',

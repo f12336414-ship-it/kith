@@ -205,7 +205,11 @@ export class GoalBrowserReader{
             stableCount=0;
           }
           const idleMs=Date.now()-lastActivityAt;
-          if(inFlight.size===0&&idleMs>=350&&stableCount>=2&&((sample?.len??0)>=40||Date.now()-navDoneAt>=2500)){
+          const elapsed=Date.now()-navDoneAt;
+          const textLen=sample?.len??0;
+          const networkSettled=inFlight.size===0&&idleMs>=350&&stableCount>=2&&(textLen>=40||elapsed>=2500);
+          const contentReady=textLen>=300&&stableCount>=2&&elapsed>=1200;
+          if(networkSettled||contentReady){
             break;
           }
         }catch{
