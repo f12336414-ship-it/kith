@@ -1,4 +1,62 @@
-export interface GoalBrowserContext{attemptId:string;taskId:string;leaseToken:string;canReadTarget?:(target:string)=>boolean}
+export type BrowserReadStatus =
+  | 'CONTENT_READY'
+  | 'PARTIAL_CONTENT'
+  | 'LOGIN_REQUIRED'
+  | 'EMPTY_CONFIRMED'
+  | 'TAB_NOT_FOUND'
+  | 'LOAD_TIMEOUT';
+
+export interface BrowserReadyWhen {
+  minArticles?: number;
+  minLinks?: number;
+  requiredText?: readonly string[];
+  linkPattern?: string;
+}
+
+export interface BrowserReadRequest {
+  url: string;
+  clickText?: string;
+  readyWhen?: BrowserReadyWhen;
+  timeoutMs?: number;
+  captureScreenshot?: boolean;
+}
+
+export interface BrowserTabSwitchResult {
+  requested: string;
+  applied: boolean;
+  matchedText?: string;
+  urlChanged?: boolean;
+  domChanged?: boolean;
+}
+
+export interface BrowserReadResult {
+  status: BrowserReadStatus;
+  url: string;
+  title: string;
+  text: string;
+  links: readonly unknown[];
+  observedAt: number;
+  waitedMs: number;
+  timedOut: boolean;
+  clickResult?: BrowserTabSwitchResult;
+  emptySignal?: string | null;
+  screenshot?: { artifactId: string; mimeType: 'image/jpeg'; target: string } | null;
+  screenshotDenied?: boolean;
+}
+
+export interface GoalBrowserContext {
+  attemptId: string;
+  taskId: string;
+  leaseToken: string;
+  canReadTarget?: (target: string) => boolean;
+  canCaptureScreenshot?: (target: string) => boolean;
+  onScreenshotCaptured?: (info: {
+    target: string;
+    artifactId: string;
+    mimeType: 'image/jpeg';
+    at: number;
+  }) => string | null;
+}
 export interface GoalBrowserResource{id:string;attemptId:string;daemon:string;endpoint:string;marker:string;targetId:string|null;navigationAdmitted:boolean;cleaned:boolean}
 export interface GoalBrowserJournal{
   reserve(context:GoalBrowserContext,daemon:string,endpoint:string,now:number):GoalBrowserResource|null;
