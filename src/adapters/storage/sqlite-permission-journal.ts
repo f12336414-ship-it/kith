@@ -10,7 +10,7 @@ export class SqlitePermissionJournal implements PermissionJournal {
   constructor(filename: string) {
     const db = this.db = new DatabaseSync(filename);
     try {
-      db.exec('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000');
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;');
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
       if (version > 1) throw new Error('Unsupported permission journal version');
       if (!version) db.exec(`

@@ -98,12 +98,29 @@ export function reconcileTasksOnStartup(deps: TaskStartupReconcileDeps): TaskSta
       deps.locks?.releaseAll(task.id);
       cancelledIds.push(task.id);
       deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled stale queued task after stop generation advance.' });
+      deps.eventBus.emit('task.cancelled', { taskId: task.id });
       continue;
     }
     if (task.status !== 'running' && task.status !== 'waiting_approval') continue;
 
     if (task.status === 'waiting_approval') {
+      const taskApprovals = deps.approvalRepo?.listByTask?.(task.id) ?? [];
+      const latest = selectRelevantApproval(task, taskApprovals);
+      const hasEffect = Boolean(task.effectStarted);
+      const hasActions = listTaskActions(deps.actionRepo, task.id) > 0;
+      const planOk = isApprovalTaskPlanValid(task, deps);
+
       if (stopGenStale) {
+        if (hasEffect || hasActions) {
+          deps.lifecycle.pauseForReview(task.id, 'approval_interrupted', { recovery: true });
+          deps.locks?.releaseAll(task.id);
+          needsCheckIds.push(task.id);
+          deps.eventBus.emit('task.updated', {
+            taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
+            summary: 'Approval-waiting task hit emergency stop after side effects started; awaiting human check.',
+          });
+          continue;
+        }
         const receipt = {
           taskId: task.id, scopeId: task.scopeId, status: 'cancelled' as const,
           summary: 'Cancelled approval-waiting task from superseded stop generation.', finishedAt: nowIso,
@@ -112,14 +129,9 @@ export function reconcileTasksOnStartup(deps: TaskStartupReconcileDeps): TaskSta
         deps.locks?.releaseAll(task.id);
         cancelledIds.push(task.id);
         deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: receipt.summary });
+        deps.eventBus.emit('task.cancelled', { taskId: task.id });
         continue;
       }
-
-      const taskApprovals = deps.approvalRepo?.listByTask?.(task.id) ?? [];
-      const latest = selectRelevantApproval(task, taskApprovals);
-      const hasEffect = Boolean(task.effectStarted);
-      const hasActions = listTaskActions(deps.actionRepo, task.id) > 0;
-      const planOk = isApprovalTaskPlanValid(task, deps);
 
       if (latest && latest.status === 'approved' && !latest.consumedAt && !hasEffect && !hasActions && planOk && latest.actionDigest && isNotExpired(latest, nowMs)) {
         deps.lifecycle.requeueFromApproval(task.id, latest.id, { recovery: true });
@@ -140,6 +152,7 @@ export function reconcileTasksOnStartup(deps: TaskStartupReconcileDeps): TaskSta
         deps.locks?.releaseAll(task.id);
         cancelledIds.push(task.id);
         deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary });
+        deps.eventBus.emit('task.cancelled', { taskId: task.id });
         continue;
       }
 
@@ -170,6 +183,16 @@ export function reconcileTasksOnStartup(deps: TaskStartupReconcileDeps): TaskSta
         taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
         summary: 'Interrupted during previous run with side effects; awaiting human check.',
       });
+    } else if (stopGenStale) {
+      const receipt = {
+        taskId: task.id, scopeId: task.scopeId, status: 'cancelled' as const,
+        summary: 'Cancelled interrupted read-only task from superseded stop generation.', finishedAt: nowIso,
+      };
+      deps.lifecycle.cancel(task.id, { reason: receipt.summary, receipt, fromStatuses: ['running'], ignoreTerminal: true });
+      deps.locks?.releaseAll(task.id);
+      cancelledIds.push(task.id);
+      deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: receipt.summary });
+      deps.eventBus.emit('task.cancelled', { taskId: task.id });
     } else {
       deps.lifecycle.requeueAfterCrash(task.id);
       deps.locks?.releaseAll(task.id);

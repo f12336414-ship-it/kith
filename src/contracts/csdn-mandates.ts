@@ -127,13 +127,43 @@ export function normalizeCsdnOperations(value: unknown): CsdnOperation[] {
   return out.sort();
 }
 
-export function isValidCsdnArticleUrl(raw?: string): boolean {
+const CSDN_ARTICLE_ID_RE = /^\d{1,24}$/;
+const CSDN_BLOG_ARTICLE_PATH_RE = /^\/([A-Za-z0-9._-]{1,64})\/article\/details\/(\d{1,24})\/?$/;
+const CSDN_MP_EDITOR_PATH_RE = /^\/mp_blog\/creation\/editor\/(\d{1,24})\/?$/;
+
+export function isValidCsdnArticleId(raw?: string): boolean {
+  return typeof raw === 'string' && CSDN_ARTICLE_ID_RE.test(raw.trim());
+}
+
+export function isValidCsdnArticleUrl(
+  raw?: string,
+  expected?: { operation?: CsdnOperation; account?: string; articleId?: string },
+): boolean {
   if (!raw) return false;
   try {
     const u = new URL(raw.trim());
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (u.protocol !== 'https:') return false;
     const host = u.hostname.toLowerCase();
-    return host === 'blog.csdn.net' || host.endsWith('.csdn.net');
+    const expectedAccount = expected?.account?.trim().toLowerCase();
+    const expectedId = expected?.articleId?.trim();
+    if (host === 'blog.csdn.net') {
+      const m = CSDN_BLOG_ARTICLE_PATH_RE.exec(u.pathname);
+      if (!m) return false;
+      if (expectedAccount && m[1].toLowerCase() !== expectedAccount) return false;
+      if (expectedId && m[2] !== expectedId) return false;
+      return true;
+    }
+    if (expected?.operation === 'csdn.draft') {
+      if (host === 'editor.csdn.net' && (u.pathname === '/md' || u.pathname === '/md/')) {
+        const qId = u.searchParams.get('articleId')?.trim() ?? '';
+        return isValidCsdnArticleId(qId) && (!expectedId || qId === expectedId);
+      }
+      if (host === 'mp.csdn.net') {
+        const m = CSDN_MP_EDITOR_PATH_RE.exec(u.pathname);
+        return Boolean(m && (!expectedId || m[1] === expectedId));
+      }
+    }
+    return false;
   } catch {
     return false;
   }

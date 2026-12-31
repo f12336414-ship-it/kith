@@ -187,7 +187,7 @@ export class WorkstreamRuntime {
   }
   confirmVerification(slug: string, input: ConfirmWorkstreamVerificationInput) {
     const res = confirmWorkstreamVerification(this.deps, slug, input);
-    if (res.ok && res.settled && !this.isStopped()) {
+    if (res.ok && res.workstreamSettled && !this.isStopped()) {
       this.monitorBridge.router?.flushWorkstream(slug); this.schedule.wake();
       queueMicrotask(() => { if (!this.isStopped()) void this.deps.proactive.checkTransitionWindow?.()?.catch(() => {}); });
     }

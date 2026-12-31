@@ -118,7 +118,7 @@ export class TaskCompletionCoordinator {
     this.unsubs.push(
       this.deps.eventBus.on('task.completed', ({ receipt, rawOutput }) => this.handleCompleted(receipt, rawOutput)),
       this.deps.eventBus.on('task.updated', (ev) => {
-        if (ev.status === 'needs_human_check') this.handleNonTerminalExit(ev.taskId, 'needs_human_check', ev.summary);
+        if (ev.status === 'needs_human_check' || ev.status === 'cancelled') this.handleNonTerminalExit(ev.taskId, ev.status, ev.summary);
       }),
       this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleNonTerminalExit(taskId, 'cancelled'); }),
       this.deps.eventBus.on('chat.done', (ev) => {
@@ -156,10 +156,10 @@ export class TaskCompletionCoordinator {
     const originScope = readOriginScope(task);
     const baseScope = task.scopeId ?? 'main';
     const replyScope = originScope && originScope !== baseScope ? originScope : baseScope;
-    const note = summary?.trim();
+    const note = summary?.trim() || (status === 'cancelled' ? task.receipt?.summary?.trim() : undefined);
     const detail = status === 'needs_human_check'
       ? formatInterruptedNotice(task, summary)
-      : `任务「${task.title}」已取消。${note && note !== 'Cancelled.' ? note : ''}`;
+      : `任务「${task.title}」已取消。${note && note !== 'Cancelled.' && note !== 'Task cancelled' ? note : ''}`;
     try {
       this.deps.deliverFallback({
         taskId: task.id, scopeId: replyScope, status, summary: detail, finishedAt: task.updatedAt || new Date().toISOString(),

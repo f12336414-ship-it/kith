@@ -1,7 +1,7 @@
 import { SystemSandbox } from './system-sandbox.js';
 import type { ApprovalRepo, ExternalActionRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SchedulerControlRepo, SchedulerControlState, TaskRepo, TaskCancellation, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
-import type { PlatformStep, TaskRecord } from '../../contracts/types.js';
+import type { PlatformStep, TaskHumanCheckReason, TaskRecord } from '../../contracts/types.js';
 import { TaskTransitionError, type TaskAttemptRecord } from '../../contracts/task-lifecycle.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
@@ -115,6 +115,7 @@ export class TaskLaneManager {
         isHalted: () => this.isStopped() || this.disposed,
         cancelTask: (id) => { void this.cancelTask(id); },
         pauseReview: (task, summary) => this.pauseConnectionReview(task, summary),
+        pauseReviewAttempt: (entry, reason, summary) => this.pauseAttemptForReview(entry, reason, summary),
         startClaimed: (task, claimed, keys, resources) => this.launchClaimedAttempt(task, claimed, keys, resources),
       });
       const wait = Math.min(retryMs, this.deps.locks.retryDelayMs(blockedKeys));
@@ -177,16 +178,8 @@ export class TaskLaneManager {
   }
 
   activeRunCount(): number { return this.running.size; }
-  executingRunCount(): number {
-    let count = 0;
-    for (const r of this.running.values()) if (r.phase === 'running') count++;
-    return count;
-  }
-  pausedSessionCount(): number {
-    let count = 0;
-    for (const r of this.running.values()) if (r.phase !== 'running') count++;
-    return count;
-  }
+  executingRunCount(): number { return [...this.running.values()].filter((r) => r.phase === 'running').length; }
+  pausedSessionCount(): number { return [...this.running.values()].filter((r) => r.phase !== 'running').length; }
   activeTaskIds(): ReadonlySet<string> { return new Set(this.running.keys()); }
   workerWaitReason(id: string): WorkerQueueReason | undefined { return this.workerWaiting.get(id); }
 
@@ -265,6 +258,7 @@ export class TaskLaneManager {
     if (!attempt) {
       this.systemRuns.reject(taskId, reason);
       this.deps.locks.releaseAll(taskId);
+      if (!isShutdown) this.gate.cancelForTask(taskId);
       return;
     }
     attempt.acceptingTools = false;
@@ -283,5 +277,18 @@ export class TaskLaneManager {
       const res = this.lifecycle.pauseForReview(task.id, 'model_review');
       if (res.changed) this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary });
     } catch (err) { if (!(err instanceof TaskTransitionError)) throw err; }
+  }
+
+  private pauseAttemptForReview(entry: AdmissionRunEntry, reason: TaskHumanCheckReason, summary: string): void {
+    const running = this.running.get(entry.task.id);
+    if (running) running.acceptingTools = false;
+    try {
+      const res = this.lifecycle.pauseForReview(entry.task.id, reason, { attemptId: entry.attemptId });
+      if (res.changed) this.deps.eventBus.emit('task.updated', { taskId: entry.task.id, scopeId: entry.task.scopeId, status: 'needs_human_check', summary });
+    } catch (err) { if (!(err instanceof TaskTransitionError)) throw err; }
+    this.deps.locks.releaseAll(entry.task.id);
+    this.deps.capabilityServer.releaseTaskToken?.(entry.task.id, entry.attemptId);
+    this.gate.cancelForTask(entry.task.id);
+    running?.controller.abort(new Error(summary));
   }
 }

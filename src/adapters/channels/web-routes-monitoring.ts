@@ -14,7 +14,8 @@ export interface ConfirmVerificationInput {
 }
 
 export interface ConfirmVerificationResult {
-  ok: boolean; reason?: string; settled?: boolean; verification?: unknown;
+  ok: boolean; reason?: string; settled?: boolean; taskSettled?: boolean; workstreamSettled?: boolean;
+  remainingHumanChecks?: number; remainingPendingActions?: number; verification?: unknown;
 }
 
 export interface MonitoringRoutesDeps {
@@ -37,6 +38,7 @@ const VALID_HUMAN_DECISIONS = new Set<HumanEventDecision>(['verified', 'queued',
 const VERIFY_ERR_MESSAGES: Record<string, string> = {
   action_scope_mismatch: '外发记录不属于当前工位作用域。',
   task_scope_mismatch: '任务不属于当前工位作用域。',
+  action_task_mismatch: '外发记录与指定任务归属不一致，请刷新后核对对应任务再确认。',
   action_not_reconcilable: '该外发记录当前不可核验或已完成可信核验，请刷新查看。',
   task_not_awaiting_human_check: '该任务当前不处于待人工核验状态。',
 };
@@ -124,7 +126,11 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
         const payload = parseVerificationPayload(await readJson(8192));
         const res = deps.confirmVerification(slug, { ...payload, actor: 'user' });
         assertConfirmResultOk(res);
-        sendJson(200, { ok: true, settled: Boolean(res.settled), verification: res.verification });
+        sendJson(200, {
+          ok: true, settled: Boolean(res.settled), taskSettled: Boolean(res.taskSettled ?? res.settled),
+          workstreamSettled: Boolean(res.workstreamSettled), remainingHumanChecks: res.remainingHumanChecks ?? 0,
+          remainingPendingActions: res.remainingPendingActions ?? 0, verification: res.verification,
+        });
         return true;
       }
 
@@ -145,7 +151,12 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
             externalUrl: payload.externalUrl, externalId: payload.externalId, actor: 'user',
           });
           assertConfirmResultOk(res);
-          sendJson(200, { ok: true, settled: Boolean(res.settled), verification: res.verification, action: deps.actions.getById(act.id) });
+          sendJson(200, {
+            ok: true, settled: Boolean(res.settled), taskSettled: Boolean(res.taskSettled ?? res.settled),
+            workstreamSettled: Boolean(res.workstreamSettled), remainingHumanChecks: res.remainingHumanChecks ?? 0,
+            remainingPendingActions: res.remainingPendingActions ?? 0, verification: res.verification,
+            action: deps.actions.getById(act.id),
+          });
           return true;
         }
         const owner = { taskId: act.taskId || 'manual_verify', scopeId: act.scopeId };

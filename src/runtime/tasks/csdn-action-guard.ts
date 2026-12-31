@@ -5,6 +5,7 @@ import type {
   ExternalActionReserveResult,
 } from '../../contracts/external-action-types.js';
 import {
+  isValidCsdnArticleId,
   isValidCsdnArticleUrl,
   type CsdnActionInput,
   type CsdnDispatchPermit,
@@ -82,10 +83,11 @@ export async function guardCsdnPublish(
   try {
     result = await publishFn(cleanInput);
     const expectedStatus = intent.operation === 'csdn.draft' ? 'draft' : 'published';
-    const hasId = Boolean(result.articleId?.trim());
+    const articleId = result.articleId?.trim() ?? '';
+    const hasId = isValidCsdnArticleId(articleId);
     const hasValidUrl = intent.operation === 'csdn.draft'
-      ? (!result.articleUrl || isValidCsdnArticleUrl(result.articleUrl))
-      : isValidCsdnArticleUrl(result.articleUrl);
+      ? (!result.articleUrl || isValidCsdnArticleUrl(result.articleUrl, { operation: 'csdn.draft', account: intent.account, articleId }))
+      : isValidCsdnArticleUrl(result.articleUrl, { operation: 'csdn.publish', account: intent.account, articleId });
     complete = Boolean(
       result.ok
       && result.operation === intent.operation

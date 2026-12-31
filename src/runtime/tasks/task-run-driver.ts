@@ -1,4 +1,5 @@
 import type { NotifierPort, ProjectMemoryPort, SandboxPort, TaskRepo } from '../../contracts/ports.js';
+import { TaskTransitionError } from '../../contracts/task-lifecycle.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import type { TaskApprovalGate, ActiveTaskContext } from '../permissions/task-approval-gate.js';
@@ -83,7 +84,10 @@ export async function driveTaskAttempt(deps: RunDriverDeps, attempt: RunDriverAt
     }
   } finally {
     try {
-      if (!deps.isDisposed()) deps.gate.cancelForTask(task.id);
+      if (!deps.isDisposed()) {
+        deps.gate.cancelForTask(task.id);
+        ensureAttemptClosedOnExit(deps, attempt);
+      }
       deps.maintenance.offloadArtifact(
         task.id,
         'trace.json',
@@ -93,6 +97,28 @@ export async function driveTaskAttempt(deps: RunDriverDeps, attempt: RunDriverAt
       console.warn('[kith] Failed to store task trace:', task.id, errorMessage(err));
     } finally {
       deps.onCleanup(attempt);
+    }
+  }
+}
+
+function ensureAttemptClosedOnExit(deps: RunDriverDeps, attempt: RunDriverAttempt): void {
+  try {
+    const live = deps.taskRepo.getById(attempt.task.id);
+    if (!live || live.activeAttemptId !== attempt.attemptId) return;
+    if (live.status !== 'running' && live.status !== 'waiting_approval') return;
+    const reason = live.status === 'waiting_approval' ? 'approval_interrupted' : 'receipt_unavailable';
+    const res = deps.lifecycle.pauseForReview(attempt.task.id, reason, { attemptId: attempt.attemptId });
+    if (res.changed) {
+      deps.eventBus.emit('task.updated', {
+        taskId: attempt.task.id, scopeId: attempt.task.scopeId, status: 'needs_human_check',
+        summary: reason === 'approval_interrupted'
+          ? '审批恢复中断，任务已暂停等待人工核对。'
+          : '任务执行异常退出且未落盘回执，已暂停等待人工核对。',
+      });
+    }
+  } catch (err) {
+    if (!(err instanceof TaskTransitionError)) {
+      console.warn('[kith] Could not close dangling attempt on exit:', attempt.task.id, errorMessage(err));
     }
   }
 }

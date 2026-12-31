@@ -2,6 +2,7 @@ import type { ExternalActionRepo, SchedulerControlState } from '../../contracts/
 import type { TaskRecord } from '../../contracts/types.js';
 import type { ReconcileAuthContext, WorkstreamAutonomy } from '../../contracts/workstream-types.js';
 import { assessWorkstreamSafety } from './workstream-human-check.js';
+import { parseWorkstreamBlocker } from './workstream-state-projection.js';
 
 export type { ReconcileAuthContext };
 
@@ -95,6 +96,7 @@ export function evaluateWorkstreamExecutionGate(input: ExecutionGateInput): Exec
     return { status: 'wait', reason: 'manual_mode', wakeCondition: 'user_trigger' };
   }
 
+  const blocker = parseWorkstreamBlocker(ws.currentWaitFor, undefined, true);
   const curCtrlRev = ws.controlRevision ?? 1;
   const isAuthorizedUserWaitContinuation = Boolean(
     isReconcileFollowup
@@ -102,16 +104,32 @@ export function evaluateWorkstreamExecutionGate(input: ExecutionGateInput): Exec
     && reconcileAuth.initiatedWaitFor === 'user'
     && curCtrlRev === reconcileAuth.initiatedControlRevision
   );
+  const isAuthorizedLoginContinuation = Boolean(
+    source === 'login'
+    || (isReconcileFollowup && reconcileAuth?.initiatedBy === 'login' && curCtrlRev === reconcileAuth.initiatedControlRevision)
+  );
   const webhookRecovery = source === 'webhook' && circuit?.reason === 'transient';
   const halfOpenRecovery = source === 'half_open' && circuit?.reason === 'transient';
 
   if (!humanInitiated) {
-    if (ws.currentWaitFor === 'user') {
+    if (blocker?.kind === 'user') {
       if (!isAuthorizedUserWaitContinuation) {
         if (stage === 'claim' && isReconcileFollowup && reconcileAuth && curCtrlRev !== reconcileAuth.initiatedControlRevision) {
           return { status: 'obsolete', reason: 'superseded_by_user_control' };
         }
         return { status: 'wait', reason: 'waiting_user', wakeCondition: 'user_decision' };
+      }
+    } else if (blocker?.kind === 'login') {
+      if (!isAuthorizedLoginContinuation) {
+        return { status: 'wait', reason: 'waiting_login', wakeCondition: blocker.code };
+      }
+    } else if (blocker?.kind === 'capability') {
+      if (source !== 'capability') {
+        return { status: 'wait', reason: 'waiting_capability', wakeCondition: 'capability' };
+      }
+    } else if (blocker?.kind === 'signal') {
+      if (source !== 'signal') {
+        return { status: 'wait', reason: 'waiting_signal', wakeCondition: 'signal' };
       }
     } else if (circuit && !webhookRecovery && !halfOpenRecovery && !effectiveReconcile) {
       return { status: 'wait', reason: 'waiting_user', wakeCondition: 'circuit_recovery' };

@@ -3,7 +3,7 @@ import type { EventBusPort } from '../../contracts/events.js';
 import type { ApprovalRepo, ExternalActionRepo, ExternalMcpPort, TaskRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
 import { TaskTransitionError, type TaskAttemptRecord } from '../../contracts/task-lifecycle.js';
-import type { TaskQueueProfile, TaskRecord } from '../../contracts/types.js';
+import type { TaskHumanCheckReason, TaskQueueProfile, TaskRecord } from '../../contracts/types.js';
 import type { WorkerRepo } from '../../contracts/worker-types.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import type { TaskApprovalGate } from '../permissions/task-approval-gate.js';
@@ -30,6 +30,16 @@ export const PROFILE_LIMITS: Record<TaskQueueProfile, number> = { fast: 4, works
 export const DEFAULT_MAX_PAUSED_SESSIONS = 4;
 
 const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err));
+const hasTaskActions = (
+  actionRepo: Pick<ExternalActionRepo, 'listByTask' | 'listRecent'> | undefined,
+  taskId: string,
+): boolean => Boolean(
+  actionRepo
+    ? (typeof actionRepo.listByTask === 'function'
+        ? actionRepo.listByTask(taskId).length
+        : actionRepo.listRecent({ taskId }).length)
+    : 0,
+);
 
 export interface AdmissionTickDeps {
   taskRepo: TaskRepo;
@@ -48,6 +58,7 @@ export interface AdmissionTickDeps {
   isHalted: () => boolean;
   cancelTask: (taskId: string) => void;
   pauseReview: (task: TaskRecord, summary: string) => void;
+  pauseReviewAttempt: (entry: AdmissionRunEntry, reason: TaskHumanCheckReason, summary: string) => void;
   startClaimed: (task: TaskRecord, attempt: TaskAttemptRecord, keys: string[], resources: ReturnType<typeof taskResources>) => AdmissionRunEntry;
 }
 
@@ -78,13 +89,31 @@ export function runUnifiedAdmissionTick<T extends AdmissionRunEntry>(
 
   for (const entry of resuming) {
     if (deps.isHalted()) break;
-    if (!entry.acceptingTools || entry.signal.aborted || (entry.task.stopGeneration ?? 0) !== deps.ctrlGen) {
+    if (!entry.acceptingTools || entry.signal.aborted) {
+      const resolve = entry.resumeWaiter;
+      entry.resumeWaiter = undefined;
+      resolve?.(false);
+      continue;
+    }
+    if ((entry.task.stopGeneration ?? 0) !== deps.ctrlGen) {
+      const liveTask = deps.taskRepo.getById(entry.task.id) ?? entry.task;
+      if (liveTask.effectStarted || hasTaskActions(deps.actionRepo, entry.task.id)) {
+        deps.pauseReviewAttempt(entry, 'approval_interrupted', '审批恢复前已触发急停且任务存在副作用，需人工核对。');
+      } else {
+        deps.cancelTask(entry.task.id);
+      }
       const resolve = entry.resumeWaiter;
       entry.resumeWaiter = undefined;
       resolve?.(false);
       continue;
     }
     if (!deps.gate.isTaskPlanActive(entry.task)) {
+      const liveTask = deps.taskRepo.getById(entry.task.id) ?? entry.task;
+      if (liveTask.effectStarted || hasTaskActions(deps.actionRepo, entry.task.id)) {
+        deps.pauseReviewAttempt(entry, 'approval_interrupted', '审批等待期间任务计划已变更且存在副作用，需人工核对。');
+      } else {
+        deps.cancelTask(entry.task.id);
+      }
       const resolve = entry.resumeWaiter;
       entry.resumeWaiter = undefined;
       resolve?.(false);
@@ -94,6 +123,7 @@ export function runUnifiedAdmissionTick<T extends AdmissionRunEntry>(
     const modelDecision = deps.admission?.(entry.task, running.values());
     if (modelDecision === 'wait') continue;
     if (modelDecision === 'review') {
+      deps.pauseReviewAttempt(entry, 'model_review', '原模型或凭据版本不可用，审批恢复已暂停，请核对任务后再继续。');
       const resolve = entry.resumeWaiter;
       entry.resumeWaiter = undefined;
       resolve?.(false);
@@ -109,6 +139,10 @@ export function runUnifiedAdmissionTick<T extends AdmissionRunEntry>(
     } catch (err) {
       deps.locks.releaseAll(entry.task.id);
       if (err instanceof TaskTransitionError) {
+        const liveTask = deps.taskRepo.getById(entry.task.id);
+        if (liveTask && liveTask.activeAttemptId === entry.attemptId && (liveTask.status === 'waiting_approval' || liveTask.status === 'running')) {
+          deps.pauseReviewAttempt(entry, 'approval_interrupted', '审批恢复状态校验失败，已暂停等待人工核对。');
+        }
         const resolve = entry.resumeWaiter;
         entry.resumeWaiter = undefined;
         resolve?.(false);
@@ -192,13 +226,7 @@ export function handleColdApprovalResolution(
   const task = deps.taskRepo.getById(approval.taskId);
   if (!task || task.status !== 'waiting_approval' || task.activeAttemptId) return;
   const nowIso = new Date().toISOString();
-  const hasActions = Boolean(
-    deps.actionRepo
-      ? (typeof deps.actionRepo.listByTask === 'function'
-          ? deps.actionRepo.listByTask(task.id).length
-          : deps.actionRepo.listRecent({ taskId: task.id }).length)
-      : 0,
-  );
+  const hasActions = hasTaskActions(deps.actionRepo, task.id);
   if (decision === 'denied') {
     if (task.effectStarted || hasActions) {
       try {
@@ -216,6 +244,7 @@ export function handleColdApprovalResolution(
       deps.lifecycle.cancel(task.id, { reason: summary, receipt, fromStatuses: ['waiting_approval'], ignoreTerminal: true });
       deps.approvalRepo.markConsumed?.(approval.id, undefined, nowIso);
       deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary });
+      deps.eventBus.emit('task.cancelled', { taskId: task.id });
     } catch (err) { if (!(err instanceof TaskTransitionError)) throw err; }
     return;
   }

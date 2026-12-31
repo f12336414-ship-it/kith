@@ -1301,15 +1301,24 @@ test('P1-4 review follow-up: confirmVerification ignores healthy live sibling re
         taskId: orig.id, actionId: origAct.actionId, outcome: 'confirmed', note: 'verified orig',
       });
       assert.equal(blockedRes.ok, true);
-      assert.equal(blockedRes.settled, false, 'untrusted model_reported action in scope must still block settlement');
-      assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
+      assert.equal(blockedRes.taskSettled, true, 'orig own action is verified so orig itself settles');
+      assert.equal(blockedRes.workstreamSettled, false, 'untrusted model_reported action in scope must still block workstream settlement');
+      assert.equal(blockedRes.remainingPendingActions, 1);
+      assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
 
-      // Once that untrusted action is reconciled by user, ONLY the healthy live sibling reserved lock remains -> orig settles cleanly!
+      // Mismatched taskId + actionId within the same workstream must be rejected
+      const mismatchRes = h.runtime.confirmVerification('sibling-lock', {
+        taskId: orig.id, actionId: unverifiedSiblingAct.actionId, outcome: 'confirmed', note: 'wrong task binding',
+      });
+      assert.equal(mismatchRes.ok, false);
+      assert.equal(mismatchRes.reason, 'action_task_mismatch');
+
+      // Once that untrusted orphan action is reconciled by user (without wrong taskId), ONLY the healthy live sibling reserved lock remains -> workstream settles cleanly!
       const settledRes = h.runtime.confirmVerification('sibling-lock', {
-        taskId: orig.id, actionId: unverifiedSiblingAct.actionId, outcome: 'confirmed', note: 'verified other',
+        actionId: unverifiedSiblingAct.actionId, outcome: 'confirmed', note: 'verified other',
       });
       assert.equal(settledRes.ok, true);
-      assert.equal(settledRes.settled, true, 'healthy live sibling reserved lock must not block settling orig');
+      assert.equal(settledRes.workstreamSettled, true, 'healthy live sibling reserved lock must not block workstream settlement');
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
       assert.equal(h.store.tasks.getById(sibling.id).status, 'running');
       assert.equal(h.store.actions.getById(liveAct.actionId).status, 'reserved');

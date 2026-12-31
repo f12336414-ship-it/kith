@@ -141,8 +141,22 @@ export class ApprovalQueue {
 
   clear(taskId?: string) {
     if (!taskId) clearTimeout(this.timer);
+    const reason = taskId ? 'Task cancelled' : 'Service stopping';
     for (const [id, waiter] of this.pending) {
-      if (!taskId || taskId === waiter.entry.taskId) this.cancel(id, taskId ? 'Task cancelled' : 'Service stopping');
+      if (!taskId || taskId === waiter.entry.taskId) this.cancel(id, reason);
+    }
+    if (!taskId) return;
+    // Also close durable DB pending approvals for cold/restarted tasks with no in-memory waiter.
+    const persisted = this.repo.listByTask
+      ? this.repo.listByTask(taskId)
+      : this.repo.listPending().filter((row) => row.taskId === taskId);
+    for (const row of persisted) {
+      if (row.status !== 'pending') continue;
+      const updated = this.repo.resolve(row.id, 'denied', reason);
+      this.digest.delete(row.id);
+      if (updated && updated.status === 'denied') {
+        this.bus.emit('task.approval_resolved', { approvalId: row.id, taskId: row.taskId, decision: 'denied' });
+      }
     }
   }
 

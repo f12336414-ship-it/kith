@@ -307,7 +307,13 @@ export function bindMonitoringPanel(container, { slug, api, showToast, onRefresh
           }),
         });
         const label = outcome === 'confirmed' ? '已人工确认外发已生效' : '已人工确认未发出并解除防重';
-        showToast?.(res?.settled ? `${label}，工位核验已收口` : label);
+        const rem = Math.max(Number(res?.remainingHumanChecks || 0), Number(res?.remainingPendingActions || 0));
+        const toastMsg = res?.workstreamSettled
+          ? `${label}，工位核验已收口`
+          : res?.taskSettled
+            ? `${label}（当前任务已核销，工位仍有 ${rem || 1} 项待核验）`
+            : label;
+        showToast?.(toastMsg);
         await onRefresh?.();
       } catch (err) {
         showToast?.(err instanceof Error ? err.message : '人工核验提交失败');
